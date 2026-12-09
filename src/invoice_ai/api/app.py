@@ -1,0 +1,412 @@
+"""API HTTP et pages web de révision humaine.
+
+- Pages : tableau de bord (`/`), file à revoir (`/review`), détail d'une facture
+  (`/documents/{id}`) avec l'image, les champs signalés surlignés et le formulaire de correction.
+- JSON : `/api/documents` (liste, dépôt), `/api/documents/{id}` (détail),
+  `/api/documents/{id}/review` (correction et approbation).
+"""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlencode
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
+from invoice_ai.domain.rules import RULE_CODES, RuleContext, validate
+from invoice_ai.storage.db import DocumentRow, Store
+from invoice_ai.worker import Worker, local_today, page_image_path
+
+log = logging.getLogger(__name__)
+TEMPLATES = Jinja2Templates(directory=Path(__file__).parent / "templates")
+_TIFF = (b"II*\x00", b"MM\x00*")
+SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF-",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".tif": _TIFF,
+    ".tiff": _TIFF,
+}
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+EDITABLE_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("invoice_number", "N° de facture", "text"),
+    ("invoice_date", "Date", "date"),
+    ("due_date", "Échéance", "date"),
+    ("currency", "Devise (ISO)", "text"),
+    ("vendor.name", "Fournisseur", "text"),
+    ("vendor.vat_id", "N° TVA fournisseur", "text"),
+    ("vendor.iban", "IBAN", "text"),
+    ("vendor.address", "Adresse fournisseur", "text"),
+    ("customer.name", "Client", "text"),
+    ("purchase_order", "Bon de commande", "text"),
+    ("subtotal", "Total HT", "amount"),
+    ("tax_rate", "Taux de TVA (%)", "amount"),
+    ("tax_amount", "TVA", "amount"),
+    ("total", "Total TTC", "amount"),
+)
+
+
+@dataclass
+class AppConfig:
+    store: Store
+    files_dir: Path
+    worker: Worker
+    background_workers: int = 1
+    today: Callable[[], date] = local_today
+
+
+def get_field(invoice: Invoice, path: str) -> Any:
+    head, _, tail = path.partition(".")
+    value = getattr(invoice, head)
+    return getattr(value, tail) if tail else value
+
+
+def as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return str(value)
+
+
+class ReviewIn(BaseModel):
+    values: dict[str, str]
+    reviewer: str
+    approve: bool = True
+    override_reason: str | None = None
+
+
+class FieldError(ValueError):
+    pass
+
+
+Change = tuple[str | None, str | None]
+
+
+def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dict[str, Change]]:
+    """Applique les valeurs saisies (format normalisé : dates ISO, montants `1234.56`).
+
+    Renvoie la facture corrigée et le dictionnaire des champs réellement modifiés (ancien, nouveau).
+    """
+    data = invoice.model_dump()
+    changes: dict[str, Change] = {}
+    kinds = {path: kind for path, _, kind in EDITABLE_FIELDS}
+    for path, text in values.items():
+        if path not in kinds:
+            raise FieldError(f"champ non modifiable : {path}")
+        text = text.strip()
+        new: Any
+        if not text:
+            new = None
+        elif kinds[path] == "date":
+            try:
+                new = date.fromisoformat(text)
+            except ValueError as exc:
+                raise FieldError(f"{path} : date attendue AAAA-MM-JJ, reçu « {text} »") from exc
+        elif kinds[path] == "amount":
+            try:
+                new = Decimal(text.replace(",", "."))
+            except InvalidOperation as exc:
+                raise FieldError(f"{path} : montant attendu (1234.56), reçu « {text} »") from exc
+        else:
+            new = text.upper() if path in ("currency", "vendor.vat_id", "vendor.iban") else text
+        old = get_field(invoice, path)
+        if as_text(old) != as_text(new):
+            changes[path] = (as_text(old) or None, as_text(new) or None)
+            head, _, tail = path.partition(".")
+            if tail:
+                data[head][tail] = new
+            else:
+                data[head] = new
+    return Invoice.model_validate(data), changes
+
+
+def create_app(config: AppConfig) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        requeued = config.store.requeue_stale()
+        if requeued:
+            log.info("%s document(s) interrompu(s) remis en file", requeued)
+        workers = [
+            Worker(
+                store=config.worker.store,
+                loader=config.worker.loader,
+                extractor=config.worker.extractor,
+                model=config.worker.model,
+                today=config.worker.today,
+            )
+            for _ in range(config.background_workers)
+        ]
+        for worker in workers:
+            worker.start()
+        yield
+        for worker in workers:
+            worker.stop.set()
+
+    app = FastAPI(title="invoice-ai", lifespan=lifespan)
+    store = config.store
+
+    def document_or_404(document_id: int) -> DocumentRow:
+        row = store.get(document_id)
+        if row is None:
+            raise HTTPException(404, "document inconnu")
+        return row
+
+    def save_upload(upload: UploadFile) -> tuple[DocumentRow, bool]:
+        name = Path(upload.filename or "").name
+        suffix = Path(name).suffix.lower()
+        if suffix not in SIGNATURES:
+            raise HTTPException(415, f"format non pris en charge : {suffix or '?'}")
+        head = upload.file.read(8)
+        if not head.startswith(SIGNATURES[suffix]):
+            raise HTTPException(
+                415, f"{name} : le contenu ne correspond pas à l'extension {suffix}"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"upload{suffix}"
+            size = len(head)
+            with path.open("wb") as out:
+                out.write(head)
+                while chunk := upload.file.read(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(413, f"{name} : fichier trop gros (max 25 Mo)")
+                    out.write(chunk)
+            return store.add_document(path, config.files_dir, filename=name)
+
+    def detail(row: DocumentRow) -> dict[str, Any]:
+        stored = store.extraction(row.id)
+        out: dict[str, Any] = {
+            "id": row.id,
+            "filename": row.filename,
+            "status": row.status,
+            "error": row.error,
+            "reviewed_by": row.reviewed_by,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        if stored is not None:
+            out |= {
+                "invoice": stored.invoice.model_dump(mode="json"),
+                "raw": stored.raw.model_dump(mode="json"),
+                "issues": [i.model_dump() for i in stored.issues],
+                "confidence": stored.confidence,
+                "evidence": stored.evidence,
+                "ocr_kind": stored.ocr_kind,
+                "ocr_confidence": stored.ocr_confidence,
+                "pages": stored.pages,
+                "timings": stored.timings,
+                "model": stored.model,
+                "corrections": store.corrections(row.id),
+            }
+        out["events"] = store.events(row.id)
+        return out
+
+    def rule_issues(invoice: Invoice, document_id: int) -> list[Issue]:
+        context = RuleContext(
+            today=config.today(),
+            is_duplicate=lambda v, n: store.is_duplicate(document_id, v, n),
+        )
+        return validate(invoice, context)
+
+    def review(
+        document_id: int,
+        values: dict[str, str],
+        reviewer: str,
+        approve: bool,
+        override_reason: str | None = None,
+    ) -> None:
+        """Applique les corrections, revalide la facture et enregistre la décision.
+
+        Les règles sont rejouées sur la facture corrigée. Les signaux qui ne viennent pas des
+        règles (ancrage, OCR, étiquettes) restent sur les champs non modifiés. La confiance repart
+        de l'ancrage : 1 pour un champ saisi par un humain, 0 pour un champ encore en erreur. Approuver alors
+        qu'une erreur subsiste exige une raison, gardée au journal.
+        """
+        row = document_or_404(document_id)
+        stored = store.extraction(row.id)
+        if stored is None:
+            raise HTTPException(409, "pas encore d'extraction pour ce document")
+        reviewer = reviewer.strip()
+        if not reviewer:
+            raise HTTPException(422, "nom du réviseur obligatoire")
+        try:
+            invoice, changes = apply_values(stored.invoice, values)
+        except FieldError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        kept = [
+            i
+            for i in stored.issues
+            if i.code not in RULE_CODES and (i.field is None or i.field not in changes)
+        ]
+        issues = rule_issues(invoice, row.id) + kept
+        errors = [i for i in issues if i.severity == "error"]
+        reason = (override_reason or "").strip() or None
+        if approve and errors and reason is None:
+            codes = ", ".join(sorted({i.code for i in errors}))
+            raise HTTPException(
+                422,
+                f"erreurs restantes ({codes}) : corrigez-les ou donnez une raison pour passer outre",
+            )
+        human = set(changes) | {c["field"] for c in store.corrections(row.id)}
+        confidence = {
+            path: ev["match"] * ev["ocr_confidence"] for path, ev in stored.evidence.items()
+        }
+        confidence |= dict.fromkeys(human, 1.0)
+        confidence |= {i.field: 0.0 for i in errors if i.field is not None}
+        store.apply_review(
+            row.id,
+            invoice=invoice,
+            corrections=changes,
+            issues=issues,
+            confidence=confidence,
+            reviewer=reviewer,
+            approve=approve,
+            override_reason=reason if approve and errors else None,
+        )
+
+    # --- API JSON ------------------------------------------------------------------------
+
+    @app.get("/api/documents")
+    def api_list(status: str | None = None) -> list[dict[str, Any]]:
+        return [
+            {"id": r.id, "filename": r.filename, "status": r.status, "updated_at": r.updated_at}
+            for r in store.documents(status)
+        ]
+
+    @app.post("/api/documents", status_code=201)
+    def api_upload(files: Annotated[list[UploadFile], File()]) -> list[dict[str, Any]]:
+        out = []
+        for upload in files:
+            row, created = save_upload(upload)
+            out.append(
+                {"id": row.id, "filename": row.filename, "status": row.status, "new": created}
+            )
+        return out
+
+    @app.get("/api/documents/{document_id}")
+    def api_detail(document_id: int) -> dict[str, Any]:
+        return detail(document_or_404(document_id))
+
+    @app.post("/api/documents/{document_id}/review")
+    def api_review(document_id: int, body: ReviewIn) -> dict[str, Any]:
+        review(document_id, body.values, body.reviewer, body.approve, body.override_reason)
+        return detail(document_or_404(document_id))
+
+    @app.get("/api/stats")
+    def api_stats() -> dict[str, int]:
+        return store.counts()
+
+    @app.get("/documents/{document_id}/pages/{page}.jpg")
+    def page_image(document_id: int, page: int) -> FileResponse:
+        document_or_404(document_id)
+        path = page_image_path(config.files_dir, document_id, page)
+        if not path.exists():
+            raise HTTPException(404, "page inconnue")
+        return FileResponse(path, media_type="image/jpeg")
+
+    # --- Pages web -----------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard(request: Request, status: str | None = None) -> HTMLResponse:
+        return TEMPLATES.TemplateResponse(
+            request,
+            "dashboard.html",
+            {"counts": store.counts(), "documents": store.documents(status), "status": status},
+        )
+
+    @app.post("/upload")
+    def upload_form(files: Annotated[list[UploadFile], File()]) -> RedirectResponse:
+        for upload in files:
+            if upload.filename:
+                save_upload(upload)
+        return RedirectResponse("/", status_code=303)
+
+    @app.get("/review", response_class=HTMLResponse)
+    def review_queue(request: Request) -> HTMLResponse:
+        return dashboard(request, status="needs_review")
+
+    @app.get("/documents/{document_id}", response_class=HTMLResponse)
+    def document_page(request: Request, document_id: int, error: str | None = None) -> HTMLResponse:
+        row = document_or_404(document_id)
+        data = detail(row)
+        fields = []
+        issues_by_field: dict[str | None, list[dict[str, Any]]] = {}
+        for issue in data.get("issues", []):
+            issues_by_field.setdefault(issue["field"], []).append(issue)
+        if "invoice" in data:
+            stored = store.extraction(row.id)
+            assert stored is not None
+            for path, label, kind in EDITABLE_FIELDS:
+                field_issues = issues_by_field.get(path, [])
+                blocking = [i for i in field_issues if i["severity"] in ("error", "warning")]
+                fields.append(
+                    {
+                        "path": path,
+                        "label": label,
+                        "kind": kind,
+                        "value": as_text(get_field(stored.invoice, path)),
+                        "raw": data["evidence"].get(path, {}).get("value"),
+                        "confidence": data["confidence"].get(path),
+                        "issues": field_issues,
+                        "flagged": bool(blocking),
+                        "core": path in CORE_FIELDS,
+                    }
+                )
+        general = [
+            i
+            for path, items in issues_by_field.items()
+            if path not in {p for p, _, _ in EDITABLE_FIELDS}
+            for i in items
+        ]
+        boxes = [
+            {
+                "field": path,
+                "page": w["page"],
+                "bbox": w["bbox"],
+                "flagged": any(f["flagged"] for f in fields if f["path"] == path),
+            }
+            for path, ev in data.get("evidence", {}).items()
+            for w in ev["words"]
+        ]
+        return TEMPLATES.TemplateResponse(
+            request,
+            "document.html",
+            {
+                "doc": data,
+                "fields": fields,
+                "general_issues": general,
+                "boxes": boxes,
+                "error": error,
+            },
+        )
+
+    @app.post("/documents/{document_id}/review")
+    async def review_form(request: Request, document_id: int) -> RedirectResponse:
+        form = await request.form()
+        reviewer = str(form.get("reviewer", ""))
+        approve = form.get("action") == "approve"
+        reason = str(form.get("override_reason", "")) or None
+        values = {path: str(form.get(path, "")) for path, _, _ in EDITABLE_FIELDS if path in form}
+        try:
+            review(document_id, values, reviewer, approve, reason)
+        except HTTPException as exc:
+            query = urlencode({"error": str(exc.detail)})
+            return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)
+        return RedirectResponse(f"/documents/{document_id}", status_code=303)
+
+    return app

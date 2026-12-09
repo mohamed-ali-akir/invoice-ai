@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import Counter
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -68,6 +68,122 @@ def cmd_ocr(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_process(args: argparse.Namespace) -> int:
+    """Traite des factures (fichiers ou dossiers) de bout en bout, sans base de données."""
+    import json
+
+    from invoice_ai.domain.rules import RuleContext
+    from invoice_ai.extraction.extractor import LlmExtractor
+    from invoice_ai.ocr import load_document
+    from invoice_ai.pipeline import process_document
+    from invoice_ai.storage.db import match_key
+
+    files: list[Path] = []
+    for item in map(Path, args.paths):
+        if item.is_dir():
+            files += sorted(p for p in item.iterdir() if p.suffix.lower() in DOCUMENT_SUFFIXES)
+        else:
+            files.append(item)
+    extractor = LlmExtractor()
+    seen: set[tuple[str | None, str | None]] = set()
+    today = datetime.now().astimezone().date()
+    for path in files:
+        context = RuleContext(
+            today=today, is_duplicate=lambda v, n: (match_key(v), match_key(n)) in seen
+        )
+        result = process_document(path, loader=load_document, extractor=extractor, context=context)
+        if result.invoice is not None:
+            seen.add(
+                (match_key(result.invoice.vendor.name), match_key(result.invoice.invoice_number))
+            )
+        timings = " ".join(f"{k}={v:.1f}s" for k, v in result.timings.items())
+        print(f"== {path.name} : {result.status.upper()} ({timings})")
+        if result.error:
+            print(f"   erreur : {result.error}")
+        if args.json and result.invoice is not None:
+            print(json.dumps(result.invoice.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        elif result.invoice is not None:
+            inv = result.invoice
+            print(
+                f"   n° {inv.invoice_number} | {inv.invoice_date} | {inv.vendor.name} | "
+                f"{inv.total} {inv.currency}"
+            )
+        confidence = result.field_confidence()
+        for issue in result.issues:
+            if issue.severity == "info":
+                continue
+            conf = confidence.get(issue.field or "")
+            conf_text = f" [confiance {conf:.0%}]" if conf is not None else ""
+            print(
+                f"   [{issue.severity}] {issue.code} ({issue.field}){conf_text} : {issue.message}"
+            )
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    from invoice_ai.evaluation import Case, evaluate
+    from invoice_ai.extraction.extractor import LlmExtractor
+    from invoice_ai.extraction.ollama import OllamaClient
+    from invoice_ai.ocr import load_document
+
+    client = OllamaClient(model=args.model) if args.model else OllamaClient()
+    if not client.is_available():
+        print(f"Ollama ou le modèle {client.model} indisponible", file=sys.stderr)
+        return 2
+
+    def progress(case: Case) -> None:
+        flag = " ERREUR SILENCIEUSE" if case.silent_error else ""
+        wrong = f" faux={','.join(case.wrong_fields)}" if case.wrong_fields else ""
+        print(f"{case.name:14} {case.kind:4} {case.status:12}{wrong}{flag}", flush=True)
+
+    folder = Path(args.folder)
+    report = evaluate(
+        folder,
+        loader=load_document,
+        extractor=LlmExtractor(client=client),
+        on_case=progress,
+        limit=args.limit,
+    )
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d-%H%M")
+    out = Path(args.out or f"reports/eval-{stamp}.md")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    title = f"Évaluation {stamp} : {folder} avec {client.model}"
+    out.write_text(report.markdown(title), encoding="utf-8")
+    print(report.markdown(title))
+    print(f"rapport : {out}")
+    summary = report.summary()
+    return 0 if summary["silent_errors"] == 0 else 1
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from invoice_ai.api.app import AppConfig, create_app
+    from invoice_ai.extraction.extractor import LlmExtractor
+    from invoice_ai.extraction.ollama import OllamaClient
+    from invoice_ai.ocr.loader import load_document_with_images
+    from invoice_ai.storage.db import Store
+    from invoice_ai.worker import Worker
+
+    data = Path(args.data)
+    store = Store(data / "invoice-ai.sqlite3")
+    client = OllamaClient()
+    worker = Worker(
+        store=store,
+        loader=load_document_with_images,
+        extractor=LlmExtractor(client=client),
+        model=client.model,
+    )
+    config = AppConfig(
+        store=store, files_dir=data / "files", worker=worker, background_workers=args.workers
+    )
+    uvicorn.run(create_app(config), host=args.host, port=args.port)
+    return 0
+
+
+DOCUMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invoice-ai", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -88,6 +204,25 @@ def build_parser() -> argparse.ArgumentParser:
     ocr = sub.add_parser("ocr", help="lire un PDF ou une image : texte et confiance moyenne")
     ocr.add_argument("file")
     ocr.set_defaults(func=cmd_ocr)
+
+    process = sub.add_parser("process", help="traiter des factures (OCR + LLM + validation)")
+    process.add_argument("paths", nargs="+", help="fichiers ou dossiers")
+    process.add_argument("--json", action="store_true", help="afficher la facture normalisée")
+    process.set_defaults(func=cmd_process)
+
+    ev = sub.add_parser("eval", help="banc d'évaluation sur un dossier généré par `synth`")
+    ev.add_argument("folder")
+    ev.add_argument("--limit", type=int)
+    ev.add_argument("--model", help="modèle Ollama (défaut : INVOICE_AI_MODEL ou qwen2.5:7b)")
+    ev.add_argument("--out", help="fichier du rapport (défaut : reports/eval-<date>.md)")
+    ev.set_defaults(func=cmd_eval)
+
+    serve = sub.add_parser("serve", help="lancer l'API et l'interface de révision")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--data", default="data/app", help="dossier de la base et des fichiers")
+    serve.add_argument("--workers", type=int, default=1, help="travailleurs de file")
+    serve.set_defaults(func=cmd_serve)
     return parser
 
 

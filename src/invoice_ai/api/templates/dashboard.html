@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="stats">
+  {% for key, label in [("queued","En file"),("processing","En cours"),("approved","Approuvées"),("needs_review","À revoir"),("failed","Échecs")] %}
+  <a class="card stat" href="/?status={{ key }}" style="text-decoration:none;color:inherit">
+    <span class="badge s-{{ key }}">{{ label }}</span><b>{{ counts.get(key, 0) }}</b>
+  </a>
+  {% endfor %}
+</div>
+<div class="card">
+  <form action="/upload" method="post" enctype="multipart/form-data" style="display:flex;gap:12px;align-items:center">
+    <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff">
+    <button type="submit">Déposer</button>
+    <span class="muted">PDF ou images ; traitement en arrière-plan.</span>
+  </form>
+</div>
+<div class="card">
+  <h3 style="margin-top:0">{% if status %}Factures : {{ status }} · <a href="/">tout voir</a>{% else %}Dernières factures{% endif %}</h3>
+  <table>
+    <tr><th>#</th><th>Fichier</th><th>Statut</th><th>Mis à jour</th><th></th></tr>
+    {% for d in documents %}
+    <tr>
+      <td>{{ d.id }}</td><td>{{ d.filename }}</td>
+      <td><span class="badge s-{{ d.status }}">{{ d.status }}</span>{% if d.error %} <span class="muted">{{ d.error }}</span>{% endif %}</td>
+      <td class="muted">{{ d.updated_at }}</td>
+      <td><a href="/documents/{{ d.id }}">ouvrir</a></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">Aucune facture.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% if counts.get("queued") or counts.get("processing") %}<script>setTimeout(() => location.reload(), 3000)</script>{% endif %}
+{% endblock %}

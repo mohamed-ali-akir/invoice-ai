@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% block title %}{{ doc.filename }} · invoice-ai{% endblock %}
+{% block content %}
+<style>
+  .layout { display:grid; grid-template-columns: minmax(0, 1.1fr) minmax(380px, 1fr); gap:16px; align-items:start; }
+  .page { position:relative; border:1px solid var(--line); background:#fff; }
+  .page img { width:100%; display:block; }
+  .box { position:absolute; border:2px solid rgba(18,122,62,.7); background:rgba(18,122,62,.08); border-radius:2px; }
+  .box.flagged { border-color:rgba(180,35,24,.9); background:rgba(180,35,24,.15); }
+  .box.active { outline:3px solid var(--accent); }
+  .field { padding:8px 0; border-bottom:1px solid var(--line); }
+  .field.flagged { background:var(--warn-bg); margin:0 -16px; padding:8px 16px; }
+  .field label { display:flex; justify-content:space-between; font-weight:600; font-size:13px; }
+  .conf { font-weight:500; font-size:12px; }
+  .conf.low { color:var(--err); } .conf.mid { color:var(--warn); } .conf.high { color:var(--ok); }
+  .issue { font-size:12px; margin-top:4px; }
+  .issue.error { color:var(--err); } .issue.warning { color:var(--warn); } .issue.info { color:var(--muted); }
+  .raw { font-size:12px; color:var(--muted); }
+  .sticky { position:sticky; top:12px; }
+</style>
+<p><a href="/review">← file à revoir</a></p>
+<h2 style="margin:0 0 4px">{{ doc.filename }} <span class="badge s-{{ doc.status }}">{{ doc.status }}</span></h2>
+<p class="muted" style="margin-top:0">
+  {% if doc.ocr_kind %}Source : {{ "couche texte du PDF" if doc.ocr_kind == "text_layer" else "OCR" }}
+  (confiance moyenne {{ "%.0f"|format(doc.ocr_confidence * 100) }} %) · modèle {{ doc.model }}
+  · {% for k, v in doc.timings.items() %}{{ k }} {{ "%.1f"|format(v) }} s{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
+  {% if doc.reviewed_by %} · révisée par {{ doc.reviewed_by }}{% endif %}
+</p>
+{% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+{% if doc.error %}<div class="error-box">{{ doc.error }}</div>{% endif %}
+
+{% if fields %}
+<div class="layout">
+  <div class="sticky">
+    {% for p in doc.pages %}
+    <div class="page" data-w="{{ p.width }}" data-h="{{ p.height }}">
+      <img src="/documents/{{ doc.id }}/pages/{{ p.number }}.jpg" alt="page {{ p.number }}">
+      {% for b in boxes if b.page == p.number %}
+      <div class="box{% if b.flagged %} flagged{% endif %}" data-field="{{ b.field }}" title="{{ b.field }}"
+           style="left:{{ b.bbox[0] / p.width * 100 }}%;top:{{ b.bbox[1] / p.height * 100 }}%;width:{{ b.bbox[2] / p.width * 100 }}%;height:{{ b.bbox[3] / p.height * 100 }}%"></div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  <div>
+    {% if general_issues %}
+    <div class="card">
+      <b>Problèmes généraux</b>
+      {% for i in general_issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.code }} : {{ i.message }}</div>{% endfor %}
+    </div>
+    {% endif %}
+    <form class="card" method="post" action="/documents/{{ doc.id }}/review">
+      {% for f in fields %}
+      <div class="field{% if f.flagged %} flagged{% endif %}" data-field="{{ f.path }}">
+        <label for="{{ f.path }}">
+          <span>{{ f.label }}{% if f.core %} *{% endif %}</span>
+          {% if f.confidence is not none %}
+          {% set c = f.confidence %}
+          <span class="conf {{ 'high' if c >= 0.9 else ('mid' if c >= 0.75 else 'low') }}">confiance {{ "%.0f"|format(c * 100) }} %</span>
+          {% endif %}
+        </label>
+        <input id="{{ f.path }}" name="{{ f.path }}" type="{{ 'date' if f.kind == 'date' else 'text' }}" value="{{ f.value }}">
+        {% if f.raw and f.raw != f.value %}<div class="raw">lu sur le document : « {{ f.raw }} »</div>{% endif %}
+        {% for i in f.issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.message }}</div>{% endfor %}
+      </div>
+      {% endfor %}
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
+        <input name="reviewer" placeholder="Votre nom" required style="max-width:180px">
+        <input name="override_reason" placeholder="Raison si vous approuvez malgré une erreur" style="max-width:320px">
+        <button type="submit" name="action" value="approve">Valider et approuver</button>
+        <button type="submit" name="action" value="save" class="secondary">Enregistrer</button>
+      </div>
+      <p class="muted" style="margin-bottom:0">* champ principal. Dates au format AAAA-MM-JJ, montants 1234.56.</p>
+    </form>
+    {% if doc.corrections %}
+    <div class="card"><b>Corrections</b>
+      <table>{% for c in doc.corrections %}<tr><td>{{ c.field }}</td><td class="muted">{{ c.old_value or "∅" }} → <b>{{ c.new_value or "∅" }}</b></td><td class="muted">{{ c.reviewer }}</td></tr>{% endfor %}</table>
+    </div>
+    {% endif %}
+    <div class="card"><b>Historique</b>
+      <table>{% for e in doc.events %}<tr><td class="muted">{{ e.at }}</td><td>{{ e.action }}</td><td class="muted">{{ e.detail or "" }}</td></tr>{% endfor %}</table>
+    </div>
+  </div>
+</div>
+<script>
+  // Survoler un champ met en évidence sa position sur l'image, et inversement.
+  document.querySelectorAll("[data-field]").forEach(el => {
+    const name = el.dataset.field;
+    el.addEventListener("mouseenter", () => document.querySelectorAll(`[data-field="${name}"]`).forEach(x => x.classList.add("active")));
+    el.addEventListener("mouseleave", () => document.querySelectorAll(`[data-field="${name}"]`).forEach(x => x.classList.remove("active")));
+  });
+</script>
+{% elif doc.status in ("queued", "processing") %}
+<div class="card">Traitement en cours…</div><script>setTimeout(() => location.reload(), 2000)</script>
+{% endif %}
+{% endblock %}

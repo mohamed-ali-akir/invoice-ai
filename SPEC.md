@@ -83,7 +83,7 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : high (schéma de données)
 
 ### J3 — OCR : PDF, prétraitement, Tesseract avec confiance par mot
-- [ ] Livrable : `ocr.load_document` (PDF numérique → couche texte, confiance 1 ; PDF scanné ou
+- [x] Livrable : `ocr.load_document` (PDF numérique → couche texte, confiance 1 ; PDF scanné ou
   image → rastérisation, niveaux de gris, redressement, débruitage, binarisation, Tesseract
   `image_to_data`), sortie `OcrDocument` (texte, mots, confiance, boîtes, page).
 - Critères : sur les scans synthétiques, le numéro et le total de la vérité apparaissent dans le
@@ -94,7 +94,7 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : medium
 
 ### J4 — Extraction structurée par LLM, ancrage et confiance
-- [ ] Livrable : schéma brut d'extraction (valeurs telles qu'écrites), client Ollama avec
+- [x] Livrable : schéma brut d'extraction (valeurs telles qu'écrites), client Ollama avec
   `format` = schéma JSON, prompt, validation Pydantic avec une relance qui renvoie l'erreur au
   modèle, ancrage de chaque valeur dans le texte OCR (flou), confiance par champ = f(ancrage,
   confiance OCR, règles).
@@ -106,7 +106,7 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : high (interface LLM, schéma)
 
 ### J5 — Pipeline, stockage, traitement par lot, banc d'évaluation
-- [ ] Livrable : pipeline de bout en bout, SQLite (documents, extractions, problèmes, corrections),
+- [x] Livrable : pipeline de bout en bout, SQLite (documents, extractions, problèmes, corrections),
   détection de doublons, `invoice-ai process <dossier>` en lot, `invoice-ai eval` (exactitude par
   champ, erreurs silencieuses, rappel des anomalies, taux de révision, temps par facture).
 - Critères : critère 2 de « terminé » atteint ; rapport écrit dans `reports/eval-*.md`.
@@ -116,7 +116,7 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : medium
 
 ### J6 — API, file de traitement et page de révision humaine
-- [ ] Livrable : FastAPI (dépôt, liste, détail, correction, approbation), travailleur en arrière-plan
+- [x] Livrable : FastAPI (dépôt, liste, détail, correction, approbation), travailleur en arrière-plan
   qui vide la file SQLite, pages web (tableau de bord, file « à revoir », détail avec image, champs
   signalés surlignés, formulaire de correction).
 - Critères : tests API via `TestClient` ; une facture déposée passe `queued` → `needs_review` →
@@ -160,6 +160,19 @@ déploiement en production, données réelles de clients (seulement des factures
   « CAD » serait lue en USD. Les symboles composés (CA$, A$, HK$…) sont reconnus.
 - **Un total que rien ne recoupe (ni HT, ni lignes complètes) part en révision** (`total_unverified`).
 - **N° de TVA d'un pays sans contrôle de clé connu (US…) : remarque, pas erreur.**
+
+- **Banc d'évaluation (reports/eval-2-qwen2.5-7b.md, 40 factures, 45 % de scans) : 0 erreur
+  silencieuse, rappel des anomalies 100 %, exactitude des champs principaux 94 %, 27 % des
+  factures propres en révision.** Les 2 échecs sont des délais Ollama dépassés (180 s) pendant
+  qu'un autre processus occupait le GPU ; retraitées seules, les deux sont approuvées et justes.
+  Un échec n'est jamais silencieux : le document passe `failed` et reste visible.
+- **IBAN et TVA sans étiquette : repli par expression régulière** (`domain/patterns.py`) quand le
+  LLM les manque, signalé par une remarque `filled_from_text`. L'IBAN des scans reste le champ le
+  plus faible (78 %), toujours rattrapé par la révision (clé de contrôle).
+- **Après une correction humaine, seules les règles sont rejouées** (`RULE_CODES`) ; les signaux
+  de lecture (ancrage, OCR, étiquettes) restent sur les champs non modifiés. Approuver malgré une
+  erreur exige une raison, journalisée.
+- **Dépôt : contenu vérifié par les premiers octets selon l'extension, 25 Mo au plus.**
 
 ## Écarts avec le prompt d'origine (et pourquoi)
 

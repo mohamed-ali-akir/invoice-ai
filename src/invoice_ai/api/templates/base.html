@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}invoice-ai{% endblock %}</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --muted:#667085; --line:#e4e7ec;
+          --ok:#127a3e; --ok-bg:#e7f6ec; --warn:#a15c07; --warn-bg:#fff4e0; --err:#b42318;
+          --err-bg:#fdecea; --accent:#2b59c3; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:var(--ink); color:#fff; padding:12px 24px; display:flex; gap:24px; align-items:center; }
+  header a { color:#cfd6e4; text-decoration:none; } header a:hover { color:#fff; }
+  header strong { font-size:16px; }
+  main { padding:24px; max-width:1400px; margin:auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
+  a { color:var(--accent); }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+  .s-approved { background:var(--ok-bg); color:var(--ok); }
+  .s-needs_review { background:var(--warn-bg); color:var(--warn); }
+  .s-failed { background:var(--err-bg); color:var(--err); }
+  .s-queued, .s-processing { background:#eef2ff; color:var(--accent); }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; }
+  .stat { flex:1; min-width:140px; }
+  .stat b { display:block; font-size:28px; }
+  .muted { color:var(--muted); }
+  button, .button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-block; }
+  button.secondary { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  input[type=text], input[type=date], input:not([type]) { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  .error-box { background:var(--err-bg); color:var(--err); padding:10px 12px; border-radius:6px; margin-bottom:12px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>invoice-ai</strong>
+  <a href="/">Tableau de bord</a>
+  <a href="/review">À revoir</a>
+  <a href="/docs">API</a>
+</header>
+<main>{% block content %}{% endblock %}</main>
+</body>
+</html>

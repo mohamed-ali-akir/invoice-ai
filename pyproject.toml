@@ -81,10 +81,12 @@ root_package = "invoice_ai"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Couches : l'interface dépend du pipeline, qui dépend des adaptateurs, qui dépendent du domaine"
+name = "Couches : CLI > API > travailleur et banc > pipeline > adaptateurs (OCR, LLM, stockage) > domaine"
 type = "layers"
 layers = [
-  "invoice_ai.api | invoice_ai.cli",
+  "invoice_ai.cli",
+  "invoice_ai.api",
+  "invoice_ai.worker | invoice_ai.evaluation",
   "invoice_ai.pipeline",
   "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage",
   "invoice_ai.domain",
@@ -100,6 +102,8 @@ source_modules = [
   "invoice_ai.extraction",
   "invoice_ai.storage",
   "invoice_ai.pipeline",
+  "invoice_ai.worker",
+  "invoice_ai.evaluation",
   "invoice_ai.api",
 ]
 forbidden_modules = ["invoice_ai.synth"]
