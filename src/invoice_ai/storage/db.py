@@ -1,0 +1,461 @@
+"""Stockage SQLite : documents, résultats d'extraction, corrections humaines, journal.
+
+La table `documents` sert aussi de file de traitement (colonne `status`) : un travailleur réclame
+le plus ancien document `queued` dans une seule requête `UPDATE … RETURNING`, ce qui reste sûr
+avec plusieurs travailleurs. Une connexion par opération : simple et sans partage entre threads.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from invoice_ai.domain.document import OcrDocument, OcrWord
+from invoice_ai.domain.grounding import FieldEvidence
+from invoice_ai.domain.models import Invoice, Issue, RawInvoice
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (status IN
+        ('queued', 'processing', 'approved', 'needs_review', 'failed')),
+    error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    vendor_key TEXT,
+    number_key TEXT,
+    reviewed_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS documents_status ON documents (status, id);
+CREATE INDEX IF NOT EXISTS documents_number ON documents (vendor_key, number_key);
+
+CREATE TABLE IF NOT EXISTS extractions (
+    document_id INTEGER PRIMARY KEY REFERENCES documents (id),
+    raw_json TEXT NOT NULL,
+    invoice_json TEXT NOT NULL,
+    issues_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    confidence_json TEXT NOT NULL,
+    ocr_kind TEXT NOT NULL,
+    ocr_text TEXT NOT NULL,
+    ocr_confidence REAL NOT NULL,
+    pages_json TEXT NOT NULL,
+    timings_json TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL REFERENCES documents (id),
+    field TEXT NOT NULL,
+    old_value TEXT,
+    new_value TEXT,
+    reviewer TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL REFERENCES documents (id),
+    action TEXT NOT NULL,
+    detail TEXT,
+    at TEXT NOT NULL
+);
+"""
+
+
+MAX_ATTEMPTS = 3
+"""Un document qui a fait tomber le processus 3 fois n'est plus remis en file."""
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def match_key(text: str | None) -> str | None:
+    """Clé de rapprochement pour les doublons : sans casse, espaces ni ponctuation."""
+    if not text:
+        return None
+    key = "".join(ch for ch in text.casefold() if ch.isalnum())
+    return key or None
+
+
+@dataclass(frozen=True)
+class DocumentRow:
+    id: int
+    filename: str
+    path: str
+    sha256: str
+    status: str
+    error: str | None
+    attempts: int
+    reviewed_by: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class StoredExtraction:
+    raw: RawInvoice
+    invoice: Invoice
+    issues: list[Issue]
+    evidence: dict[str, dict[str, Any]]
+    confidence: dict[str, float]
+    ocr_kind: str
+    ocr_text: str
+    ocr_confidence: float
+    pages: list[dict[str, int]]
+    timings: dict[str, float]
+    model: str
+
+
+def _evidence_json(evidence: dict[str, FieldEvidence], document: OcrDocument) -> str:
+    page_of: dict[int, int] = {}
+    for page in document.pages:
+        for ocr_word in page.words:
+            page_of[id(ocr_word)] = page.number
+
+    def word(w: OcrWord) -> dict[str, Any]:
+        b = w.bbox
+        return {
+            "text": w.text,
+            "confidence": round(w.confidence, 3),
+            "page": page_of.get(id(w), 1),
+            "bbox": [b.left, b.top, b.width, b.height],
+        }
+
+    data = {
+        path: {
+            "value": ev.value,
+            "match": round(ev.match, 3),
+            "ocr_confidence": round(ev.ocr_confidence, 3),
+            "words": [word(w) for w in ev.words],
+        }
+        for path, ev in evidence.items()
+    }
+    return json.dumps(data, ensure_ascii=False)
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    # --- Documents et file ---------------------------------------------------------------
+
+    def add_document(
+        self, source: Path, storage_dir: Path, filename: str | None = None
+    ) -> tuple[DocumentRow, bool]:
+        """Copie le fichier dans `storage_dir` et le met en file. Renvoie (ligne, nouveau ?).
+
+        Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité.
+        `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
+        """
+        name = filename or source.name
+        content = source.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        with self.connect() as db:
+            existing = db.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
+            if existing:
+                return _row(existing), False
+            storage_dir.mkdir(parents=True, exist_ok=True)
+            stored = storage_dir / f"{digest[:16]}{source.suffix.lower()}"
+            stored.write_bytes(content)
+            stamp = now()
+            cursor = db.execute(
+                "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, 'queued', ?, ?)",
+                (name, str(stored), digest, stamp, stamp),
+            )
+            document_id = cursor.lastrowid
+            assert document_id is not None
+            self._event(db, document_id, "queued", name)
+            row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+            return _row(row), True
+
+    def claim_next(self) -> DocumentRow | None:
+        """Réclame le plus ancien document en file (atomique)."""
+        with self.connect() as db:
+            row = db.execute(
+                "UPDATE documents SET status = 'processing', attempts = attempts + 1,"
+                " updated_at = ? WHERE id = (SELECT id FROM documents WHERE status = 'queued'"
+                " ORDER BY id LIMIT 1) RETURNING *",
+                (now(),),
+            ).fetchone()
+            return _row(row) if row else None
+
+    def requeue_stale(self) -> int:
+        """Au démarrage : un document resté `processing` (arrêt brutal) repart en file, sauf
+        s'il a déjà épuisé ses tentatives (il a sans doute causé l'arrêt) : il passe en échec."""
+        with self.connect() as db:
+            stamp = now()
+            db.execute(
+                "UPDATE documents SET status = 'failed', updated_at = ?,"
+                " error = 'abandon après ' || attempts || ' tentatives interrompues'"
+                " WHERE status = 'processing' AND attempts >= ?",
+                (stamp, MAX_ATTEMPTS),
+            )
+            return db.execute(
+                "UPDATE documents SET status = 'queued', updated_at = ? WHERE status = 'processing'",
+                (stamp,),
+            ).rowcount
+
+    def get(self, document_id: int) -> DocumentRow | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+            return _row(row) if row else None
+
+    def documents(self, status: str | None = None, limit: int = 200) -> list[DocumentRow]:
+        with self.connect() as db:
+            if status:
+                rows = db.execute(
+                    "SELECT * FROM documents WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM documents ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [_row(r) for r in rows]
+
+    def counts(self) -> dict[str, int]:
+        with self.connect() as db:
+            rows = db.execute("SELECT status, COUNT(*) FROM documents GROUP BY status").fetchall()
+            return {r[0]: r[1] for r in rows}
+
+    def is_duplicate(self, document_id: int, vendor: str, number: str) -> bool:
+        """Une autre facture (non échouée) du même fournisseur porte-t-elle ce numéro ?"""
+        with self.connect() as db:
+            return _duplicate_of(db, document_id, match_key(vendor), match_key(number)) is not None
+
+    # --- Résultats -----------------------------------------------------------------------
+
+    def save_result(
+        self,
+        document_id: int,
+        *,
+        status: str,
+        raw: RawInvoice,
+        invoice: Invoice,
+        issues: list[Issue],
+        evidence: dict[str, FieldEvidence],
+        confidence: dict[str, float],
+        document: OcrDocument,
+        timings: dict[str, float],
+        model: str,
+    ) -> str:
+        """Enregistre le résultat et renvoie le statut final.
+
+        Le contrôle des doublons est refait ici, dans une transaction `BEGIN IMMEDIATE` (un seul
+        écrivain à la fois) : deux travailleurs qui traitent en même temps deux fichiers portant
+        le même numéro ne peuvent pas approuver les deux.
+        """
+        pages = [{"number": p.number, "width": p.width, "height": p.height} for p in document.pages]
+        vendor_key = match_key(invoice.vendor.name)
+        number_key = match_key(invoice.invoice_number)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            other = _duplicate_of(db, document_id, vendor_key, number_key)
+            if other is not None and not any(i.code == "duplicate" for i in issues):
+                issues = [
+                    *issues,
+                    Issue(
+                        code="duplicate",
+                        field="invoice_number",
+                        severity="error",
+                        message=f"facture {invoice.invoice_number} de {invoice.vendor.name} "
+                        f"déjà reçue (document {other})",
+                    ),
+                ]
+                confidence = {**confidence, "invoice_number": 0.0}
+                status = "needs_review"
+            db.execute(
+                "INSERT OR REPLACE INTO extractions (document_id, raw_json, invoice_json,"
+                " issues_json, evidence_json, confidence_json, ocr_kind, ocr_text,"
+                " ocr_confidence, pages_json, timings_json, model, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    document_id,
+                    raw.model_dump_json(),
+                    invoice.model_dump_json(),
+                    json.dumps([i.model_dump() for i in issues], ensure_ascii=False),
+                    _evidence_json(evidence, document),
+                    json.dumps({k: round(v, 3) for k, v in confidence.items()}),
+                    document.kind,
+                    document.text,
+                    document.mean_confidence,
+                    json.dumps(pages),
+                    json.dumps({k: round(v, 3) for k, v in timings.items()}),
+                    model,
+                    now(),
+                ),
+            )
+            db.execute(
+                "UPDATE documents SET status = ?, error = NULL, vendor_key = ?, number_key = ?,"
+                " updated_at = ? WHERE id = ?",
+                (status, vendor_key, number_key, now(), document_id),
+            )
+            self._event(db, document_id, status, f"{len(issues)} problème(s)")
+        return status
+
+    def mark_failed(self, document_id: int, error: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE documents SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                (error, now(), document_id),
+            )
+            self._event(db, document_id, "failed", error)
+
+    def extraction(self, document_id: int) -> StoredExtraction | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM extractions WHERE document_id = ?", (document_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return StoredExtraction(
+            raw=RawInvoice.model_validate_json(row["raw_json"]),
+            invoice=Invoice.model_validate_json(row["invoice_json"]),
+            issues=[Issue.model_validate(i) for i in json.loads(row["issues_json"])],
+            evidence=json.loads(row["evidence_json"]),
+            confidence=json.loads(row["confidence_json"]),
+            ocr_kind=row["ocr_kind"],
+            ocr_text=row["ocr_text"],
+            ocr_confidence=row["ocr_confidence"],
+            pages=json.loads(row["pages_json"]),
+            timings=json.loads(row["timings_json"]),
+            model=row["model"],
+        )
+
+    # --- Révision humaine ----------------------------------------------------------------
+
+    def apply_review(
+        self,
+        document_id: int,
+        *,
+        invoice: Invoice,
+        corrections: dict[str, tuple[str | None, str | None]],
+        issues: list[Issue],
+        confidence: dict[str, float],
+        reviewer: str,
+        approve: bool,
+        override_reason: str | None = None,
+    ) -> None:
+        """Enregistre la facture corrigée, ses problèmes recalculés, l'historique champ par
+        champ et la décision. Une approbation malgré des erreurs garde sa raison au journal."""
+        with self.connect() as db:
+            stamp = now()
+            for path, (old, new) in corrections.items():
+                db.execute(
+                    "INSERT INTO corrections (document_id, field, old_value, new_value, reviewer,"
+                    " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (document_id, path, old, new, reviewer, stamp),
+                )
+            db.execute(
+                "UPDATE extractions SET invoice_json = ?, issues_json = ?, confidence_json = ?"
+                " WHERE document_id = ?",
+                (
+                    invoice.model_dump_json(),
+                    json.dumps([i.model_dump() for i in issues], ensure_ascii=False),
+                    json.dumps({k: round(v, 3) for k, v in confidence.items()}),
+                    document_id,
+                ),
+            )
+            status = "approved" if approve else "needs_review"
+            db.execute(
+                "UPDATE documents SET status = ?, reviewed_by = ?, vendor_key = ?,"
+                " number_key = ?, updated_at = ? WHERE id = ?",
+                (
+                    status,
+                    reviewer,
+                    match_key(invoice.vendor.name),
+                    match_key(invoice.invoice_number),
+                    stamp,
+                    document_id,
+                ),
+            )
+            action = "approved_by_human" if approve else "corrected"
+            detail = f"{len(corrections)} correction(s) par {reviewer}"
+            if override_reason:
+                codes = ", ".join(sorted({i.code for i in issues if i.severity == "error"}))
+                action = "approved_with_override"
+                detail += f" ; erreurs restantes : {codes} ; raison : {override_reason}"
+            self._event(db, document_id, action, detail)
+
+    def corrections(self, document_id: int) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT field, old_value, new_value, reviewer, created_at FROM corrections"
+                " WHERE document_id = ? ORDER BY id",
+                (document_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def events(self, document_id: int) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT action, detail, at FROM events WHERE document_id = ? ORDER BY id",
+                (document_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def _event(db: sqlite3.Connection, document_id: int, action: str, detail: str | None) -> None:
+        db.execute(
+            "INSERT INTO events (document_id, action, detail, at) VALUES (?, ?, ?, ?)",
+            (document_id, action, detail, now()),
+        )
+
+
+def _duplicate_of(
+    db: sqlite3.Connection, document_id: int, vendor_key: str | None, number_key: str | None
+) -> int | None:
+    if vendor_key is None or number_key is None:
+        return None
+    row = db.execute(
+        "SELECT id FROM documents WHERE vendor_key = ? AND number_key = ? AND id != ?"
+        " AND status IN ('approved', 'needs_review') ORDER BY id LIMIT 1",
+        (vendor_key, number_key, document_id),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _row(row: sqlite3.Row) -> DocumentRow:
+    return DocumentRow(
+        id=row["id"],
+        filename=row["filename"],
+        path=row["path"],
+        sha256=row["sha256"],
+        status=row["status"],
+        error=row["error"],
+        attempts=row["attempts"],
+        reviewed_by=row["reviewed_by"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )

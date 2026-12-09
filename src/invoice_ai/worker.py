@@ -1,0 +1,104 @@
+"""Travailleur de file : réclame les documents `queued`, les traite, enregistre le résultat."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+
+from invoice_ai.domain.document import OcrDocument
+from invoice_ai.domain.rules import RuleContext
+from invoice_ai.extraction.extractor import Extractor
+from invoice_ai.ocr.loader import LoadedDocument
+from invoice_ai.pipeline import process_document
+from invoice_ai.storage.db import Store
+
+log = logging.getLogger(__name__)
+
+
+def local_today() -> date:
+    return datetime.now().astimezone().date()
+
+
+def page_image_path(files_dir: Path, document_id: int, page: int) -> Path:
+    """Image de la page telle que vue par l'OCR (même repère que les boîtes des mots)."""
+    return files_dir / f"{document_id}-p{page}.jpg"
+
+
+@dataclass
+class Worker:
+    store: Store
+    loader: Callable[[Path], LoadedDocument]
+    extractor: Extractor
+    model: str
+    today: Callable[[], date] = local_today
+    stop: threading.Event = field(default_factory=threading.Event)
+
+    def process_one(self) -> bool:
+        """Traite un document s'il y en a un en file. Renvoie False si la file est vide."""
+        row = self.store.claim_next()
+        if row is None:
+            return False
+        document_id = row.id
+        context = RuleContext(
+            today=self.today(),
+            is_duplicate=lambda vendor, number: self.store.is_duplicate(
+                document_id, vendor, number
+            ),
+        )
+        loaded: list[LoadedDocument] = []
+
+        def load(path: Path) -> OcrDocument:
+            loaded.append(self.loader(path))
+            return loaded[0].document
+
+        try:
+            result = process_document(
+                Path(row.path), loader=load, extractor=self.extractor, context=context
+            )
+            if result.status == "failed" or result.raw is None or result.invoice is None:
+                self.store.mark_failed(document_id, result.error or "échec sans message")
+                status = "failed"
+            else:
+                assert result.document is not None
+                for number, image in enumerate(loaded[0].images, start=1):
+                    target = page_image_path(Path(row.path).parent, document_id, number)
+                    image.convert("RGB").save(target, quality=85)
+                status = self.store.save_result(
+                    document_id,
+                    status=result.status,
+                    raw=result.raw,
+                    invoice=result.invoice,
+                    issues=result.issues,
+                    evidence=result.evidence,
+                    confidence=result.field_confidence(),
+                    document=result.document,
+                    timings=result.timings,
+                    model=self.model,
+                )
+        except Exception as exc:  # un bug ne doit pas tuer le travailleur ni bloquer la file
+            log.exception("document %s : erreur inattendue", document_id)
+            self.store.mark_failed(document_id, f"erreur inattendue : {exc!r}")
+            return True
+        log.info("document %s : %s", document_id, status)
+        return True
+
+    def run(self, poll_seconds: float = 1.0) -> None:
+        """Boucle jusqu'à l'arrêt. Une panne de la base (verrou, disque) est journalisée et
+        retentée : le document en cours reste `processing` et repartira au prochain démarrage."""
+        while not self.stop.is_set():
+            try:
+                busy = self.process_one()
+            except Exception:
+                log.exception("travailleur : erreur de la base, nouvel essai")
+                busy = False
+            if not busy:
+                self.stop.wait(poll_seconds)
+
+    def start(self) -> threading.Thread:
+        thread = threading.Thread(target=self.run, name="invoice-worker", daemon=True)
+        thread.start()
+        return thread
