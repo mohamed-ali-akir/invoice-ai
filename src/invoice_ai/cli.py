@@ -30,6 +30,18 @@ def cmd_synth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ocr(args: argparse.Namespace) -> int:
+    from invoice_ai.ocr import load_document
+
+    doc = load_document(Path(args.file))
+    print(f"source : {doc.kind} ({len(doc.pages)} page(s))")
+    print(f"mots : {len(doc.words)}")
+    print(f"confiance moyenne : {doc.mean_confidence:.3f}")
+    print()
+    print(doc.text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invoice-ai", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -42,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     synth.add_argument("--anomaly-ratio", type=float, default=0.25)
     synth.add_argument("--ref-date", help="date de référence AAAA-MM-JJ (défaut : aujourd'hui)")
     synth.set_defaults(func=cmd_synth)
+
+    ocr = sub.add_parser("ocr", help="lire un PDF ou une image : texte et confiance moyenne")
+    ocr.add_argument("file")
+    ocr.set_defaults(func=cmd_ocr)
     return parser
 
 
