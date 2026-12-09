@@ -1,0 +1,156 @@
+# invoice-ai
+
+## Objectif
+
+Traiter automatiquement les factures d'une entreprise qui en reçoit des centaines par jour :
+lire le document (PDF numérique ou scan), extraire les champs importants dans une structure typée,
+valider le résultat par des règles déterministes, et envoyer en révision humaine tout ce qui est
+douteux ou incertain. Le reste est approuvé sans intervention.
+
+Le projet sert aussi à apprendre trois sujets : l'OCR de scans, la sortie structurée d'un LLM,
+la validation de données. Il sert de vitrine (dépôt GitHub public).
+
+## Utilisateurs et cas d'usage
+
+- **Service comptable** : dépose des factures (une ou par lot), récupère les données validées.
+- **Réviseur humain** : ouvre la file « à revoir », voit pourquoi chaque facture est signalée
+  (champ, règle, confiance), corrige les champs et approuve.
+- **Développeur** : lance un banc d'évaluation sur des factures synthétiques à vérité connue.
+
+## Périmètre
+
+Inclus :
+- Entrées : PDF numérique (couche texte), PDF scanné, images (PNG, JPG, TIFF).
+- Langues : français et anglais. Devises courantes (EUR, USD, GBP, CHF…).
+- Champs : numéro, date, échéance, fournisseur (nom, adresse, n° TVA, IBAN), client (nom, adresse),
+  devise, sous-total HT, TVA (taux et montant), total TTC, lignes (désignation, quantité, prix
+  unitaire, montant), bon de commande.
+- Validation : champs obligatoires, formats, sommes de contrôle (TVA intracom, IBAN), cohérence
+  arithmétique, dates, doublons, ancrage dans le texte OCR, confiance OCR.
+- Décision par facture : `approved` / `needs_review` (avec raisons) / `failed`.
+- API HTTP, file de traitement, page web de révision, CLI de traitement par lot, banc d'évaluation.
+
+Exclu : authentification multi-utilisateur, export vers un ERP, écriture manuscrite,
+déploiement en production, données réelles de clients (seulement des factures synthétiques).
+
+## Contraintes techniques
+
+- Windows 11, Python 3.12, venv local `.venv`.
+- OCR : Tesseract 5.4 (installé par winget), données `eng` + `fra` dans `.tessdata/`.
+- LLM : local via Ollama (`qwen2.5:7b` par défaut), sortie JSON contrainte par schéma.
+  Pas de clé API cloud. GPU RTX 3070 8 Go.
+- Stockage : SQLite. Web : FastAPI + Jinja2, sans framework front.
+
+## Définition de « terminé »
+
+1. `python scripts/check.py` renvoie 0 (lint, format, types, frontières, tests).
+2. Banc d'évaluation `invoice-ai eval` sur au moins 40 factures synthétiques (moitié scans dégradés,
+   un quart avec anomalies plantées) :
+   - **erreurs silencieuses = 0** : aucune facture `approved` avec un champ principal faux
+     (numéro, date, fournisseur, devise, total) ;
+   - rappel des anomalies plantées ≥ 95 % (signalées en `needs_review`) ;
+   - exactitude des champs principaux ≥ 90 % sur l'ensemble ;
+   - taux de révision affiché (pas d'objectif dur, mais suivi).
+3. Parcours web réel : déposer un scan, le voir traité, ouvrir la facture signalée, voir les champs
+   en cause, corriger, approuver ; le statut passe à `approved` et la correction est gardée.
+   Preuve : capture du navigateur.
+4. Dépôt GitHub public avec README vitrine et CI verte.
+
+## Jalons
+
+### J1 — Socle, outillage et générateur de factures synthétiques
+- [x] Livrable : structure `src/invoice_ai`, frontières par import-linter, `scripts/check.py`,
+  hooks Claude (Stop, formatter), permissions, agent relecteur, CLAUDE.md, générateur de factures
+  synthétiques (PDF + scans dégradés + anomalies plantées + vérité terrain JSON).
+- Critères : `check.py` renvoie 0 ; casser un test fait échouer le Stop hook (code 2) ;
+  `invoice-ai synth --n 6 --out data/synth-demo` produit 6 factures et leur vérité.
+- Commande : `.venv/Scripts/python scripts/check.py`
+- Preuve produit réel : sortie de la commande `synth` + capture d'un scan généré.
+- Dépend de : —
+- Effort : medium
+
+### J2 — Domaine : schéma, normalisation, règles, décision
+- [ ] Livrable : modèles Pydantic (`Invoice`, `Party`, `LineItem`), normalisation des dates et
+  montants FR/EN, moteur de règles (`Issue` avec champ, gravité, code, message), confiance par champ,
+  décision `approved`/`needs_review`.
+- Critères : chaque règle a un test positif et négatif ; date numérique ambiguë (`03/04/2026`) sur un
+  document anglais → signalée, même avec une devise (un fournisseur britannique peut facturer en USD) ;
+  sur un document français, JJ/MM sans ambiguïté ; `1 234,56` et `1,234.56` → `1234.56` ; TVA FR et IBAN à clé fausse → erreur.
+- Commande : `check.py`
+- Preuve produit réel : `invoice-ai validate <truth.json>` sur une facture saine et une piégée.
+- Dépend de : J1 — Parallélisable avec : J3
+- Effort : high (schéma de données)
+
+### J3 — OCR : PDF, prétraitement, Tesseract avec confiance par mot
+- [ ] Livrable : `ocr.load_document` (PDF numérique → couche texte, confiance 1 ; PDF scanné ou
+  image → rastérisation, niveaux de gris, redressement, débruitage, binarisation, Tesseract
+  `image_to_data`), sortie `OcrDocument` (texte, mots, confiance, boîtes, page).
+- Critères : sur les scans synthétiques, le numéro et le total de la vérité apparaissent dans le
+  texte OCR ≥ 90 % des cas ; redressement corrige ±3° ; test sur PDF numérique sans Tesseract.
+- Commande : `check.py`
+- Preuve produit réel : `invoice-ai ocr <scan.png>` affiche le texte et la confiance moyenne.
+- Dépend de : J1 — Parallélisable avec : J2
+- Effort : medium
+
+### J4 — Extraction structurée par LLM, ancrage et confiance
+- [ ] Livrable : schéma brut d'extraction (valeurs telles qu'écrites), client Ollama avec
+  `format` = schéma JSON, prompt, validation Pydantic avec une relance qui renvoie l'erreur au
+  modèle, ancrage de chaque valeur dans le texte OCR (flou), confiance par champ = f(ancrage,
+  confiance OCR, règles).
+- Critères : extracteur factice pour les tests (pas d'Ollama dans `check.py`) ; test marqué `llm`
+  qui passe avec Ollama ; une valeur inventée (absente du texte) → confiance basse → révision.
+- Commande : `check.py` + `pytest -m llm`
+- Preuve produit réel : `invoice-ai process <scan.png>` affiche le JSON, les problèmes et la décision.
+- Dépend de : J2, J3
+- Effort : high (interface LLM, schéma)
+
+### J5 — Pipeline, stockage, traitement par lot, banc d'évaluation
+- [ ] Livrable : pipeline de bout en bout, SQLite (documents, extractions, problèmes, corrections),
+  détection de doublons, `invoice-ai process <dossier>` en lot, `invoice-ai eval` (exactitude par
+  champ, erreurs silencieuses, rappel des anomalies, taux de révision, temps par facture).
+- Critères : critère 2 de « terminé » atteint ; rapport écrit dans `reports/eval-*.md`.
+- Commande : `check.py` + `invoice-ai eval data/synth-eval`
+- Preuve produit réel : rapport d'évaluation.
+- Dépend de : J4
+- Effort : medium
+
+### J6 — API, file de traitement et page de révision humaine
+- [ ] Livrable : FastAPI (dépôt, liste, détail, correction, approbation), travailleur en arrière-plan
+  qui vide la file SQLite, pages web (tableau de bord, file « à revoir », détail avec image, champs
+  signalés surlignés, formulaire de correction).
+- Critères : tests API via `TestClient` ; une facture déposée passe `queued` → `needs_review` →
+  `approved` après correction ; la correction est historisée.
+- Commande : `check.py`
+- Preuve produit réel : capture du parcours dans le navigateur.
+- Dépend de : J5
+- Effort : medium
+
+### J7 — Vitrine : README, CI, dépôt public
+- [ ] Livrable : README (problème, architecture, résultats du banc, captures, lancement), workflow
+  GitHub Actions (check sur Ubuntu avec Tesseract), dépôt public `invoice-ai`.
+- Critères : CI verte sur `main` ; aucune donnée personnelle ni secret dans l'historique.
+- Preuve : lien du dépôt et du run CI vert.
+- Dépend de : J6
+- Effort : medium
+
+## Décisions prises (et pourquoi)
+
+- **Le LLM recopie, le code normalise.** Le schéma d'extraction demande les valeurs telles
+  qu'écrites (`"03/04/2026"`, `"1 234,56 €"`) ; la conversion en `date`/`Decimal` est faite par du
+  code testé. Un 7B se trompe souvent sur les conversions ; une règle déterministe non, et elle peut
+  signaler l'ambiguïté (JJ/MM ou MM/JJ) au lieu de deviner.
+- **Pas de confiance « auto-déclarée » par le LLM.** Elle est mal calibrée. La confiance vient de
+  signaux mesurables : la valeur est-elle présente dans le texte OCR, avec quelle confiance OCR, et
+  passe-t-elle les règles.
+- **PDF numérique → couche texte, pas d'OCR.** Plus rapide et exact ; l'OCR ne sert qu'aux scans.
+- **qwen2.5:7b par défaut**, configurable (`INVOICE_AI_MODEL`). Le banc d'évaluation tranche.
+- **Factures synthétiques uniquement** : vérité terrain connue, aucune donnée personnelle dans un
+  dépôt public.
+- **File de traitement dans SQLite** (colonne `status`) plutôt que Redis/Celery : survit à un
+  redémarrage, zéro service en plus, suffisant pour des centaines de factures par jour.
+- **Vérification : `scripts/check.py`** (pas de `make` sous Windows).
+
+## Écarts avec le prompt d'origine (et pourquoi)
+
+- « Valider les bons résultats » est interprété comme : approbation automatique seulement si aucune
+  règle n'échoue et si chaque champ principal a une confiance suffisante. Tout le reste va en révision.

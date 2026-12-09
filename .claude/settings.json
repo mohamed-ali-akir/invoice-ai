@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/Scripts/python scripts/check.py*)",
+      "Bash(.venv/Scripts/invoice-ai *)",
+      "Bash(.venv/Scripts/python -m pytest*)"
+    ],
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(./.env*)", "Read(./secrets/**)"]
+  },
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "bash .claude/hooks/check.sh" } ] }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [ { "type": "command", "command": ".venv/Scripts/python .claude/hooks/format.py" } ]
+      }
+    ]
+  }
+}

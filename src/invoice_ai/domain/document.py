@@ -1,0 +1,72 @@
+"""Contrat entre l'OCR et le reste du système : le texte lu, mot par mot, avec sa confiance.
+
+Produit par `invoice_ai.ocr`, consommé par l'extraction (texte envoyé au LLM) et par la validation
+(ancrage des valeurs extraites, confiance OCR par champ, surlignage dans l'interface).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+SourceKind = Literal["text_layer", "ocr"]
+
+
+@dataclass(frozen=True)
+class BBox:
+    """Boîte en pixels de l'image de la page (origine en haut à gauche)."""
+
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class OcrWord:
+    text: str
+    confidence: float
+    """Entre 0 et 1. Vaut 1 pour un mot lu dans la couche texte d'un PDF numérique."""
+    bbox: BBox
+    line: int
+    """Numéro de ligne dans la page (ordre de lecture), pour reconstituer le texte."""
+
+
+@dataclass(frozen=True)
+class OcrPage:
+    number: int
+    width: int
+    height: int
+    words: tuple[OcrWord, ...]
+
+    def lines(self) -> list[list[OcrWord]]:
+        grouped: dict[int, list[OcrWord]] = {}
+        for word in self.words:
+            grouped.setdefault(word.line, []).append(word)
+        return [sorted(ws, key=lambda w: w.bbox.left) for _, ws in sorted(grouped.items())]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(" ".join(w.text for w in line) for line in self.lines())
+
+
+@dataclass(frozen=True)
+class OcrDocument:
+    source: str
+    kind: SourceKind
+    pages: tuple[OcrPage, ...]
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(page.text for page in self.pages)
+
+    @property
+    def words(self) -> list[OcrWord]:
+        return [word for page in self.pages for word in page.words]
+
+    @property
+    def mean_confidence(self) -> float:
+        words = self.words
+        if not words:
+            return 0.0
+        return sum(w.confidence for w in words) / len(words)

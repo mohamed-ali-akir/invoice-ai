@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "invoice-ai"
+version = "0.1.0"
+description = "Invoice processing: OCR, LLM structured extraction, validation and human review"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+  "pydantic>=2.9",
+  "pytesseract>=0.3.13",
+  "pillow>=11",
+  "opencv-python-headless>=4.10",
+  "numpy>=2",
+  "pypdfium2>=4.30",
+  "httpx>=0.27",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "jinja2>=3.1",
+  "python-multipart>=0.0.9",
+  "rapidfuzz>=3.9",
+  "python-stdnum>=1.20",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.6",
+  "mypy>=1.11",
+  "import-linter>=2.1",
+  "reportlab>=4.2",
+  "faker>=30",
+]
+
+[project.scripts]
+invoice-ai = "invoice_ai.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/invoice_ai"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "DTZ", "PTH", "TID"]
+# E501 : le formatter gère la longueur du code ; les messages en français peuvent dépasser.
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.datetime.utcnow".msg = "Utilise datetime.now(UTC)."
+"pytesseract.image_to_string".msg = "Utilise invoice_ai.ocr (image_to_data) : il faut la confiance par mot."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["DTZ"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["invoice_ai"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["pytesseract.*", "pypdfium2.*", "reportlab.*", "stdnum.*", "faker.*", "cv2.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "llm: needs a running Ollama server (excluded from scripts/check.py)",
+]
+addopts = "-m 'not llm' -q"
+
+[tool.importlinter]
+root_package = "invoice_ai"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Couches : l'interface dépend du pipeline, qui dépend des adaptateurs, qui dépendent du domaine"
+type = "layers"
+layers = [
+  "invoice_ai.api | invoice_ai.cli",
+  "invoice_ai.pipeline",
+  "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage",
+  "invoice_ai.domain",
+]
+exhaustive = false
+
+[[tool.importlinter.contracts]]
+name = "Le générateur synthétique est un outil de test : le code de production ne l'importe pas"
+type = "forbidden"
+source_modules = [
+  "invoice_ai.domain",
+  "invoice_ai.ocr",
+  "invoice_ai.extraction",
+  "invoice_ai.storage",
+  "invoice_ai.pipeline",
+  "invoice_ai.api",
+]
+forbidden_modules = ["invoice_ai.synth"]
+
+[[tool.importlinter.contracts]]
+name = "Le domaine est pur : pas d'E/S, de réseau ni d'OCR"
+type = "forbidden"
+source_modules = ["invoice_ai.domain"]
+forbidden_modules = ["httpx", "pytesseract", "cv2", "pypdfium2", "sqlite3", "fastapi"]
