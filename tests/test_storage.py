@@ -154,3 +154,14 @@ def test_document_that_keeps_crashing_ends_failed(tmp_path: Path) -> None:
     row = store.get(doc_id)
     assert row is not None and row.status == "failed"
     assert row.error is not None and "tentatives" in row.error
+
+
+def test_failed_document_is_requeued_when_uploaded_again(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    doc_id = upload(tmp_path, store, b"x")
+    assert store.claim_next() is not None
+    store.mark_failed(doc_id, "Ollama injoignable")
+    row, new = store.add_document(tmp_path / "a.pdf", tmp_path / "files")
+    assert (row.id, row.status, row.error, new) == (doc_id, "queued", None, True)
+    assert store.events(doc_id)[-1]["action"] == "requeued"
+    assert store.claim_next() is not None

@@ -43,6 +43,11 @@ Les 2 échecs du banc sont des délais Ollama dépassés pendant qu'un autre pro
 GPU ; retraitées seules, les deux factures sont approuvées et justes. Un échec n'est jamais
 silencieux : le document passe en `failed` et reste visible.
 
+Une facture signalée, corrigée puis approuvée : la correction et chaque étape restent dans
+l'historique.
+
+![Correction d'une échéance et historique de la facture](docs/revision-correction.jpg)
+
 ## Stack
 
 | Couche | Outil |

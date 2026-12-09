@@ -174,14 +174,23 @@ class Store:
     ) -> tuple[DocumentRow, bool]:
         """Copie le fichier dans `storage_dir` et le met en file. Renvoie (ligne, nouveau ?).
 
-        Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité.
-        `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
+        Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité, sauf s'il
+        avait échoué (Ollama indisponible…) : le redéposer le remet en file avec de nouvelles
+        tentatives. `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
         """
         name = filename or source.name
         content = source.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         with self.connect() as db:
             existing = db.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
+            if existing and existing["status"] == "failed":
+                existing = db.execute(
+                    "UPDATE documents SET status = 'queued', attempts = 0, error = NULL,"
+                    " updated_at = ? WHERE id = ? RETURNING *",
+                    (now(), existing["id"]),
+                ).fetchone()
+                self._event(db, existing["id"], "requeued", "fichier redéposé après un échec")
+                return _row(existing), True
             if existing:
                 return _row(existing), False
             storage_dir.mkdir(parents=True, exist_ok=True)

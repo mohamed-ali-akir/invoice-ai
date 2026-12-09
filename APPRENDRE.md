@@ -267,3 +267,24 @@ def test_reject_needs_a_reason(
 - Comment conçois-tu l'interface de révision pour qu'un humain traite une facture signalée en
   moins d'une minute ? Que lui montres-tu, et dans quel ordre ?
 - Pourquoi enregistrer chaque correction champ par champ ? Que peux-tu en faire ensuite ?
+
+## J7 — Vitrine : README, CI, dépôt public
+
+### Choix techniques
+
+1. **La CI lance exactement la commande locale** (`python scripts/check.py`) sur Ubuntu avec le
+   Tesseract du système. Une seule définition de « vert », donc pas d'écart entre le poste et la CI.
+   Les tests n'appellent pas Ollama (extracteur oracle) : la CI reste rapide et sans GPU.
+2. **Le README n'affirme que ce qui a été mesuré** : les chiffres viennent du rapport du banc, la
+   commande de génération du banc a été rejouée et donne des vérités identiques.
+
+### Exercice
+
+Ajoute à la CI un job qui génère 4 factures (`invoice-ai synth --n 4 --scan-ratio 0`) puis lance
+`invoice-ai validate` sur le dossier et échoue si une facture propre est signalée. Le test est
+le job lui-même : il doit être vert sur `main`.
+
+### Questions d'entretien
+
+- Comment testes-tu en CI un système qui dépend d'un LLM local que la CI ne peut pas faire tourner ?
+- Qu'as-tu vérifié avant de rendre ce dépôt public ?

@@ -127,7 +127,7 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : medium
 
 ### J7 — Vitrine : README, CI, dépôt public
-- [ ] Livrable : README (problème, architecture, résultats du banc, captures, lancement), workflow
+- [x] Livrable : README (problème, architecture, résultats du banc, captures, lancement), workflow
   GitHub Actions (check sur Ubuntu avec Tesseract), dépôt public `invoice-ai`.
 - Critères : CI verte sur `main` ; aucune donnée personnelle ni secret dans l'historique.
 - Preuve : lien du dépôt et du run CI vert.
@@ -173,6 +173,19 @@ déploiement en production, données réelles de clients (seulement des factures
   de lecture (ancrage, OCR, étiquettes) restent sur les champs non modifiés. Approuver malgré une
   erreur exige une raison, journalisée.
 - **Dépôt : contenu vérifié par les premiers octets selon l'extension, 25 Mo au plus.**
+
+- **Un fichier en échec redéposé repart en file** (tentatives remises à zéro, événement
+  `requeued`). Trouvé pendant la preuve finale : avant, la déduplication par empreinte renvoyait
+  l'ancienne ligne en échec et rien ne permettait de réessayer.
+
+## Preuves de « terminé » (9 décembre 2026)
+
+1. `scripts/check.py` : « check : tout passe » (194 tests, dont 1 marqué `llm`).
+2. `reports/eval-2-qwen2.5-7b.md` : 0 erreur silencieuse, rappel 100 %, champs principaux 94 %.
+3. Navigateur : `docs/revision-detail.jpg`, `docs/revision-approbation.jpg` (approbation malgré
+   une erreur, raison journalisée), `docs/revision-correction.jpg` (échéance corrigée, approuvée,
+   correction gardée).
+4. https://github.com/mohamed-ali-akir/invoice-ai (public), CI `check` verte sur `main`.
 
 ## Écarts avec le prompt d'origine (et pourquoi)
 
