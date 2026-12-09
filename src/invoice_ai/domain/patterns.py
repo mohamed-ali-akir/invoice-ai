@@ -1,0 +1,50 @@
+"""Champs très structurés (IBAN, n° de TVA) : un motif sur le texte est plus fiable qu'un LLM.
+
+Mesuré sur le banc (reports/eval-1-qwen2.5-7b.md) : qwen2.5:7b oubliait l'IBAN dans 45 % des
+factures, car il est en pied de page, loin du bloc fournisseur. Quand le LLM ne renvoie rien mais
+que le document porte un IBAN ou un n° de TVA étiqueté, on le reprend du texte, et on le signale.
+Les sommes de contrôle de `rules.py` s'appliquent ensuite comme pour une valeur extraite.
+"""
+
+from __future__ import annotations
+
+import re
+
+from invoice_ai.domain.models import Issue, RawInvoice
+
+IBAN = re.compile(r"\bIBAN\b\s*[:：]?\s*([A-Z]{2}\s?\d{2}(?:\s?[A-Z0-9]){10,30})", re.I)
+VAT = re.compile(
+    r"\b(?:N[°o]\s*(?:de\s+)?)?(?:TVA|VAT)(?:\s*intracom\w*)?\s*(?:No\b\.?|N[°o]|number|#)?"
+    r"\s*[:：]?\s*([A-Z]{2,3}[\s.-]?[0-9][0-9A-Z\s.-]{6,16}[0-9A-Z])",
+    re.I,
+)
+
+
+def _first(pattern: re.Pattern[str], text: str) -> str | None:
+    for match in pattern.finditer(text):
+        value = re.sub(r"[\s.-]", "", match.group(1)).upper()
+        if any(ch.isdigit() for ch in value):
+            return value
+    return None
+
+
+def fill_missing_ids(raw: RawInvoice, text: str) -> tuple[RawInvoice, list[Issue]]:
+    issues = []
+    vendor = raw.vendor
+    updates: dict[str, str] = {}
+    if not vendor.iban and (iban := _first(IBAN, text)):
+        updates["iban"] = iban
+    if not vendor.vat_id and (vat := _first(VAT, text)):
+        updates["vat_id"] = vat
+    for name, value in updates.items():
+        issues.append(
+            Issue(
+                code="filled_from_text",
+                field=f"vendor.{name}",
+                severity="info",
+                message=f"{name} absent de l'extraction, repris du texte par motif : {value}",
+            )
+        )
+    if not updates:
+        return raw, []
+    return raw.model_copy(update={"vendor": vendor.model_copy(update=updates)}), issues

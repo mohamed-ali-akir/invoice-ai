@@ -208,3 +208,20 @@ def test_normalize_full_invoice_collects_issues() -> None:
         ("ambiguous_date", "invoice_date"),
         ("unparseable_amount", "line_items.0.amount"),
     }
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("VAT No GB557616907", "GB557616907"),
+        ("N° TVA : FR 76 753645563", "FR76753645563"),
+        ("IBAN : FR15 0961 7733 6717", "FR15096177336717"),
+        ("TVA intracommunautaire FR76753645563", "FR76753645563"),
+    ],
+)
+def test_compact_id_drops_copied_label(text: str, expected: str) -> None:
+    assert compact_id(text) == expected
+
+
+def test_norwegian_vat_prefix_is_not_taken_for_a_label() -> None:
+    assert compact_id("VAT NO123456789MVA") == "NO123456789MVA"

@@ -305,11 +305,19 @@ def parse_date(
 # --- Identifiants --------------------------------------------------------------------------
 
 
+ID_LABEL = re.compile(
+    r"^\s*(?:n[°o]\s*(?:de\s+)?)?(?:tva|vat|iban)(?:\s*intracom\w*)?"
+    r"(?:\s*(?:no\b\.?|n°|number|#))?\s*[:：]?\s*",
+    re.I,
+)
+
+
 def compact_id(text: str | None) -> str | None:
-    """Numéro de TVA, IBAN : majuscules, sans espaces ni ponctuation."""
+    """Numéro de TVA, IBAN : sans l'étiquette recopiée (`"VAT No GB…"`), majuscules, sans espaces
+    ni ponctuation."""
     if text is None:
         return None
-    value = re.sub(r"[^A-Za-z0-9]", "", text).upper()
+    value = re.sub(r"[^A-Za-z0-9]", "", ID_LABEL.sub("", text)).upper()
     return value or None
 
 

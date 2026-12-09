@@ -35,7 +35,35 @@ class RuleContext:
 Rule = Callable[[Invoice, RuleContext], list[Issue]]
 
 
+RULE_CODES = frozenset(
+    {
+        "missing_field",
+        "total_mismatch",
+        "total_unverified",
+        "line_amount_mismatch",
+        "line_sum_mismatch",
+        "tax_rate_mismatch",
+        "invalid_vat",
+        "unverifiable_vat",
+        "invalid_iban",
+        "date_in_future",
+        "date_too_old",
+        "due_before_issue",
+        "due_far",
+        "unknown_currency",
+        "non_positive_total",
+        "same_party",
+        "duplicate",
+    }
+)
+"""Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
+doublons), donc on peut les recalculer après une correction humaine. Les autres signaux (ancrage,
+OCR, étiquettes) décrivent la lecture du document et ne se recalculent pas."""
+
+
 def _issue(code: str, field: str | None, severity: Severity, message: str) -> Issue:
+    if code not in RULE_CODES:
+        raise ValueError(f"code de règle non déclaré dans RULE_CODES : {code}")
     return Issue(code=code, field=field, severity=severity, message=message)
 
 
@@ -238,6 +266,27 @@ def total_positive(inv: Invoice, _: RuleContext) -> list[Issue]:
     return [_issue("non_positive_total", "total", "warning", f"total {inv.total} ≤ 0 (avoir ?)")]
 
 
+def distinct_parties(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Fournisseur et client identiques : l'un des deux a été mal lu."""
+    vendor, customer = _compact(inv.vendor.name), _compact(inv.customer.name)
+    if vendor is None or vendor != customer:
+        return []
+    return [
+        _issue(
+            "same_party",
+            "vendor.name",
+            "error",
+            f"fournisseur et client portent le même nom ({inv.vendor.name})",
+        )
+    ]
+
+
+def _compact(text: str | None) -> str | None:
+    if not text:
+        return None
+    return "".join(ch for ch in text.casefold() if ch.isalnum()) or None
+
+
 def not_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
     if ctx.is_duplicate is None or not inv.vendor.name or not inv.invoice_number:
         return []
@@ -263,6 +312,7 @@ RULES: tuple[Rule, ...] = (
     dates_plausible,
     currency_known,
     total_positive,
+    distinct_parties,
     not_duplicate,
 )
 
