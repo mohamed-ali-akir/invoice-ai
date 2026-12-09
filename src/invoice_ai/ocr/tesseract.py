@@ -1,0 +1,78 @@
+"""Appel de Tesseract (`image_to_data`) et conversion en mots avec confiance et boîtes."""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Any
+
+import pytesseract
+from PIL import Image
+
+from invoice_ai.domain.document import BBox, OcrWord
+from invoice_ai.ocr.preprocess import Gray
+from invoice_ai.ocr.settings import TesseractSettings, load_settings
+
+TESSERACT_CONFIG = "--oem 1 --psm 3"
+_O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O(?=[0-9])")
+
+
+class TesseractUnavailableError(RuntimeError):
+    pass
+
+
+def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dict[str, list[Any]]:
+    settings = settings or load_settings()
+    pytesseract.pytesseract.tesseract_cmd = settings.binary
+    if settings.tessdata is not None:
+        # Passé par l'environnement : `--tessdata-dir` casse sous Windows si le chemin a des espaces.
+        os.environ["TESSDATA_PREFIX"] = str(settings.tessdata)
+    try:
+        data: dict[str, list[Any]] = pytesseract.image_to_data(
+            Image.fromarray(image),
+            lang=settings.lang,
+            config=TESSERACT_CONFIG,
+            output_type=pytesseract.Output.DICT,
+        )
+    except pytesseract.TesseractNotFoundError as error:
+        raise TesseractUnavailableError(
+            f"Tesseract introuvable ({settings.binary}) : installe-le ou règle INVOICE_AI_TESSERACT."
+        ) from error
+    return data
+
+
+def fix_o_zero(text: str) -> str:
+    """Remplace « O » par « 0 » entre une majuscule ou un chiffre et un chiffre (`FACO3475`).
+
+    Le modèle de langue de Tesseract préfère une lettre après des lettres : il lit `INVO1451`,
+    `FRO6005961230` ou `GBO7VTEQ…` dans les identifiants. Mesuré sur 60 scans synthétiques, c'est
+    l'essentiel des numéros de facture, n° TVA et IBAN manqués. Un vrai « O » suivi d'un chiffre
+    (`PO12`) serait changé à tort ; la validation des identifiants en aval (sommes de contrôle)
+    reste le garde-fou.
+    """
+    return _O_BEFORE_DIGIT.sub("0", text)
+
+
+def words_from_data(data: dict[str, list[Any]]) -> tuple[OcrWord, ...]:
+    """Mots non vides de confiance connue, texte passé par `fix_o_zero`, confiance ramenée à 0..1.
+
+    Le numéro de ligne suit l'ordre d'apparition des triplets (block, par, line) de Tesseract,
+    qui est son ordre de lecture.
+    """
+    line_ids: dict[tuple[int, int, int], int] = {}
+    words: list[OcrWord] = []
+    for i, raw_text in enumerate(data["text"]):
+        text = fix_o_zero(str(raw_text).strip())
+        confidence = float(data["conf"][i])
+        if not text or confidence < 0:
+            continue
+        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
+        line = line_ids.setdefault(key, len(line_ids))
+        bbox = BBox(
+            left=int(data["left"][i]),
+            top=int(data["top"][i]),
+            width=max(1, int(data["width"][i])),
+            height=max(1, int(data["height"][i])),
+        )
+        words.append(OcrWord(text=text, confidence=confidence / 100, bbox=bbox, line=line))
+    return tuple(words)

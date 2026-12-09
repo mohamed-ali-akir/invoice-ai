@@ -56,6 +56,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ocr(args: argparse.Namespace) -> int:
+    from invoice_ai.ocr import load_document
+
+    doc = load_document(Path(args.file))
+    print(f"source : {doc.kind} ({len(doc.pages)} page(s))")
+    print(f"mots : {len(doc.words)}")
+    print(f"confiance moyenne : {doc.mean_confidence:.3f}")
+    print()
+    print(doc.text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invoice-ai", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -72,6 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
     check = sub.add_parser("validate", help="valider une facture synthétique (extraction oracle)")
     check.add_argument("truth", help="fichier .truth.json produit par `synth`")
     check.set_defaults(func=cmd_validate)
+
+    ocr = sub.add_parser("ocr", help="lire un PDF ou une image : texte et confiance moyenne")
+    ocr.add_argument("file")
+    ocr.set_defaults(func=cmd_ocr)
     return parser
 
 
