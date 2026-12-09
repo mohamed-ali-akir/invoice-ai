@@ -1,0 +1,417 @@
+"""Normalisation déterministe : chaînes brutes recopiées par le LLM → types forts.
+
+Principe : ne jamais deviner en silence. Quand une chaîne admet deux lectures (`03/04/2026`,
+`1,234`), on renvoie la lecture la plus probable **et** un problème `ambiguous_*` qui envoie la
+facture en révision.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal, InvalidOperation
+
+from invoice_ai.domain.models import (
+    Invoice,
+    Issue,
+    Language,
+    LineItem,
+    Party,
+    RawInvoice,
+    RawParty,
+)
+
+# --- Devises -------------------------------------------------------------------------------
+
+ISO_CURRENCIES = frozenset(
+    [
+        "EUR",
+        "USD",
+        "GBP",
+        "CHF",
+        "CAD",
+        "AUD",
+        "JPY",
+        "CNY",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "CZK",
+        "HUF",
+        "RON",
+        "BGN",
+        "MAD",
+        "TND",
+        "DZD",
+        "XOF",
+        "XAF",
+        "INR",
+        "BRL",
+        "MXN",
+        "ZAR",
+        "SGD",
+        "HKD",
+        "NZD",
+        "TRY",
+        "AED",
+        "SAR",
+    ]
+)
+# Symboles composés d'abord : « CA$ » ne doit pas être lu « $ ».
+SYMBOLS: tuple[tuple[str, str], ...] = (
+    ("US$", "USD"),
+    ("CA$", "CAD"),
+    ("AU$", "AUD"),
+    ("NZ$", "NZD"),
+    ("HK$", "HKD"),
+    ("C$", "CAD"),
+    ("A$", "AUD"),
+    ("S$", "SGD"),
+    ("€", "EUR"),
+    ("£", "GBP"),
+    ("$", "USD"),
+    ("¥", "JPY"),
+)
+SHARED_SYMBOLS = {"$": "USD, CAD, AUD…", "¥": "JPY ou CNY"}
+"""Symboles seuls qui désignent plusieurs devises : la lecture retenue est signalée."""
+WORDS = {"euro": "EUR", "euros": "EUR", "dollar": "USD", "dollars": "USD", "pound": "GBP"}
+
+
+@dataclass(frozen=True)
+class Currency:
+    code: str | None
+    shared_symbol: str | None = None
+    """Renseigné quand la devise vient d'un symbole partagé (`$`, `¥`)."""
+
+
+def parse_currency(text: str | None) -> Currency:
+    """`"€"` → EUR, `"eur"` → EUR, `"CA$"` → CAD. Code inconnu : renvoyé en majuscules."""
+    if text is None or not text.strip():
+        return Currency(None)
+    cleaned = text.strip()
+    for symbol, code in SYMBOLS:
+        if cleaned == symbol:
+            return Currency(code, symbol if symbol in SHARED_SYMBOLS else None)
+    if cleaned.lower() in WORDS:
+        return Currency(WORDS[cleaned.lower()])
+    code = re.sub(r"[^A-Za-z]", "", cleaned).upper()
+    return Currency(code or None)
+
+
+def currency_from_amount(text: str | None) -> Currency:
+    """Devise déduite d'un montant écrit (`"£1,076.98"`, `"1234.56 EUR"`, `"CA$12.00"`)."""
+    if not text:
+        return Currency(None)
+    match = re.search(r"\b([A-Z]{3})\b", text)
+    if match and match.group(1) in ISO_CURRENCIES:
+        return Currency(match.group(1))
+    for symbol, code in SYMBOLS:
+        if symbol in text:
+            return Currency(code, symbol if symbol in SHARED_SYMBOLS else None)
+    return Currency(None)
+
+
+# --- Montants ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Parsed[T]:
+    value: T | None
+    ambiguous: bool = False
+    error: str | None = None
+
+
+TYPOGRAPHY = str.maketrans({"−": "-", "–": "-", "—": "-", " ": " ", " ": " ", "’": "'"})
+"""Signes moins Unicode → `-` ; espaces insécables → espace ; apostrophe typographique → `'`."""
+TAX_WORDS = frozenset({"TTC", "HT", "HTVA", "TVAC"})
+WORD = re.compile(r"\b[A-Za-z]{2,4}\b")
+THOUSANDS_ONLY = " '"
+
+
+def _strip_decorations(text: str) -> str:
+    """Retire symboles et codes de devise, et les mentions TTC/HT. Rien d'autre."""
+    for symbol, _ in SYMBOLS:
+        text = text.replace(symbol, " ")
+    return WORD.sub(
+        lambda m: " " if m[0].upper() in ISO_CURRENCIES | TAX_WORDS else m[0], text
+    ).strip()
+
+
+def _valid_groups(integer: str, separators: str) -> bool:
+    """`1 234 567` / `1.234.567` : premier groupe de 1 à 3 chiffres, puis groupes de 3."""
+    parts = re.split(f"[{re.escape(separators)}]", integer) if separators else [integer]
+    if len(parts) == 1:
+        return parts[0].isdigit()
+    return (
+        1 <= len(parts[0]) <= 3
+        and parts[0].isdigit()
+        and all(len(p) == 3 and p.isdigit() for p in parts[1:])
+    )
+
+
+def parse_amount(text: str | None, language: Language | None = None) -> Parsed[Decimal]:
+    """Montant écrit → `Decimal`. Grammaire stricte : tout ce qui n'est pas un montant est une erreur.
+
+    Accepté : `"1 234,56 €"`, `"1.234,56"`, `"1,234.56"`, `"£1,076.98"`, `"1234.56 EUR"`,
+    `"(12.00)"`, `"−12,00"` (moins Unicode), `"1'234.50"`.
+    Refusé (erreur, jamais une valeur inventée) : texte autour (`"Net 30: 1,200.00"`), plusieurs
+    nombres (`"2 x 10,00"`), lettres dans les chiffres (`"1O0,00"`, confusion OCR O/0).
+
+    Un séparateur unique suivi de exactement trois chiffres (`"1,234"`, `"1.234"`) peut être un
+    séparateur de milliers ou décimal. Lecture selon la langue, et ambiguïté signalée sauf quand
+    la convention de la langue est sans équivoque (virgule de milliers en anglais, point de
+    milliers en français). `"0,125"` : un groupe de milliers ne commence pas par 0, donc décimal.
+    """
+    if text is None or not text.strip():
+        return Parsed(None)
+    body = _strip_decorations(text.translate(TYPOGRAPHY))
+    negative = False
+    if body.startswith("(") and body.endswith(")"):
+        negative, body = True, body[1:-1].strip()
+    if body.startswith("-"):
+        negative, body = True, body[1:].strip()
+    if not body or not re.fullmatch(r"\d[\d .,']*", body) or body[-1] in " .,'":
+        return Parsed(None, error=f"montant illisible « {text} »")
+
+    marks = [c for c in body if c in ".,"]
+    ambiguous = False
+    decimal_sep = ""
+    if len(set(marks)) == 2:
+        decimal_sep = marks[-1]
+        if marks.count(decimal_sep) > 1:
+            return Parsed(None, error=f"montant illisible « {text} »")
+    elif marks:
+        sep = marks[0]
+        integer, _, last = body.rpartition(sep)
+        if len(marks) == 1 and len(last) != 3:
+            decimal_sep = sep
+        elif len(marks) == 1:
+            leading_zero = integer.replace(" ", "").replace("'", "") == "0"
+            conventional_thousands = (language == "en" and sep == ",") or (
+                language == "fr" and sep == "."
+            )
+            decimal_reading = leading_zero or (language == "fr" and sep == ",")
+            decimal_reading = decimal_reading or (language == "en" and sep == ".")
+            decimal_sep = sep if decimal_reading else ""
+            ambiguous = not leading_zero and not conventional_thousands
+
+    if decimal_sep:
+        integer, _, fraction = body.rpartition(decimal_sep)
+    else:
+        integer, fraction = body, ""
+    other_mark = {".": ",", ",": "."}.get(decimal_sep, ".,")
+    thousands = THOUSANDS_ONLY + other_mark
+    if not _valid_groups(integer, thousands) or (fraction and not fraction.isdigit()):
+        return Parsed(None, error=f"montant illisible « {text} »")
+    digits = re.sub(r"\D", "", integer) + (f".{fraction}" if fraction else "")
+    try:
+        value = Decimal(digits)
+    except InvalidOperation:
+        return Parsed(None, error=f"montant illisible « {text} »")
+    return Parsed(-value if negative else value, ambiguous=ambiguous)
+
+
+EXEMPT = re.compile(r"exempt|exon[ée]r|n/?a\b|non applicable|autoliquidation|reverse charge", re.I)
+
+
+def parse_rate(text: str | None, language: Language | None = None) -> Parsed[Decimal]:
+    """`"20 %"`, `"VAT 20%"`, `"5,5"` → `Decimal`. Un taux n'a jamais de séparateur de milliers."""
+    if text is None or not text.strip():
+        return Parsed(None)
+    if EXEMPT.search(text):
+        return Parsed(Decimal(0))
+    match = re.search(r"\d+(?:[.,]\d+)?", text)
+    if not match:
+        return Parsed(None, error=f"taux illisible « {text} »")
+    return Parsed(Decimal(match.group(0).replace(",", ".")))
+
+
+# --- Dates ---------------------------------------------------------------------------------
+
+MONTHS = {
+    # anglais
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4,
+    "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7, "august": 8, "aug": 8,
+    "september": 9, "sep": 9, "sept": 9, "october": 10, "oct": 10, "november": 11, "nov": 11,
+    "december": 12, "dec": 12,
+    # français
+    "janvier": 1, "janv": 1, "février": 2, "fevrier": 2, "févr": 2, "fevr": 2, "mars": 3,
+    "avril": 4, "avr": 4, "mai": 5, "juin": 6, "juillet": 7, "juil": 7, "août": 8, "aout": 8,
+    "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12, "déc": 12,
+}  # fmt: skip
+
+ISO_DATE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
+NUMERIC_DATE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$")
+MONTH_FIRST = re.compile(r"^([a-zéûè]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$")
+DAY_FIRST = re.compile(r"^(\d{1,2})(?:er|st|nd|rd|th)?\s+([a-zéûè]+)\.?,?\s+(\d{4})$")
+
+
+def _year(text: str) -> int:
+    year = int(text)
+    return year + 2000 if year < 100 else year
+
+
+def _make(year: int, month: int, day: int, raw: str) -> Parsed[date]:
+    try:
+        return Parsed(date(year, month, day))
+    except ValueError:
+        return Parsed(None, error=f"date impossible « {raw} »")
+
+
+def parse_date(
+    text: str | None, language: Language | None = None, currency: str | None = None
+) -> Parsed[date]:
+    """Date écrite → `date`.
+
+    Formats : ISO, numérique (`04/03/2026`, `4.3.26`), en toutes lettres (FR et EN).
+    Une date numérique dont jour et mois sont tous deux ≤ 12 (et différents) est ambiguë :
+    - document français : toujours JJ/MM, pas d'ambiguïté ;
+    - document anglais : lecture probable selon la devise (USD → MM/JJ, sinon JJ/MM),
+      **et** signalée ambiguë, car un fournisseur britannique peut facturer en dollars.
+    """
+    if text is None or not text.strip():
+        return Parsed(None)
+    raw = text.strip()
+    lowered = re.sub(r"\s+", " ", raw.lower())
+
+    if match := ISO_DATE.match(lowered):
+        return _make(int(match[1]), int(match[2]), int(match[3]), raw)
+
+    if match := NUMERIC_DATE.match(lowered):
+        first, second, year = int(match[1]), int(match[2]), _year(match[3])
+        if first > 12:
+            return _make(year, second, first, raw)
+        if second > 12:
+            return _make(year, first, second, raw)
+        if language == "fr" or first == second:
+            return _make(year, second, first, raw)
+        month_first = currency == "USD"
+        parsed = _make(year, first, second, raw) if month_first else _make(year, second, first, raw)
+        return Parsed(parsed.value, ambiguous=True, error=parsed.error)
+
+    if match := MONTH_FIRST.match(lowered):
+        month = MONTHS.get(match[1])
+        if month:
+            return _make(int(match[3]), month, int(match[2]), raw)
+    if match := DAY_FIRST.match(lowered):
+        month = MONTHS.get(match[2])
+        if month:
+            return _make(int(match[3]), month, int(match[1]), raw)
+    return Parsed(None, error=f"date illisible « {raw} »")
+
+
+# --- Identifiants --------------------------------------------------------------------------
+
+
+def compact_id(text: str | None) -> str | None:
+    """Numéro de TVA, IBAN : majuscules, sans espaces ni ponctuation."""
+    if text is None:
+        return None
+    value = re.sub(r"[^A-Za-z0-9]", "", text).upper()
+    return value or None
+
+
+def clean_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    value = re.sub(r"\s+", " ", text).strip(" :#")
+    return value or None
+
+
+# --- Facture complète ----------------------------------------------------------------------
+
+
+@dataclass
+class Normalized:
+    invoice: Invoice
+    issues: list[Issue] = field(default_factory=list)
+
+
+def normalize(raw: RawInvoice) -> Normalized:
+    """`RawInvoice` → `Invoice`, avec un `Issue` par valeur illisible ou ambiguë."""
+    issues: list[Issue] = []
+    language = raw.language
+    currency_read = parse_currency(raw.currency)
+    if currency_read.code is None:
+        currency_read = currency_from_amount(raw.total)
+    currency = currency_read.code
+    if currency_read.shared_symbol:
+        symbol = currency_read.shared_symbol
+        issues.append(
+            Issue(
+                code="shared_currency_symbol",
+                field="currency",
+                # « $ » seul : USD dans l'immense majorité des cas, simple remarque.
+                # « ¥ » seul : JPY ou CNY à parts comparables, révision.
+                severity="info" if symbol == "$" else "warning",
+                message=f"symbole « {symbol} » seul ({SHARED_SYMBOLS[symbol]}) : lu {currency}",
+            )
+        )
+
+    def amount(path: str, text: str | None) -> Decimal | None:
+        parsed = parse_amount(text, language)
+        _report(issues, path, parsed, text, "amount")
+        return parsed.value
+
+    def when(path: str, text: str | None) -> date | None:
+        parsed = parse_date(text, language, currency)
+        _report(issues, path, parsed, text, "date")
+        return parsed.value
+
+    rate = parse_rate(raw.tax_rate, language)
+    _report(issues, "tax_rate", rate, raw.tax_rate, "rate")
+
+    lines = [
+        LineItem(
+            description=clean_text(item.description),
+            quantity=amount(f"line_items.{i}.quantity", item.quantity),
+            unit_price=amount(f"line_items.{i}.unit_price", item.unit_price),
+            amount=amount(f"line_items.{i}.amount", item.amount),
+        )
+        for i, item in enumerate(raw.line_items)
+    ]
+    invoice = Invoice(
+        language=language,
+        invoice_number=clean_text(raw.invoice_number),
+        invoice_date=when("invoice_date", raw.invoice_date),
+        due_date=when("due_date", raw.due_date),
+        currency=currency,
+        vendor=_party(raw.vendor),
+        customer=_party(raw.customer),
+        subtotal=amount("subtotal", raw.subtotal),
+        tax_rate=rate.value,
+        tax_amount=amount("tax_amount", raw.tax_amount),
+        total=amount("total", raw.total),
+        purchase_order=clean_text(raw.purchase_order),
+        line_items=lines,
+    )
+    return Normalized(invoice, issues)
+
+
+def _party(raw: RawParty) -> Party:
+    return Party(
+        name=clean_text(raw.name),
+        address=clean_text(raw.address),
+        vat_id=compact_id(raw.vat_id),
+        iban=compact_id(raw.iban),
+    )
+
+
+def _report[T](
+    issues: list[Issue], path: str, parsed: Parsed[T], text: str | None, kind: str
+) -> None:
+    if parsed.error:
+        issues.append(
+            Issue(code=f"unparseable_{kind}", field=path, severity="error", message=parsed.error)
+        )
+    elif parsed.ambiguous:
+        message = (
+            f"« {text} » : jour/mois ambigu, lecture retenue {parsed.value}"
+            if kind == "date"
+            else f"« {text} » : séparateur ambigu (milliers ou décimales), lu {parsed.value}"
+        )
+        issues.append(
+            Issue(code=f"ambiguous_{kind}", field=path, severity="warning", message=message)
+        )

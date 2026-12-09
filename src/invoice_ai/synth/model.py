@@ -119,6 +119,44 @@ class SynthInvoice:
         converted: dict[str, Any] = conv(raw)
         return converted
 
+    @classmethod
+    def from_truth(cls, data: dict[str, Any]) -> SynthInvoice:
+        """Inverse de `truth()` (les clés en plus, comme `file` ou `scan`, sont ignorées)."""
+
+        def day(value: str | None) -> date | None:
+            return date.fromisoformat(value) if value else None
+
+        issued = day(data["invoice_date"])
+        assert issued is not None
+        return cls(
+            id=data["id"],
+            language=data["language"],
+            country=data["country"],
+            template=data["template"],
+            date_style=data["date_style"],
+            invoice_number=data["invoice_number"],
+            invoice_date=issued,
+            due_date=day(data["due_date"]),
+            currency=data["currency"],
+            vendor=Party(**data["vendor"]),
+            customer=Party(**data["customer"]),
+            lines=[
+                Line(
+                    description=line["description"],
+                    quantity=Decimal(line["quantity"]),
+                    unit_price=Decimal(line["unit_price"]),
+                    amount=Decimal(line["amount"]),
+                )
+                for line in data["lines"]
+            ],
+            subtotal=Decimal(data["subtotal"]),
+            tax_rate=Decimal(data["tax_rate"]),
+            tax_amount=Decimal(data["tax_amount"]),
+            total=Decimal(data["total"]),
+            purchase_order=data["purchase_order"],
+            anomalies=list(data["anomalies"]),
+        )
+
 
 def money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)

@@ -1,0 +1,271 @@
+"""Règles de validation métier, déterministes et indépendantes du LLM.
+
+Chaque règle est une fonction `(Invoice, RuleContext) -> list[Issue]`. Une règle ne lève jamais
+d'exception sur une donnée manquante : elle ne s'applique pas, ou elle signale le manque.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import Decimal
+
+from stdnum import iban as std_iban
+from stdnum import vatin
+from stdnum.exceptions import InvalidComponent, ValidationError
+
+from invoice_ai.domain.models import Invoice, Issue, Severity
+from invoice_ai.domain.normalize import ISO_CURRENCIES
+
+TOLERANCE = Decimal("0.02")
+"""Écart toléré sur une somme : les arrondis ligne à ligne peuvent décaler d'un ou deux centimes."""
+
+DuplicateLookup = Callable[[str, str], bool]
+"""(nom du fournisseur, numéro de facture) → True si déjà reçue."""
+
+
+@dataclass(frozen=True)
+class RuleContext:
+    today: date
+    is_duplicate: DuplicateLookup | None = None
+    max_age_days: int = 365
+
+
+Rule = Callable[[Invoice, RuleContext], list[Issue]]
+
+
+def _issue(code: str, field: str | None, severity: Severity, message: str) -> Issue:
+    return Issue(code=code, field=field, severity=severity, message=message)
+
+
+def close(a: Decimal, b: Decimal, tolerance: Decimal = TOLERANCE) -> bool:
+    return abs(a - b) <= tolerance
+
+
+def required_fields(inv: Invoice, _: RuleContext) -> list[Issue]:
+    values = {
+        "invoice_number": inv.invoice_number,
+        "invoice_date": inv.invoice_date,
+        "vendor.name": inv.vendor.name,
+        "currency": inv.currency,
+        "total": inv.total,
+    }
+    return [
+        _issue("missing_field", path, "error", f"champ obligatoire absent : {path}")
+        for path, value in values.items()
+        if value is None
+    ]
+
+
+def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Recoupe le total avec ce qui est disponible : HT + TVA, HT seul, ou somme des lignes.
+
+    Sans ligne de TVA, le total doit égaler le HT (facture sans taxe). Sans aucun élément pour le
+    recouper, le total n'est pas vérifiable : un champ principal non recoupé part en révision.
+    """
+    if inv.total is None:
+        return []
+    tax = inv.tax_amount if inv.tax_amount is not None else Decimal(0)
+    base = inv.subtotal
+    source = "HT"
+    line_amounts = [line.amount for line in inv.line_items]
+    if base is None and line_amounts and all(a is not None for a in line_amounts):
+        base = sum((a for a in line_amounts if a is not None), Decimal(0))
+        source = "somme des lignes"
+    if base is None:
+        return [
+            _issue(
+                "total_unverified",
+                "total",
+                "warning",
+                "ni total HT ni lignes complètes : le total ne peut pas être recoupé",
+            )
+        ]
+    expected = base + tax
+    if close(expected, inv.total):
+        return []
+    tax_text = f" + TVA {inv.tax_amount}" if inv.tax_amount is not None else " (pas de TVA lue)"
+    return [
+        _issue(
+            "total_mismatch",
+            "total",
+            "error",
+            f"{source} {base}{tax_text} = {expected}, mais le total lu est {inv.total}",
+        )
+    ]
+
+
+def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    issues = []
+    for i, line in enumerate(inv.line_items):
+        if line.quantity is None or line.unit_price is None or line.amount is None:
+            continue
+        expected = line.quantity * line.unit_price
+        if not close(expected, line.amount):
+            issues.append(
+                _issue(
+                    "line_amount_mismatch",
+                    f"line_items.{i}.amount",
+                    "error",
+                    f"ligne {i + 1} : {line.quantity} × {line.unit_price} = {expected}, "
+                    f"montant lu {line.amount}",
+                )
+            )
+    amounts = [line.amount for line in inv.line_items]
+    if inv.subtotal is not None and amounts and all(a is not None for a in amounts):
+        total_lines = sum((a for a in amounts if a is not None), Decimal(0))
+        if not close(total_lines, inv.subtotal):
+            issues.append(
+                _issue(
+                    "line_sum_mismatch",
+                    "subtotal",
+                    "error",
+                    f"somme des lignes {total_lines} ≠ total HT {inv.subtotal}",
+                )
+            )
+    return issues
+
+
+def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    if inv.tax_rate is None or inv.subtotal is None or inv.tax_amount is None:
+        return []
+    expected = (inv.subtotal * inv.tax_rate / 100).quantize(Decimal("0.01"))
+    if close(expected, inv.tax_amount):
+        return []
+    return [
+        _issue(
+            "tax_rate_mismatch",
+            "tax_amount",
+            "warning",
+            f"{inv.tax_rate} % de {inv.subtotal} = {expected}, mais la TVA lue est {inv.tax_amount}",
+        )
+    ]
+
+
+def vat_id_valid(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Contrôle la clé du n° de TVA selon son préfixe pays (UE, Royaume-Uni, Suisse, Norvège…).
+
+    Préfixe que la bibliothèque ne sait pas contrôler (`US…`) : simple remarque, pas une erreur.
+    """
+    vat = inv.vendor.vat_id
+    if vat is None:
+        return []
+    try:
+        vatin.validate(vat)
+    except InvalidComponent:
+        return [
+            _issue(
+                "unverifiable_vat",
+                "vendor.vat_id",
+                "info",
+                f"n° de TVA {vat} : pays sans contrôle de clé disponible",
+            )
+        ]
+    except ValidationError as exc:
+        return [
+            _issue(
+                "invalid_vat",
+                "vendor.vat_id",
+                "error",
+                f"n° de TVA {vat} invalide ({type(exc).__name__}) : clé ou format faux",
+            )
+        ]
+    return []
+
+
+def iban_valid(inv: Invoice, _: RuleContext) -> list[Issue]:
+    account = inv.vendor.iban
+    if account is None:
+        return []
+    try:
+        std_iban.validate(account)
+    except ValidationError as exc:
+        return [
+            _issue(
+                "invalid_iban",
+                "vendor.iban",
+                "error",
+                f"IBAN {account} invalide ({type(exc).__name__}) : clé de contrôle fausse",
+            )
+        ]
+    return []
+
+
+def dates_plausible(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    issues = []
+    issued = inv.invoice_date
+    if issued is not None:
+        if issued > ctx.today + timedelta(days=1):
+            issues.append(
+                _issue("date_in_future", "invoice_date", "error", f"date {issued} dans le futur")
+            )
+        elif issued < ctx.today - timedelta(days=ctx.max_age_days):
+            issues.append(
+                _issue(
+                    "date_too_old",
+                    "invoice_date",
+                    "warning",
+                    f"date {issued} de plus de {ctx.max_age_days} jours",
+                )
+            )
+    if issued is not None and inv.due_date is not None:
+        if inv.due_date < issued:
+            issues.append(
+                _issue(
+                    "due_before_issue",
+                    "due_date",
+                    "error",
+                    f"échéance {inv.due_date} avant la date d'émission {issued}",
+                )
+            )
+        elif inv.due_date > issued + timedelta(days=180):
+            issues.append(
+                _issue("due_far", "due_date", "warning", f"échéance {inv.due_date} à plus de 180 j")
+            )
+    return issues
+
+
+def currency_known(inv: Invoice, _: RuleContext) -> list[Issue]:
+    if inv.currency is None or inv.currency in ISO_CURRENCIES:
+        return []
+    return [_issue("unknown_currency", "currency", "error", f"devise inconnue : {inv.currency}")]
+
+
+def total_positive(inv: Invoice, _: RuleContext) -> list[Issue]:
+    if inv.total is None or inv.total > 0:
+        return []
+    return [_issue("non_positive_total", "total", "warning", f"total {inv.total} ≤ 0 (avoir ?)")]
+
+
+def not_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    if ctx.is_duplicate is None or not inv.vendor.name or not inv.invoice_number:
+        return []
+    if not ctx.is_duplicate(inv.vendor.name, inv.invoice_number):
+        return []
+    return [
+        _issue(
+            "duplicate",
+            "invoice_number",
+            "error",
+            f"facture {inv.invoice_number} de {inv.vendor.name} déjà reçue",
+        )
+    ]
+
+
+RULES: tuple[Rule, ...] = (
+    required_fields,
+    totals_consistent,
+    lines_consistent,
+    tax_rate_consistent,
+    vat_id_valid,
+    iban_valid,
+    dates_plausible,
+    currency_known,
+    total_positive,
+    not_duplicate,
+)
+
+
+def validate(inv: Invoice, ctx: RuleContext, rules: tuple[Rule, ...] = RULES) -> list[Issue]:
+    return [issue for rule in rules for issue in rule(inv, ctx)]

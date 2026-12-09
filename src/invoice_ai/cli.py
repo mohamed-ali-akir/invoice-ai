@@ -30,6 +30,32 @@ def cmd_synth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Valide une facture synthétique en simulant une extraction parfaite (oracle)."""
+    import json
+
+    from invoice_ai.domain.decision import decide
+    from invoice_ai.domain.normalize import normalize
+    from invoice_ai.domain.rules import RuleContext, validate
+    from invoice_ai.synth.model import SynthInvoice
+    from invoice_ai.synth.raw import oracle_raw
+
+    truth = json.loads(Path(args.truth).read_text(encoding="utf-8"))
+    raw = oracle_raw(SynthInvoice.from_truth(truth))
+    result = normalize(raw)
+    issues = result.issues + validate(
+        result.invoice, RuleContext(today=date.fromisoformat(truth["ref_date"]))
+    )
+    decision = decide(issues)
+    print("brut (tel qu'imprimé) :", raw.model_dump_json(exclude_none=True))
+    print("normalisé :", result.invoice.model_dump_json(exclude_none=True))
+    print(f"anomalies plantées : {truth['anomalies'] or 'aucune'}")
+    for issue in issues:
+        print(f"  [{issue.severity}] {issue.code} ({issue.field}) : {issue.message}")
+    print(f"décision : {decision.status}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invoice-ai", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -42,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     synth.add_argument("--anomaly-ratio", type=float, default=0.25)
     synth.add_argument("--ref-date", help="date de référence AAAA-MM-JJ (défaut : aujourd'hui)")
     synth.set_defaults(func=cmd_synth)
+
+    check = sub.add_parser("validate", help="valider une facture synthétique (extraction oracle)")
+    check.add_argument("truth", help="fichier .truth.json produit par `synth`")
+    check.set_defaults(func=cmd_validate)
     return parser
 
 

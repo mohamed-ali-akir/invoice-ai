@@ -50,3 +50,50 @@ def test_negative_quantity_is_planted(tmp_path: Path) -> None:
   Quelles sont les limites d'un jeu de données synthétique ?
 - Pourquoi garder l'argent en `Decimal` plutôt qu'en `float` ? Donne un exemple où `float` donne
   un total faux.
+
+---
+
+## J2 — Domaine : schéma, normalisation, règles, décision
+
+### Choix techniques
+
+1. **Deux schémas : `RawInvoice` (chaînes recopiées) et `Invoice` (types forts).**
+   Le LLM ne convertit rien : il recopie `"03/04/2026"` et `"1 234,56 €"`. La conversion est faite
+   par `domain/normalize.py`, du code déterministe et testé. Raison : un modèle de 7 milliards de
+   paramètres se trompe souvent sur une conversion (virgule décimale, ordre jour/mois) **sans le
+   dire**. Le code, lui, sait reconnaître une ambiguïté et la signaler. Écarté : demander
+   directement au LLM un `date` ISO et un nombre (plus simple, mais erreurs silencieuses).
+2. **Une erreur de validation est une donnée, pas une exception.** Chaque règle renvoie une liste
+   d'`Issue` (code, champ, gravité, message). On peut tout afficher au réviseur d'un coup, compter
+   les problèmes par code, et mesurer les règles. Écarté : `raise ValidationError` à la première
+   erreur (on perd les suivantes, et une facture invalide n'est pas un bug du programme).
+3. **Trois gravités, une politique prudente.** `error` (faux ou manquant), `warning` (incertain),
+   `info` (remarque). Les deux premières envoient en révision. Le coût d'une révision inutile est
+   de quelques secondes d'un humain ; le coût d'une facture fausse payée est bien plus grand.
+4. **Sommes de contrôle avec `python-stdnum`.** Le n° de TVA FR a une clé (`(12 + 3 × (SIREN mod 97))
+   mod 97`), l'IBAN un modulo 97 sur l'IBAN réarrangé. Une erreur d'OCR sur un chiffre casse la clé :
+   c'est un détecteur d'erreurs de lecture gratuit.
+
+### Exercice
+
+Ajoute une règle `iban_country_matches_vat` dans `src/invoice_ai/domain/rules.py` : si le n° de TVA
+et l'IBAN du fournisseur sont présents et que leurs deux premières lettres (pays) diffèrent,
+lever un `warning` de code `country_mismatch` sur `vendor.iban`. Ajoute-la à `RULES`.
+
+```python
+def test_country_mismatch_is_a_warning() -> None:
+    inv = good_invoice(vendor=Party(name="X", vat_id="FR40303265045",
+                                    iban="DE89370400440532013000"))
+    issues = validate(inv, CTX)
+    assert ("country_mismatch", "vendor.iban") in codes(issues)
+    assert validate(good_invoice(), CTX) == []
+```
+
+(à mettre dans `tests/test_rules.py`)
+
+### Questions d'entretien
+
+- Pourquoi ne pas faire confiance au LLM pour convertir une date ou un montant ? Donne un exemple
+  d'entrée où la conversion est ambiguë et explique comment ton système la traite.
+- Ton système approuve automatiquement certaines factures. Quelle métrique surveilles-tu pour être
+  sûr qu'il n'approuve pas de factures fausses, et comment la mesures-tu sans données réelles ?

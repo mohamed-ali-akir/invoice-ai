@@ -70,9 +70,10 @@ déploiement en production, données réelles de clients (seulement des factures
 - Effort : medium
 
 ### J2 — Domaine : schéma, normalisation, règles, décision
-- [ ] Livrable : modèles Pydantic (`Invoice`, `Party`, `LineItem`), normalisation des dates et
-  montants FR/EN, moteur de règles (`Issue` avec champ, gravité, code, message), confiance par champ,
-  décision `approved`/`needs_review`.
+- [x] Livrable : modèles Pydantic (`Invoice`, `Party`, `LineItem`), normalisation des dates et
+  montants FR/EN (grammaire stricte : tout texte qui n'est pas un montant est une erreur), moteur de
+  règles (`Issue` avec champ, gravité, code, message), décision `approved`/`needs_review`.
+  La confiance par champ dépend de l'OCR : elle est livrée en J4 (ancrage).
 - Critères : chaque règle a un test positif et négatif ; date numérique ambiguë (`03/04/2026`) sur un
   document anglais → signalée, même avec une devise (un fournisseur britannique peut facturer en USD) ;
   sur un document français, JJ/MM sans ambiguïté ; `1 234,56` et `1,234.56` → `1234.56` ; TVA FR et IBAN à clé fausse → erreur.
@@ -149,6 +150,16 @@ déploiement en production, données réelles de clients (seulement des factures
 - **File de traitement dans SQLite** (colonne `status`) plutôt que Redis/Celery : survit à un
   redémarrage, zéro service en plus, suffisant pour des centaines de factures par jour.
 - **Vérification : `scripts/check.py`** (pas de `make` sous Windows).
+
+- **Le schéma JSON envoyé au LLM rend toutes les clés obligatoires (mais nullables).** Mesuré :
+  sans `required`, qwen2.5:7b omettait le numéro et la date sur 3 factures sur 3 ; avec, 4 sur 4
+  exactes. Le schéma est aussi joint au prompt, car Ollama l'impose sans le montrer au modèle.
+- **Symbole « $ » seul → USD avec une simple remarque (`info`), « ¥ » seul → révision.** Le dollar
+  seul désigne l'USD dans la grande majorité des factures en anglais ; le signaler bloquerait toutes
+  les factures américaines. Limite connue : une facture canadienne écrite « $ » sans « CA$ » ni
+  « CAD » serait lue en USD. Les symboles composés (CA$, A$, HK$…) sont reconnus.
+- **Un total que rien ne recoupe (ni HT, ni lignes complètes) part en révision** (`total_unverified`).
+- **N° de TVA d'un pays sans contrôle de clé connu (US…) : remarque, pas erreur.**
 
 ## Écarts avec le prompt d'origine (et pourquoi)
 
