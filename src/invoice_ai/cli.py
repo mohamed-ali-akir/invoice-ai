@@ -148,7 +148,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     out = Path(args.out or f"reports/eval-{stamp}.md")
     out.parent.mkdir(parents=True, exist_ok=True)
     title = f"Évaluation {stamp} : {folder} avec {client.model}"
-    out.write_text(report.markdown(title), encoding="utf-8")
+    out.write_text(report.markdown(title), encoding="utf-8", newline="\n")
     print(report.markdown(title))
     print(f"rapport : {out}")
     summary = report.summary()

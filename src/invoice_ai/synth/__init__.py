@@ -69,6 +69,8 @@ def generate(
             document = pdf_path
         truth["file"] = document.name
         truth_path = out_dir / f"{inv.id}.truth.json"
-        truth_path.write_text(json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8")
+        truth_path.write_text(
+            json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n"
+        )
         results.append(GeneratedFile(document=document, truth=truth_path, invoice=inv))
     return results
