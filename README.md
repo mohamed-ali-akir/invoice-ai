@@ -117,6 +117,7 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai user disable bob --data data/app      # ses sessions tombent aussitôt
 .venv/Scripts/invoice-ai user passwd alice --data data/app
 .venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
+.venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
 curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible
 ```
 

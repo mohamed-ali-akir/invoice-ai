@@ -119,10 +119,86 @@ MIGRATIONS: tuple[Migration, ...] = (
     ALTER TABLE documents ADD COLUMN flags TEXT NOT NULL DEFAULT '';
     """,
     lambda db: _backfill_flags(db),
+    lambda db: _create_audit_log(db),
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
 garde la dernière appliquée."""
+
+
+APPEND_ONLY = ("audit_log", "events", "corrections")
+"""Tables en ajout seul : la base refuse UPDATE et DELETE (déclencheurs de la migration 5)."""
+
+
+def audit_hash(prev_hash: str, payload: str) -> str:
+    """Maillon du journal : empreinte du maillon précédent et du contenu de l'entrée."""
+    return hashlib.sha256(f"{prev_hash}\n{payload}".encode()).hexdigest()
+
+
+def _audit_payload(table: str, row: int | None, document_id: int, data: dict[str, Any]) -> str:
+    content = {"table": table, "row": row, "document_id": document_id, **data}
+    return json.dumps(content, ensure_ascii=False, sort_keys=True)
+
+
+def _event_data(row: sqlite3.Row | tuple[Any, ...]) -> dict[str, Any]:
+    _, _, action, detail, at = row
+    return {"action": action, "detail": detail, "at": at}
+
+
+def _correction_data(row: sqlite3.Row | tuple[Any, ...]) -> dict[str, Any]:
+    _, _, field, old, new, reviewer, at = row
+    return {"field": field, "old_value": old, "new_value": new, "reviewer": reviewer, "at": at}
+
+
+EVENT_COLUMNS = "id, document_id, action, detail, at"
+CORRECTION_COLUMNS = "id, document_id, field, old_value, new_value, reviewer, created_at"
+
+
+def _create_audit_log(db: sqlite3.Connection) -> None:
+    """Journal d'audit chaîné (C2). Les événements et corrections déjà présents y entrent, dans
+    l'ordre chronologique, pour que la chaîne couvre toute la vie des documents."""
+    db.execute(
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, payload TEXT NOT NULL,"
+        " prev_hash TEXT NOT NULL, hash TEXT NOT NULL UNIQUE)"
+    )
+    for table in APPEND_ONLY:
+        for verb in ("UPDATE", "DELETE"):
+            db.execute(
+                f"CREATE TRIGGER {table}_no_{verb.lower()} BEFORE {verb} ON {table}"
+                f" BEGIN SELECT RAISE(ABORT, '{table} : journal en ajout seul'); END"
+            )
+    entries = [
+        (row[4], "events", row[0], _audit_payload("events", row[0], row[1], _event_data(row)))
+        for row in db.execute(f"SELECT {EVENT_COLUMNS} FROM events")
+    ] + [
+        (
+            row[6],
+            "corrections",
+            row[0],
+            _audit_payload("corrections", row[0], row[1], _correction_data(row)),
+        )
+        for row in db.execute(f"SELECT {CORRECTION_COLUMNS} FROM corrections")
+    ]
+    prev = ""
+    for _, _, _, payload in sorted(entries, key=lambda e: (e[0], e[1], e[2])):
+        digest = audit_hash(prev, payload)
+        db.execute(
+            "INSERT INTO audit_log (payload, prev_hash, hash) VALUES (?, ?, ?)",
+            (payload, prev, digest),
+        )
+        prev = digest
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    entries: int
+    head: str
+    """Empreinte du dernier maillon : à noter hors de la machine pour détecter une troncature."""
+    problems: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
 
 
 def _backfill_flags(db: sqlite3.Connection) -> None:
@@ -347,6 +423,7 @@ class Store:
     def connect(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
+        db.create_function("audit_hash", 2, audit_hash, deterministic=True)
         db.execute("PRAGMA foreign_keys = ON")
         try:
             with db:
@@ -731,13 +808,18 @@ class Store:
             stamp = now()
             flags = _parse_flags(current["flags"]) | fraud_flags(issues, corrections)
             if corrections:
-                db.execute("DELETE FROM approvals WHERE document_id = ?", (document_id,))
+                reset = db.execute("DELETE FROM approvals WHERE document_id = ?", (document_id,))
+                if reset.rowcount:
+                    data = {"reset": reset.rowcount, "by": reviewer, "at": stamp}
+                    self._audit(db, "approvals", None, document_id, data)
             for path, (old, new) in corrections.items():
-                db.execute(
+                cursor = db.execute(
                     "INSERT INTO corrections (document_id, field, old_value, new_value, reviewer,"
                     " created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (document_id, path, old, new, reviewer, stamp),
                 )
+                row = (cursor.lastrowid, document_id, path, old, new, reviewer, stamp)
+                self._audit(db, "corrections", cursor.lastrowid, document_id, _correction_data(row))
             db.execute(
                 "UPDATE extractions SET invoice_json = ?, issues_json = ?, confidence_json = ?"
                 " WHERE document_id = ?",
@@ -752,10 +834,12 @@ class Store:
             action = "corrected"
             detail = f"{len(corrections)} correction(s) par {reviewer}"
             if approve:
-                db.execute(
+                cursor = db.execute(
                     "INSERT INTO approvals (document_id, username, at) VALUES (?, ?, ?)",
                     (document_id, reviewer, stamp),
                 )
+                data = {"username": reviewer, "at": stamp}
+                self._audit(db, "approvals", cursor.lastrowid, document_id, data)
                 approvers = _approvers(db, document_id)
                 editors = {
                     r["reviewer"]
@@ -821,12 +905,67 @@ class Store:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    @staticmethod
-    def _event(db: sqlite3.Connection, document_id: int, action: str, detail: str | None) -> None:
-        db.execute(
+    @classmethod
+    def _event(
+        cls, db: sqlite3.Connection, document_id: int, action: str, detail: str | None
+    ) -> None:
+        at = now()
+        cursor = db.execute(
             "INSERT INTO events (document_id, action, detail, at) VALUES (?, ?, ?, ?)",
-            (document_id, action, detail, now()),
+            (document_id, action, detail, at),
         )
+        data = _event_data((cursor.lastrowid, document_id, action, detail, at))
+        cls._audit(db, "events", cursor.lastrowid, document_id, data)
+
+    @staticmethod
+    def _audit(
+        db: sqlite3.Connection,
+        table: str,
+        row: int | None,
+        document_id: int,
+        data: dict[str, Any],
+    ) -> None:
+        """Ajoute un maillon. La lecture du maillon précédent et l'écriture forment une seule
+        instruction : deux écritures concurrentes ne peuvent pas partir du même maillon."""
+        payload = _audit_payload(table, row, document_id, data)
+        db.execute(
+            "INSERT INTO audit_log (payload, prev_hash, hash)"
+            " SELECT ?, p, audit_hash(p, ?) FROM"
+            " (SELECT COALESCE((SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1), '') AS p)",
+            (payload, payload),
+        )
+
+    def verify_audit_log(self) -> AuditReport:
+        """Recalcule la chaîne et la confronte aux tables `events` et `corrections`."""
+        problems: list[str] = []
+        logged: dict[tuple[str, int], str] = {}
+        with self.connect() as db:
+            rows = db.execute("SELECT id, payload, prev_hash, hash FROM audit_log ORDER BY id")
+            expected_prev = ""
+            for entry in rows.fetchall():
+                if entry["hash"] != audit_hash(entry["prev_hash"], entry["payload"]):
+                    problems.append(f"entrée {entry['id']} modifiée")
+                if entry["prev_hash"] != expected_prev:
+                    problems.append(
+                        f"chaîne rompue à l'entrée {entry['id']} : entrée supprimée ou insérée"
+                    )
+                expected_prev = entry["hash"]
+                content = json.loads(entry["payload"])
+                if content["table"] in ("events", "corrections"):
+                    logged[(content["table"], content["row"])] = entry["payload"]
+            head = expected_prev
+            for table, columns, to_data in (
+                ("events", EVENT_COLUMNS, _event_data),
+                ("corrections", CORRECTION_COLUMNS, _correction_data),
+            ):
+                for row in db.execute(f"SELECT {columns} FROM {table}").fetchall():
+                    expected = _audit_payload(table, row[0], row[1], to_data(row))
+                    if logged.pop((table, row[0]), None) != expected:
+                        problems.append(f"{table} {row[0]} ne correspond plus au journal")
+            problems += [f"{table} {row} ne correspond plus au journal : ligne supprimée"
+                         for table, row in logged]  # fmt: skip
+            entries = db.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+        return AuditReport(entries=entries, head=head, problems=tuple(problems))
 
 
 def _duplicate_of(
