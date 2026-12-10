@@ -106,13 +106,13 @@ class LlmExtractor:
             try:
                 return RawInvoice.model_validate_json(content)
             except ValidationError as exc:
-                error = str(exc)
+                error = validation_summary(exc)
                 messages += [
                     {"role": "assistant", "content": content},
                     {
                         "role": "user",
                         "content": "Your JSON does not match the schema. Errors:\n"
-                        f"{error}\nReturn the corrected JSON only.",
+                        f"{exc}\nReturn the corrected JSON only.",
                     },
                 ]
         raise ExtractionError(f"réponse invalide après {self.max_attempts} essais : {error}")
@@ -131,3 +131,13 @@ class LlmExtractor:
 
 def dump_schema() -> str:
     return json.dumps(ollama_schema(), indent=2, ensure_ascii=False)
+
+
+def validation_summary(exc: ValidationError) -> str:
+    """Champ et nature de chaque erreur, sans la valeur reçue : ce message est journalisé, et la
+    valeur peut être un IBAN ou un nom lu dans la facture."""
+    parts = [
+        f"{'.'.join(str(p) for p in error['loc']) or '(racine)'} : {error['type']}"
+        for error in exc.errors(include_url=False, include_input=False, include_context=False)
+    ]
+    return "; ".join(parts)

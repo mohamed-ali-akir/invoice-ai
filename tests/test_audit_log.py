@@ -143,6 +143,7 @@ def test_old_events_are_brought_into_the_chain_by_the_migration(tmp_path: Path) 
     report = migrated.verify_audit_log()
     with migrated.connect() as db:
         rows = sum(
-            db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("events", "corrections")
+            db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("events", "corrections", "approvals")
         )
-    assert report.ok and report.entries == rows == 4
+    assert report.ok and report.entries == rows == 5
