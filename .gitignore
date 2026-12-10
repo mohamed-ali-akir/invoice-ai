@@ -15,3 +15,5 @@ __pycache__/
 .claude/progress.md
 .tessdata/
 .claude/worktrees/
+/reports/grille.json
+/reports/grille-preuves.json

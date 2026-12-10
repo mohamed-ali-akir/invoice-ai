@@ -73,6 +73,7 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 markers = [
   "llm: needs a running Ollama server (excluded from scripts/check.py)",
+  "grille(critere, cas): preuve d'un critère de GRILLE.md (scripts/grille.py)",
 ]
 addopts = "-m 'not llm' -q"
 
