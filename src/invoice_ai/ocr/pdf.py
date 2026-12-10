@@ -1,5 +1,6 @@
 """PDF : lecture de la couche texte (sans OCR) et rastérisation des pages.
 
+Les mots de la couche texte invisibles sur la page rendue sont écartés (`ocr.visibility`).
 Les boîtes de la couche texte sont exprimées en pixels de la page rendue à `RENDER_DPI`, la même
 résolution que les images renvoyées, pour que l'interface puisse surligner les mots sur l'image affichée.
 PDFium n'est pas utilisable depuis plusieurs fils à la fois : tout accès passe par `_PDFIUM_LOCK`.
@@ -8,6 +9,7 @@ PDFium n'est pas utilisable depuis plusieurs fils à la fois : tout accès passe
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -15,6 +17,9 @@ from PIL import Image
 
 from invoice_ai.domain.document import BBox, OcrPage, OcrWord
 from invoice_ai.ocr.layout import assign_lines
+from invoice_ai.ocr.limits import check_image_size, check_page_count, check_page_size
+from invoice_ai.ocr.preprocess import to_gray
+from invoice_ai.ocr.visibility import split_visible
 
 RENDER_DPI = 200
 """Résolution des images de page et des boîtes de la couche texte."""
@@ -45,26 +50,54 @@ def has_text_layer(path: Path) -> bool:
             pdf.close()
 
 
+def check_limits(path: Path) -> None:
+    """Nombre et taille des pages lus dans les métadonnées, sans rien rendre."""
+    with _PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(str(path))
+        try:
+            check_page_count(len(pdf))
+            for index in range(len(pdf)):
+                check_page_size(index + 1, *pdf.get_page_size(index))
+        finally:
+            pdf.close()
+
+
 def rasterize(path: Path, dpi: int) -> list[Image.Image]:
     with _PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(str(path))
         try:
+            for index in range(len(pdf)):
+                width, height = pdf.get_page_size(index)
+                check_image_size(round(width * dpi / 72), round(height * dpi / 72))
             return [render_page(page, dpi) for page in pdf]
         finally:
             pdf.close()
 
 
-def read_text_layer(path: Path) -> tuple[list[OcrPage], list[Image.Image]]:
-    """Pages lues dans la couche texte et leurs images rendues à `RENDER_DPI`."""
+@dataclass(frozen=True)
+class TextLayer:
+    """Pages lues dans la couche texte (mots visibles seulement), leurs images rendues à
+    `RENDER_DPI`, et les mots écartés car invisibles sur ces images."""
+
+    pages: tuple[OcrPage, ...]
+    images: tuple[Image.Image, ...]
+    hidden: tuple[OcrWord, ...]
+
+
+def read_text_layer(path: Path) -> TextLayer:
     with _PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(str(path))
         try:
-            pages = []
-            images = []
+            pages: list[OcrPage] = []
+            images: list[Image.Image] = []
+            hidden: list[OcrWord] = []
             for number, page in enumerate(pdf, start=1):
-                pages.append(text_layer_page(page, number))
-                images.append(render_page(page, RENDER_DPI))
-            return pages, images
+                image = render_page(page, RENDER_DPI)
+                visible, invisible = split_visible(text_layer_page(page, number), to_gray(image))
+                pages.append(visible)
+                images.append(image)
+                hidden.extend(invisible)
+            return TextLayer(tuple(pages), tuple(images), tuple(hidden))
         finally:
             pdf.close()
 

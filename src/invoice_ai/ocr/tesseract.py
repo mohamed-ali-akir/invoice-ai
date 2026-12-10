@@ -10,10 +10,13 @@ import pytesseract
 from PIL import Image
 
 from invoice_ai.domain.document import BBox, OcrWord
+from invoice_ai.ocr.limits import OcrLimitError
 from invoice_ai.ocr.preprocess import Gray
-from invoice_ai.ocr.settings import TesseractSettings, load_settings
+from invoice_ai.ocr.settings import TESSERACT_TIMEOUT_S, TesseractSettings, load_settings
 
 TESSERACT_CONFIG = "--oem 1 --psm 3"
+_PYTESSERACT_TIMEOUT = "Tesseract process timeout"
+"""Message exact de la `RuntimeError` levée par pytesseract quand `timeout` est dépassé."""
 _O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O(?=[0-9])")
 
 
@@ -33,11 +36,16 @@ def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dic
             lang=settings.lang,
             config=TESSERACT_CONFIG,
             output_type=pytesseract.Output.DICT,
+            timeout=TESSERACT_TIMEOUT_S,
         )
     except pytesseract.TesseractNotFoundError as error:
         raise TesseractUnavailableError(
             f"Tesseract introuvable ({settings.binary}) : installe-le ou règle INVOICE_AI_TESSERACT."
         ) from error
+    except RuntimeError as error:
+        if str(error) != _PYTESSERACT_TIMEOUT:
+            raise
+        raise OcrLimitError(f"Tesseract a dépassé {TESSERACT_TIMEOUT_S} s sur une page") from error
     return data
 
 

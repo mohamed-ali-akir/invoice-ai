@@ -21,6 +21,17 @@ WINDOWS_DEFAULT = Path("C:/Program Files/Tesseract-OCR/tesseract.exe")
 REPO_TESSDATA = Path(__file__).resolve().parents[3] / ".tessdata"
 DEFAULT_LANG = "eng+fra"
 
+MAX_PAGES = 50
+"""Pages au plus par PDF."""
+MAX_PAGE_POINTS = 2000
+"""Côté maximal d'une page PDF, en points (A3 : 1191 × 1684)."""
+MAX_IMAGE_PIXELS = 40_000_000
+"""Pixels au plus par image (PNG, JPEG, chaque image d'un TIFF, page PDF rastérisée)."""
+MAX_TIFF_FRAMES = 50
+"""Images au plus dans un TIFF multipage."""
+TESSERACT_TIMEOUT_S = 60
+"""Durée maximale de Tesseract sur une page, en secondes."""
+
 
 @dataclass(frozen=True)
 class TesseractSettings:

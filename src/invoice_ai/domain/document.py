@@ -55,6 +55,9 @@ class OcrDocument:
     source: str
     kind: SourceKind
     pages: tuple[OcrPage, ...]
+    hidden_text: tuple[str, ...] = ()
+    """Mots de la couche texte écartés car invisibles sur la page rendue (sans encre, hors page,
+    microscopiques), dans l'ordre de lecture."""
 
     @property
     def text(self) -> str:
