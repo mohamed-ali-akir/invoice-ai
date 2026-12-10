@@ -1,6 +1,6 @@
 d38a26416cba9e3dde4ab6ab9aaae746efd10e863837b701a9ce16652abb0161  GRILLE.md
 1a01c07f8469e4533f2e32082021afd30948a6d5ebec54291a1e2ac9e90bb8b7  scripts/grille.py
-absent  scripts/mutate.py
+5bdf41c841a7feaeb0fb1d59fbe1b6b769636a454a77f3b21c3ff035856969a7  scripts/mutate.py
 absent  scripts/debit.py
 absent  scripts/lot_grille.py
 c71a9b6b747d499bd21f4529dc4731371f946ecf26b8f70a438388912d29ca7b  scripts/probes/ood_templates.py

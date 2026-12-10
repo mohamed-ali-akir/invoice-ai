@@ -14,6 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(sys.executable).parent
+COVERAGE_FLOOR = 90
+"""Couverture minimale de `src/invoice_ai` (GRILLE.md, E3). Ne jamais la baisser."""
 
 
 def steps(fast: bool) -> list[tuple[str, list[str]]]:
@@ -22,7 +24,10 @@ def steps(fast: bool) -> list[tuple[str, list[str]]]:
         ("ruff lint", [py, "-m", "ruff", "check", "src", "tests", "scripts"]),
         ("ruff format", [py, "-m", "ruff", "format", "--check", "src", "tests", "scripts"]),
         ("import-linter", [str(BIN / "lint-imports")]),
-        ("pytest", [py, "-m", "pytest"]),
+        (
+            "pytest",
+            [py, "-m", "pytest", "--cov=invoice_ai", f"--cov-fail-under={COVERAGE_FLOOR}"],
+        ),
     ]
     if not fast:
         result.insert(2, ("mypy", [py, "-m", "mypy"]))
