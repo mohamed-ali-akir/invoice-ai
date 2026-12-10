@@ -10,6 +10,7 @@ import sqlite3
 import sys
 from collections import Counter
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -203,6 +204,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         loader=load_document_with_images,
         extractor=LlmExtractor(client=client),
         model=client.model,
+        auto_approve_max=args.auto_approve_max,
     )
     config = AppConfig(
         store=store,
@@ -332,6 +334,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument(
         "--secure-cookies", action="store_true", help="cookie de session HTTPS seulement"
+    )
+    serve.add_argument(
+        "--auto-approve-max",
+        type=Decimal,
+        default=Decimal(10000),
+        help="total au-delà duquel un humain approuve toujours (défaut : 10000)",
     )
     serve.set_defaults(func=cmd_serve)
 

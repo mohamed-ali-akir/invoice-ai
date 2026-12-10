@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -523,10 +524,13 @@ class Store:
                 (document_id,),
             ).fetchall()
 
-    def rule_context(self, document_id: int, today: date) -> RuleContext:
+    def rule_context(
+        self, document_id: int, today: date, auto_approve_max: Decimal | None = None
+    ) -> RuleContext:
         """Contexte des règles pour un document : doublons, IBAN connus, factures proches."""
         return RuleContext(
             today=today,
+            auto_approve_max=auto_approve_max,
             is_duplicate=lambda vendor, number: self.is_duplicate(document_id, vendor, number),
             known_ibans=lambda inv: self.vendor_ibans(document_id, inv),
             similar_invoice=lambda inv: self.similar_invoice(document_id, inv),

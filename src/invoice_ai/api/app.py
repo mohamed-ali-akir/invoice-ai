@@ -297,7 +297,8 @@ def create_app(config: AppConfig) -> FastAPI:
         return out
 
     def rule_issues(invoice: Invoice, document_id: int) -> list[Issue]:
-        return validate(invoice, store.rule_context(document_id, config.today()))
+        context = store.rule_context(document_id, config.today(), config.worker.auto_approve_max)
+        return validate(invoice, context)
 
     def review(
         document_id: int,

@@ -82,6 +82,13 @@
       {% endif %}
       <p class="muted" style="margin-bottom:0">* champ principal. Dates au format AAAA-MM-JJ, montants 1234.56.</p>
     </form>
+    {% if doc.invoice and doc.invoice.line_items %}
+    <div class="card"><b>Lignes de la facture</b> <span class="muted">(lecture seule)</span>
+      <table class="lines"><tr><th>Désignation</th><th>Qté</th><th>Prix unitaire</th><th>Montant</th></tr>
+      {% for l in doc.invoice.line_items %}<tr><td>{{ l.description or "∅" }}</td><td>{{ l.quantity or "" }}</td><td>{{ l.unit_price or "" }}</td><td>{{ l.amount or "" }}</td></tr>{% endfor %}
+      </table>
+    </div>
+    {% endif %}
     {% if doc.corrections %}
     <div class="card"><b>Corrections</b>
       <table>{% for c in doc.corrections %}<tr><td>{{ c.field }}</td><td class="muted">{{ c.old_value or "∅" }} → <b>{{ c.new_value or "∅" }}</b></td><td class="muted">{{ c.reviewer }}</td></tr>{% endfor %}</table>

@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from invoice_ai.domain.document import OcrDocument
@@ -34,6 +35,8 @@ class Worker:
     extractor: Extractor
     model: str
     today: Callable[[], date] = local_today
+    auto_approve_max: Decimal | None = None
+    """Total au-delà duquel une facture n'est jamais approuvée sans humain."""
     retry_delay: float = 10.0
     """Secondes (× tentative) avant qu'un document repris après une panne du modèle repasse."""
     stop: threading.Event = field(default_factory=threading.Event)
@@ -44,7 +47,7 @@ class Worker:
         if row is None:
             return False
         document_id = row.id
-        context = self.store.rule_context(document_id, self.today())
+        context = self.store.rule_context(document_id, self.today(), self.auto_approve_max)
         loaded: list[LoadedDocument] = []
 
         def load(path: Path) -> OcrDocument:

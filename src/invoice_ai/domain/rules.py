@@ -39,6 +39,8 @@ class RuleContext:
     known_ibans: IbanLookup | None = None
     similar_invoice: SimilarLookup | None = None
     max_age_days: int = 365
+    auto_approve_max: Decimal | None = None
+    """Au-delà de ce total, un humain regarde toujours, même si tout est juste."""
 
 
 Rule = Callable[[Invoice, RuleContext], list[Issue]]
@@ -66,6 +68,8 @@ RULE_CODES = frozenset(
         "new_vendor_iban",
         "iban_changed",
         "possible_duplicate",
+        "unusual_vat_rate",
+        "amount_over_threshold",
     }
 )
 """Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
@@ -179,6 +183,41 @@ def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
             "tax_amount",
             "warning",
             f"{inv.tax_rate} % de {inv.subtotal} = {expected}, mais la TVA lue est {inv.tax_amount}",
+        )
+    ]
+
+
+FRENCH_VAT_RATES = frozenset(
+    Decimal(r) for r in ("0", "20", "10", "5.5", "2.1", "8.5", "1.75", "1.05", "13", "0.9")
+)
+"""Taux légaux : métropole (20 ; 10 ; 5,5 ; 2,1), DOM (8,5 ; 1,75 ; 1,05), Corse (13 ; 0,9)."""
+
+
+def tax_rate_legal(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Un fournisseur français applique un taux légal français ; un autre taux trahit une erreur
+    de lecture ou une facture fabriquée."""
+    vat = (inv.vendor.vat_id or "").replace(" ", "").upper()
+    if inv.tax_rate is None or not vat.startswith("FR") or inv.tax_rate in FRENCH_VAT_RATES:
+        return []
+    return [
+        _issue(
+            "unusual_vat_rate",
+            "tax_rate",
+            "warning",
+            f"taux de {inv.tax_rate} % : ce n'est pas un taux de TVA français",
+        )
+    ]
+
+
+def amount_under_threshold(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    if ctx.auto_approve_max is None or inv.total is None or inv.total <= ctx.auto_approve_max:
+        return []
+    return [
+        _issue(
+            "amount_over_threshold",
+            "total",
+            "warning",
+            f"total {inv.total} au-delà du seuil d'approbation seule ({ctx.auto_approve_max})",
         )
     ]
 
@@ -365,6 +404,8 @@ RULES: tuple[Rule, ...] = (
     totals_consistent,
     lines_consistent,
     tax_rate_consistent,
+    tax_rate_legal,
+    amount_under_threshold,
     vat_id_valid,
     iban_valid,
     dates_plausible,

@@ -1,3 +1,4 @@
+import html
 import random
 import sqlite3
 import threading
@@ -642,3 +643,15 @@ def test_health_needs_no_session_and_reports_the_model(
     )
     down = TestClient(create_app(config_down)).get("/health")
     assert down.status_code == 503 and down.json()["model_available"] is False
+
+
+def test_review_page_shows_the_invoice_lines(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    page = client.get(f"/documents/{doc_id}").text
+    assert "Lignes de la facture" in page
+    assert "ancrage" in page and "pas une probabilité" in page
+    assert all(html.escape(line.description) in page for line in inv.lines)

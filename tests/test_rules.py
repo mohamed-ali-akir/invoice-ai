@@ -185,3 +185,24 @@ def test_same_amount_same_supplier_other_number_is_flagged() -> None:
     assert "possible_duplicate" not in codes_with(
         RuleContext(today=TODAY, similar_invoice=lambda inv: None)
     )
+
+
+def test_large_amount_is_never_approved_alone() -> None:
+    ctx = RuleContext(today=TODAY, auto_approve_max=Decimal("150.00"))
+    big = [i for i in validate(good_invoice(), ctx) if i.code == "amount_over_threshold"]
+    assert big and big[0].severity == "warning"
+    small = RuleContext(today=TODAY, auto_approve_max=Decimal("1000"))
+    assert "amount_over_threshold" not in codes_with(small)
+
+
+def test_french_vendor_with_a_non_legal_vat_rate_is_flagged() -> None:
+    odd = good_invoice(tax_rate=Decimal(19), tax_amount=Decimal("28.50"), total=Decimal("178.50"))
+    assert "unusual_vat_rate" in codes_with(CTX, odd)
+    assert "unusual_vat_rate" not in codes_with(CTX)
+    foreign = good_invoice(
+        tax_rate=Decimal(19),
+        tax_amount=Decimal("28.50"),
+        total=Decimal("178.50"),
+        vendor=Party(name="Müller GmbH", vat_id="DE136695976"),
+    )
+    assert "unusual_vat_rate" not in codes_with(CTX, foreign)
