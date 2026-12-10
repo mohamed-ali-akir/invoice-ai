@@ -1,8 +1,10 @@
 # invoice-ai
 
-Traitement de factures pour une équipe comptable qui en reçoit des centaines par jour : OCR des
-scans, extraction des champs par un LLM local, validation par des règles métier, et révision
-humaine des seuls cas douteux.
+Prototype de traitement de factures fournisseurs : OCR des scans, extraction des champs par un
+LLM local, validation par des règles métier, et révision humaine des cas douteux.
+
+> **Pas prêt pour la production.** L'audit de commercialisation ([AUDIT.md](AUDIT.md)) liste les
+> failles corrigées, les limites ouvertes et ce qu'il faut faire avant une première vente.
 
 [![check](https://github.com/mohamed-ali-akir/invoice-ai/actions/workflows/check.yml/badge.svg)](https://github.com/mohamed-ali-akir/invoice-ai/actions/workflows/check.yml)
 [![Licence MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
@@ -17,11 +19,17 @@ humaine des seuls cas douteux.
   lignes) avec `qwen2.5:7b` en local via Ollama. La sortie est contrainte par un schéma JSON puis
   validée par Pydantic.
 - **Valide avec des règles métier** : HT + TVA = TTC, somme des lignes, taux de TVA, clé du numéro
-  de TVA et de l'IBAN, dates plausibles, devise, doublons fournisseur + numéro.
-- **Vérifie que chaque valeur figure vraiment sur le document** : une valeur que le LLM aurait
-  inventée, ou prise à côté de la mauvaise étiquette, fait baisser la confiance du champ.
-- **Approuve seul les factures sûres et envoie les autres en révision** avec la raison. La page de
-  révision montre le document, surligne les champs signalés et garde l'historique des corrections.
+  de TVA et de l'IBAN, dates plausibles, devise, doublons (même numéro, ou même total à date
+  proche), IBAN nouveau ou différent de ceux des factures déjà approuvées de ce fournisseur.
+- **Vérifie que les champs clés figurent sur le document** (numéro, dates, fournisseur, TVA, IBAN,
+  montants, bon de commande) : une valeur que le LLM aurait inventée, ou prise à côté de la
+  mauvaise étiquette, n'est pas « ancrée » et part en révision. Le client, les lignes, le taux et
+  la devise ne sont pas ancrés.
+- **Écarte le texte invisible des PDF** (blanc sur blanc, hors page, microscopique) et signale la
+  facture : c'est une technique de fraude à l'IBAN.
+- **Approuve seule une facture qui passe toutes les règles et dont les champs clés sont ancrés**,
+  et envoie les autres en révision avec la raison. La page de révision montre le document,
+  surligne les champs signalés et garde l'historique des corrections.
 - **Se mesure** : un banc d'évaluation sur des factures synthétiques à vérité connue compte les
   erreurs silencieuses, le rappel des anomalies et l'exactitude par champ.
 
@@ -33,15 +41,19 @@ compression) et 12 avec une anomalie plantée. Rapport complet :
 
 | Métrique | Résultat | Objectif |
 |---|---|---|
-| Erreurs silencieuses (approuvée alors que fausse) | 0 | 0 |
-| Anomalies plantées envoyées en révision | 12 / 12 (100 %) | ≥ 95 % |
+| Erreurs silencieuses (approuvée alors que fausse) | 0 sur 19 approuvées : vrai taux ≤ 14,6 % (borne haute à 95 %) | 0 |
+| Anomalies plantées envoyées en révision | 12 / 12 : vrai rappel ≥ 78 % (borne basse à 95 %) | ≥ 95 % |
 | Exactitude des champs principaux | 94 % | ≥ 90 % |
 | Factures propres envoyées en révision | 27 % | suivi |
 | Extraction, temps médian (RTX 3070) | 16 s | |
 
-Les 2 échecs du banc sont des délais Ollama dépassés pendant qu'un autre processus occupait le
-GPU ; retraitées seules, les deux factures sont approuvées et justes. Un échec n'est jamais
-silencieux : le document passe en `failed` et reste visible.
+À lire avec prudence : ces chiffres datent d'avant l'audit (mémoire des IBAN, rappel exigeant le
+bon motif) et n'ont pas été remesurés ; avec la mémoire des IBAN, la première facture de chaque
+fournisseur part désormais en révision. Ils viennent de 40 factures synthétiques à 3 gabarits, et
+le banc a servi à régler le système (eval-1 puis eval-2 sur le même lot). Les anomalies plantées
+correspondent aux règles écrites pour les trouver. Les 2 échecs sont des délais Ollama dépassés
+pendant qu'un autre processus occupait le GPU ; depuis, une panne passagère remet le document en
+file. Un échec n'est jamais silencieux : le document passe en `failed` et reste visible.
 
 Une facture signalée, corrigée puis approuvée : la correction et chaque étape restent dans
 l'historique.
@@ -77,11 +89,14 @@ Générer des factures de test, les traiter en ligne de commande, puis ouvrir l'
 ```bash
 .venv/Scripts/invoice-ai synth --n 20 --out data/synth
 .venv/Scripts/invoice-ai process data/synth/inv-0001.pdf --json
+.venv/Scripts/invoice-ai user add alice --role approver --data data/app   # mot de passe demandé
 .venv/Scripts/invoice-ai serve --port 8000          # http://localhost:8000
 ```
 
-Sur la page d'accueil, déposez des PDF ou des images : ils sont traités en arrière-plan et
-apparaissent dans « À revoir » ou « Approuvées ». L'API JSON est décrite sur `/docs`.
+Connectez-vous, puis déposez des PDF ou des images : ils sont traités en arrière-plan et
+apparaissent dans « À revoir » ou « Approuvées ». Un compte `reviewer` corrige, seul un compte
+`approver` approuve. Pour servir sur l'intranet : `--host 0.0.0.0 --allowed-host factures.intranet`,
+derrière un proxy HTTPS avec `--secure-cookies`.
 
 Refaire le banc d'évaluation :
 
@@ -130,16 +145,23 @@ Choix détaillés et alternatives écartées : [SPEC.md](SPEC.md) (décisions) e
 ## Sécurité et données
 
 - Uniquement des factures synthétiques (Faker) : aucune donnée réelle dans le dépôt.
-- Tout tourne en local : aucune facture n'est envoyée à un service externe.
-- Dépôt de fichiers contrôlé : extension, premiers octets cohérents avec l'extension, 25 Mo au plus.
+- Tout tourne en local par défaut : aucune facture n'est envoyée à un service externe, tant que
+  `INVOICE_AI_OLLAMA_URL` pointe vers la machine elle-même.
+- Comptes avec mot de passe (scrypt), session signée, requêtes d'une autre origine refusées,
+  en-tête Host filtré. Une facture approuvée est verrouillée ; un IBAN saisi à la main doit être
+  approuvé par une autre personne.
+- Dépôt de fichiers contrôlé : extension, premiers octets cohérents avec l'extension, 25 Mo au plus,
+  50 pages, taille de page et nombre de pixels bornés, délai maximal pour Tesseract.
 - Approuver une facture malgré une erreur exige une raison, gardée dans l'historique.
-- Deux exemplaires de la même facture ne peuvent pas être approuvés tous les deux, même traités en
-  parallèle (contrôle refait dans une transaction `BEGIN IMMEDIATE`).
+- Deux exemplaires portant le même numéro ne sont jamais approuvés automatiquement tous les deux,
+  même traités en parallèle (contrôle refait dans une transaction `BEGIN IMMEDIATE`). Un
+  approbateur peut passer outre en donnant une raison.
 
 ## Limites connues
 
-- Pas d'authentification : l'interface est faite pour un réseau interne. Le nom du réviseur est
-  déclaratif.
+- Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : pas de lecture Factur-X /
+  UBL, pas d'export comptable, un seul taux de TVA par facture, pas d'avoirs, pas de migrations
+  de schéma ni de sauvegarde.
 - Évalué sur des factures synthétiques seulement ; des factures réelles plus variées (tableaux
   complexes, écriture manuscrite) feraient baisser l'exactitude.
 - L'IBAN des scans est le champ le plus fragile (78 %) : la clé de contrôle l'envoie en révision

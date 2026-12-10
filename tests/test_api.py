@@ -15,7 +15,7 @@ from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.models import RawInvoice
 from invoice_ai.extraction.ollama import OllamaError
 from invoice_ai.ocr.loader import load_document_with_images
-from invoice_ai.storage.db import MAX_ATTEMPTS, DocumentRow, Store
+from invoice_ai.storage.db import MAX_ATTEMPTS, DocumentRow, Store, check_password, hash_password
 from invoice_ai.synth.model import SynthInvoice, build_invoice, make_vendor_pool
 from invoice_ai.synth.raw import oracle_raw
 from invoice_ai.synth.render import render_pdf
@@ -475,3 +475,16 @@ def test_ollama_outage_gives_up_after_max_attempts(
         pass
     final = store.get(row.id)
     assert final is not None and final.status == "failed" and final.attempts == MAX_ATTEMPTS
+
+
+def test_session_cookie_flags_and_password_hash(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    client.cookies.clear()
+    response = client.post(
+        "/login", data={"username": "alice", "password": PASSWORD}, follow_redirects=False
+    )
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie and "max-age=36000" in cookie
+    assert hash_password(PASSWORD).startswith("scrypt$")
+    assert check_password(PASSWORD, hash_password(PASSWORD))
+    assert not check_password("autre", hash_password(PASSWORD))

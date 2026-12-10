@@ -213,8 +213,21 @@ chez le client ; rapport public `AUDIT.md`.
 ## Jalons
 
 ### A1 — Audit (code, sécurité, produit, légal, mesures)
-- [ ] Relectures neuves sécurité et produit ; sondes : gabarits inédits, IBAN invisible.
+- [x] Relectures neuves sécurité et produit ; sondes : gabarits inédits, IBAN invisible.
 ### A2 — Correctifs critiques
-- [ ] Liste arrêtée après A1 ; chaque correctif = test d'abord.
+- [x] Liste arrêtée après A1 ; chaque correctif = test d'abord.
 ### A3 — Rapport et README
-- [ ] `AUDIT.md`, README honnête, relecture neuve, commit.
+- [x] `AUDIT.md`, README honnête, relecture neuve, commit.
+
+## Décisions prises (audit)
+
+- Correctifs retenus : ceux qui permettaient une perte d'argent ou une fraude sans intervention
+  humaine (texte invisible, IBAN fournisseur, comptes, CSRF, Host, verrouillage, quatre yeux,
+  limites de ressources, quasi-doublons, relances Ollama, motifs). Le reste (Factur-X, export,
+  TVA multi-taux, migrations…) est un chantier produit, listé dans `AUDIT.md` avec sa solution.
+- Session signée HMAC maison plutôt que `itsdangerous` : 30 lignes testées, aucune dépendance de
+  plus. Mots de passe en scrypt (bibliothèque standard).
+- Mémoire des IBAN tirée des factures approuvées, sans table fournisseurs : pas de migration de
+  schéma à écrire avant que les migrations existent (O21).
+- Mesures LLM hors distribution et sur lot tenu à l'écart **bloquées** : Ollama figé par un autre
+  modèle pendant l'audit. Commandes à rejouer dans `AUDIT.md` (O12).
