@@ -55,7 +55,7 @@ def test_every_route_needs_a_session_except_the_public_list(
 ) -> None:
     client, _ = app_parts
     routes = app_routes(client)
-    assert PUBLIC_ROUTES <= routes, "une route publique attendue a disparu"
+    assert routes >= PUBLIC_ROUTES, "une route publique attendue a disparu"
     assert len(routes) > len(PUBLIC_ROUTES), "inventaire vide : le test ne vérifierait rien"
 
     client.cookies.clear()
