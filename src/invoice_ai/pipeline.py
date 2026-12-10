@@ -76,6 +76,20 @@ def hidden_text_issues(document: OcrDocument) -> list[Issue]:
     ]
 
 
+def text_layer_mismatch_issues(document: OcrDocument) -> list[Issue]:
+    """Identifiant de la couche texte que la page rendue ne montre pas : le PDF dit autre chose
+    que ce que l'œil lit, signe de fraude, révision humaine."""
+    return [
+        Issue(
+            code="text_layer_mismatch",
+            field=None,
+            severity="error",
+            message=f"identifiant de la couche texte absent de la page rendue (OCR) : {value}",
+        )
+        for value in document.text_layer_mismatch
+    ]
+
+
 def process_document(
     path: Path, *, loader: Loader, extractor: Extractor, context: RuleContext
 ) -> Result:
@@ -115,6 +129,7 @@ def process_document(
     evidence = ground(raw, document)
     issues = (
         hidden_text_issues(document)
+        + text_layer_mismatch_issues(document)
         + filled
         + normalized.issues
         + validate(normalized.invoice, context)

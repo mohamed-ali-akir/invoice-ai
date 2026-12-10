@@ -1,4 +1,4 @@
-"""PDF : lecture de la couche texte (sans OCR) et rastérisation des pages.
+"""PDF : lecture page par page, couche texte (sans OCR) ou rastérisation d'une page scannée.
 
 Les mots de la couche texte invisibles sur la page rendue sont écartés (`ocr.visibility`).
 Les boîtes de la couche texte sont exprimées en pixels de la page rendue à `RENDER_DPI`, la même
@@ -37,17 +37,9 @@ def render_page(page: pdfium.PdfPage, dpi: int) -> Image.Image:
     return image.convert("RGB")
 
 
-def has_text_layer(path: Path) -> bool:
-    with _PDFIUM_LOCK:
-        pdf = pdfium.PdfDocument(str(path))
-        try:
-            for page in pdf:
-                text = page.get_textpage().get_text_range()
-                if len("".join(text.split())) >= MIN_TEXT_CHARS:
-                    return True
-            return False
-        finally:
-            pdf.close()
+def has_text_layer(page: pdfium.PdfPage) -> bool:
+    text = page.get_textpage().get_text_range()
+    return len("".join(text.split())) >= MIN_TEXT_CHARS
 
 
 def check_limits(path: Path) -> None:
@@ -62,42 +54,34 @@ def check_limits(path: Path) -> None:
             pdf.close()
 
 
-def rasterize(path: Path, dpi: int) -> list[Image.Image]:
-    with _PDFIUM_LOCK:
-        pdf = pdfium.PdfDocument(str(path))
-        try:
-            for index in range(len(pdf)):
-                width, height = pdf.get_page_size(index)
-                check_image_size(round(width * dpi / 72), round(height * dpi / 72))
-            return [render_page(page, dpi) for page in pdf]
-        finally:
-            pdf.close()
-
-
 @dataclass(frozen=True)
-class TextLayer:
-    """Pages lues dans la couche texte (mots visibles seulement), leurs images rendues à
-    `RENDER_DPI`, et les mots écartés car invisibles sur ces images."""
+class PdfPage:
+    """Une page lue. Avec couche texte : `layer` porte ses mots visibles, `hidden` les mots
+    écartés car invisibles, `image` le rendu à `RENDER_DPI`. Sans couche texte (page scannée) :
+    `layer` vaut None et `image` est le rendu à `SCAN_DPI`, à passer à l'OCR."""
 
-    pages: tuple[OcrPage, ...]
-    images: tuple[Image.Image, ...]
-    hidden: tuple[OcrWord, ...]
+    number: int
+    image: Image.Image
+    layer: OcrPage | None
+    hidden: tuple[OcrWord, ...] = ()
 
 
-def read_text_layer(path: Path) -> TextLayer:
+def read_pages(path: Path) -> list[PdfPage]:
+    """Chaque page est lue à sa façon : un PDF peut mêler pages numériques et pages scannées."""
     with _PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(str(path))
         try:
-            pages: list[OcrPage] = []
-            images: list[Image.Image] = []
-            hidden: list[OcrWord] = []
+            pages: list[PdfPage] = []
             for number, page in enumerate(pdf, start=1):
-                image = render_page(page, RENDER_DPI)
-                visible, invisible = split_visible(text_layer_page(page, number), to_gray(image))
-                pages.append(visible)
-                images.append(image)
-                hidden.extend(invisible)
-            return TextLayer(tuple(pages), tuple(images), tuple(hidden))
+                if has_text_layer(page):
+                    image = render_page(page, RENDER_DPI)
+                    visible, hidden = split_visible(text_layer_page(page, number), to_gray(image))
+                    pages.append(PdfPage(number, image, visible, hidden))
+                    continue
+                width, height = page.get_size()
+                check_image_size(round(width * SCAN_DPI / 72), round(height * SCAN_DPI / 72))
+                pages.append(PdfPage(number, render_page(page, SCAN_DPI), None))
+            return pages
         finally:
             pdf.close()
 

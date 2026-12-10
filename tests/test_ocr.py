@@ -5,11 +5,15 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
 
 from invoice_ai.domain.document import BBox
 from invoice_ai.ocr import load_document, load_document_with_images
 from invoice_ai.ocr import loader as ocr_loader
+from invoice_ai.ocr import tesseract as ocr_tesseract
 from invoice_ai.ocr.layout import assign_lines
 from invoice_ai.ocr.preprocess import estimate_skew, to_gray
 from invoice_ai.ocr.settings import tesseract_available
@@ -38,17 +42,16 @@ def scan(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Any]
     return file.document, json.loads(file.truth.read_text(encoding="utf-8"))
 
 
-def test_text_layer_is_read_without_tesseract(
+@needs_tesseract
+def test_text_layer_is_read_from_the_pdf(
     digital: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def forbidden(*_: object, **__: object) -> None:
-        raise AssertionError("Tesseract appelé sur un PDF numérique")
-
-    monkeypatch.setattr(ocr_loader, "run_tesseract", forbidden)
+    calls = count_tesseract_calls(monkeypatch)
     path, truth = digital
     loaded = load_document_with_images(path)
     doc = loaded.document
 
+    assert len(calls) == 1, "une seule relecture : la page qui porte l'IBAN"
     assert doc.kind == "text_layer"
     assert doc.mean_confidence == 1.0
     assert truth["invoice_number"] in doc.text
@@ -61,6 +64,66 @@ def test_text_layer_is_read_without_tesseract(
         box = word.bbox
         assert box.left >= 0 and box.left + box.width <= page.width
         assert box.top >= 0 and box.top + box.height <= page.height
+
+
+def count_tesseract_calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    calls: list[object] = []
+    real = ocr_tesseract.run_tesseract
+
+    def counted(*args: Any, **kwargs: Any) -> dict[str, list[Any]]:
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ocr_tesseract, "run_tesseract", counted)
+    monkeypatch.setattr(ocr_loader, "run_tesseract", counted)
+    return calls
+
+
+def text_page(canvas: Canvas, lines: list[str]) -> None:
+    canvas.setFont("Helvetica", 11)
+    for index, line in enumerate(lines):
+        canvas.drawString(60, 780 - 18 * index, line)
+    canvas.showPage()
+
+
+def test_text_layer_without_identifier_is_not_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = count_tesseract_calls(monkeypatch)
+    path = tmp_path / "plain.pdf"
+    canvas = Canvas(str(path), pagesize=A4)
+    text_page(canvas, ["Conditions générales de vente", "Paiement à trente jours fin de mois"])
+    canvas.save()
+    doc = load_document(path)
+    assert doc.kind == "text_layer" and "trente jours" in doc.text
+    assert calls == []
+
+
+def scanned_note() -> Image.Image:
+    image = Image.new("RGB", (2480, 3508), "white")
+    font = ImageFont.load_default(size=60)
+    ImageDraw.Draw(image).text((200, 300), "BON DE LIVRAISON BL-48213", fill="black", font=font)
+    return image
+
+
+@needs_tesseract
+def test_mixed_pdf_reads_each_page_its_own_way(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pdf"
+    canvas = Canvas(str(path), pagesize=A4)
+    text_page(canvas, ["Facture FAC-2026-0042", "Total TTC 1 200,00 EUR"])
+    canvas.drawImage(ImageReader(scanned_note()), 0, 0, width=A4[0], height=A4[1])
+    canvas.showPage()
+    canvas.save()
+
+    loaded = load_document_with_images(path)
+    doc = loaded.document
+    first, second = doc.pages
+    assert "FAC-2026-0042" in first.text
+    assert all(word.confidence == 1.0 for word in first.words)
+    assert "BL-48213" in second.text
+    assert all(word.confidence < 1.0 for word in second.words)
+    assert doc.kind == "ocr"
+    assert [image.size for image in loaded.images] == [(p.width, p.height) for p in doc.pages]
 
 
 def test_text_layer_boxes_cover_ink(digital: tuple[Path, dict[str, Any]]) -> None:
