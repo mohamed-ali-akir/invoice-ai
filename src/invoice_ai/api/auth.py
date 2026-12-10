@@ -1,9 +1,11 @@
 """Sessions signées (HMAC-SHA256) et garde-fous HTTP : hôte autorisé, origine des requêtes.
 
-Le cookie de session porte le nom d'utilisateur et une date d'expiration, signés avec une clé
-gardée dans la base. Il est `HttpOnly` et `SameSite=Strict` : un autre site ne peut ni le lire ni
-le faire envoyer avec un formulaire. Le contrôle d'origine refuse en plus tout POST dont l'en-tête
-`Origin` (ou, à défaut, `Referer`) désigne un autre hôte.
+Le cookie de session porte le nom d'utilisateur, la version de session du compte et une date
+d'expiration, signés avec une clé gardée dans un fichier à part de la base (une copie de la base
+ne permet pas de forger une session). Changer le mot de passe, le rôle ou désactiver le compte
+incrémente la version : les sessions ouvertes tombent aussitôt. Le cookie est `HttpOnly` et
+`SameSite=Strict` ; le contrôle d'origine refuse en plus tout POST dont l'en-tête `Origin` (ou, à
+défaut, `Referer`) désigne un autre hôte.
 """
 
 from __future__ import annotations
@@ -11,30 +13,58 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
+import secrets
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlsplit
 
 SESSION_COOKIE = "invoice_ai_session"
 SESSION_LIFETIME = timedelta(hours=10)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+SECRET_BYTES = 32
 
 
-def sign_session(secret: bytes, username: str, now: datetime) -> str:
+def load_secret(path: Path) -> bytes:
+    """Clé de signature : lue dans `path`, créée au premier démarrage (lecture par le seul
+    propriétaire là où le système le permet)."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return load_secret(path)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(secrets.token_hex(SECRET_BYTES))
+    secret = bytes.fromhex(path.read_text(encoding="ascii").strip())
+    if len(secret) < SECRET_BYTES:
+        raise ValueError(f"clé de session trop courte dans {path}")
+    return secret
+
+
+@dataclass(frozen=True)
+class Session:
+    username: str
+    version: int
+
+
+def sign_session(secret: bytes, session: Session, now: datetime) -> str:
     expires = int((now + SESSION_LIFETIME).timestamp())
-    name = base64.urlsafe_b64encode(username.encode()).decode()
-    payload = f"{name}.{expires}"
+    name = base64.urlsafe_b64encode(session.username.encode()).decode()
+    payload = f"{name}.{session.version}.{expires}"
     return f"{payload}.{_mac(secret, payload)}"
 
 
-def read_session(secret: bytes, token: str, now: datetime) -> str | None:
-    """Nom d'utilisateur si le jeton est intact et non expiré, sinon None."""
+def read_session(secret: bytes, token: str, now: datetime) -> Session | None:
+    """Session si le jeton est intact et non expiré, sinon None."""
     try:
-        name, expires, mac = token.split(".")
-        if not hmac.compare_digest(mac, _mac(secret, f"{name}.{expires}")):
+        name, version, expires, mac = token.split(".")
+        if not hmac.compare_digest(mac, _mac(secret, f"{name}.{version}.{expires}")):
             return None
         if int(expires) < now.timestamp():
             return None
-        return base64.urlsafe_b64decode(name.encode()).decode()
+        return Session(base64.urlsafe_b64decode(name.encode()).decode(), int(version))
     except (ValueError, UnicodeDecodeError):
         return None
 
@@ -60,3 +90,26 @@ def safe_next(target: str | None) -> str:
     if target and target.startswith("/") and not target.startswith("//"):
         return target
     return "/"
+
+
+@dataclass
+class LoginThrottle:
+    """Après `max_failures` échecs pour un même identifiant, refuse les essais pendant `lockout`.
+
+    En mémoire : un redémarrage remet les compteurs à zéro, ce qui reste acceptable pour un
+    service interne (le but est de rendre une attaque par essais lente, pas impossible)."""
+
+    max_failures: int = 5
+    lockout: timedelta = timedelta(minutes=15)
+    _failures: dict[str, list[datetime]] = field(default_factory=dict)
+
+    def blocked(self, username: str, now: datetime) -> bool:
+        recent = [t for t in self._failures.get(username.casefold(), []) if now - t < self.lockout]
+        self._failures[username.casefold()] = recent
+        return len(recent) >= self.max_failures
+
+    def failed(self, username: str, now: datetime) -> None:
+        self._failures.setdefault(username.casefold(), []).append(now)
+
+    def succeeded(self, username: str) -> None:
+        self._failures.pop(username.casefold(), None)

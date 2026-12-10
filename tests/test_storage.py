@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 from datetime import date
 from decimal import Decimal
@@ -6,7 +7,7 @@ from pathlib import Path
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
 from invoice_ai.domain.grounding import FieldEvidence
 from invoice_ai.domain.models import Invoice, Issue, Party, RawInvoice
-from invoice_ai.storage.db import MAX_ATTEMPTS, Store, match_key
+from invoice_ai.storage.db import MAX_ATTEMPTS, MIGRATIONS, Store, check_password, match_key
 
 
 def make_store(tmp_path: Path) -> Store:
@@ -222,3 +223,64 @@ def test_similar_invoice_finds_same_total_near_date_other_number(tmp_path: Path)
     assert store.similar_invoice(second, later) is None
     other_total = resent.model_copy(update={"total": Decimal("181.00")})
     assert store.similar_invoice(second, other_total) is None
+
+
+def test_fresh_database_is_at_latest_schema(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    assert store.schema_version == len(MIGRATIONS)
+    assert make_store(tmp_path).schema_version == len(MIGRATIONS)
+
+
+def test_old_database_is_migrated_without_losing_data(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript(MIGRATIONS[0])
+    db.execute(
+        "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
+        " VALUES ('a.pdf', 'x', 'h', 'approved', 't', 't')"
+    )
+    db.execute("INSERT INTO settings (key, value) VALUES ('session_secret', 'ab')")
+    db.commit()
+    db.close()
+    store = Store(path)
+    assert store.schema_version == len(MIGRATIONS)
+    assert [r.filename for r in store.documents()] == ["a.pdf"]
+    with store.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0
+
+
+def test_backup_is_a_readable_copy(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    new_doc(store, tmp_path, "a")
+    store.backup(tmp_path / "save" / "copy.sqlite3")
+    copy = Store(tmp_path / "save" / "copy.sqlite3")
+    assert [r.id for r in copy.documents()] == [r.id for r in store.documents()]
+
+
+def test_account_changes_bump_session_version(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.add_user("alice", "un-mot-de-passe-long", "reviewer")
+    before = store.user("alice")
+    store.set_role("alice", "approver")
+    store.set_password("alice", "autre-mot-de-passe-long")
+    after = store.user("alice")
+    assert before is not None and after is not None
+    assert after.role == "approver" and after.session_version == before.session_version + 2
+    assert store.authenticate("alice", "un-mot-de-passe-long") is None
+    assert store.authenticate("alice", "autre-mot-de-passe-long") is not None
+    store.set_active("alice", False)
+    assert store.authenticate("alice", "autre-mot-de-passe-long") is None
+    assert store.user_count() == 0
+
+
+def test_uploader_is_recorded(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    source = tmp_path / "f.pdf"
+    source.write_bytes(b"x")
+    row, _ = store.add_document(source, tmp_path / "files", uploaded_by="bob")
+    assert any("déposé par bob" in (e["detail"] or "") for e in store.events(row.id))
+
+
+def test_malformed_password_hash_is_a_refusal() -> None:
+    assert not check_password("x", "pas-une-empreinte")
+    assert not check_password("x", "scrypt$zz$00")

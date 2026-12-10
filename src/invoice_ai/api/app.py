@@ -33,6 +33,9 @@ from invoice_ai.api.auth import (
     SAFE_METHODS,
     SESSION_COOKIE,
     SESSION_LIFETIME,
+    LoginThrottle,
+    Session,
+    load_secret,
     read_session,
     safe_next,
     same_origin,
@@ -83,6 +86,8 @@ class AppConfig:
     today: Callable[[], date] = local_today
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     secure_cookies: bool = False
+    session_key: Path | None = None
+    """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
 
 
 class NotAuthenticated(Exception):
@@ -92,9 +97,11 @@ class NotAuthenticated(Exception):
 def current_user(request: Request) -> User:
     store: Store = request.app.state.store
     token = request.cookies.get(SESSION_COOKIE)
-    username = read_session(request.app.state.secret, token, datetime.now(UTC)) if token else None
-    user = store.user(username) if username else None
-    if user is None:
+    session = read_session(request.app.state.secret, token, datetime.now(UTC)) if token else None
+    user = store.user(session.username) if session else None
+    if user is None or session is None or not user.active:
+        raise NotAuthenticated
+    if user.session_version != session.version:
         raise NotAuthenticated
     return user
 
@@ -193,7 +200,8 @@ def create_app(config: AppConfig) -> FastAPI:
         title="invoice-ai", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     store = config.store
-    secret = store.session_secret()
+    secret = load_secret(config.session_key or store.path.parent / "session.key")
+    throttle = LoginThrottle()
 
     @app.middleware("http")
     async def check_origin(
@@ -229,7 +237,7 @@ def create_app(config: AppConfig) -> FastAPI:
             raise HTTPException(404, "document inconnu")
         return row
 
-    def save_upload(upload: UploadFile) -> tuple[DocumentRow, bool]:
+    def save_upload(upload: UploadFile, user: User) -> tuple[DocumentRow, bool]:
         name = Path(upload.filename or "").name
         suffix = Path(name).suffix.lower()
         if suffix not in SIGNATURES:
@@ -249,7 +257,9 @@ def create_app(config: AppConfig) -> FastAPI:
                     if size > MAX_UPLOAD_BYTES:
                         raise HTTPException(413, f"{name} : fichier trop gros (max 25 Mo)")
                     out.write(chunk)
-            return store.add_document(path, config.files_dir, filename=name)
+            return store.add_document(
+                path, config.files_dir, filename=name, uploaded_by=user.username
+            )
 
     def detail(row: DocumentRow) -> dict[str, Any]:
         stored = store.extraction(row.id)
@@ -371,14 +381,23 @@ def create_app(config: AppConfig) -> FastAPI:
         password: Annotated[str, Form()],
         next: Annotated[str, Form()] = "/",
     ) -> Response:
-        user = store.authenticate(username.strip(), password)
+        name = username.strip()
+        stamp = datetime.now(UTC)
+        if throttle.blocked(name, stamp):
+            log.warning("connexion bloquée après trop d'échecs : %r", name[:64])
+            message = "trop d'échecs : réessayez dans 15 minutes"
+            return login_form(request, next, message, status_code=429)
+        user = store.authenticate(name, password)
         if user is None:
-            log.warning("échec de connexion pour %r", username)
+            throttle.failed(name, stamp)
+            log.warning("échec de connexion pour %r", name[:64])
             return login_form(request, next, "identifiants incorrects", status_code=401)
+        throttle.succeeded(name)
+        log.info("connexion de %s", user.username)
         response = RedirectResponse(safe_next(next), status_code=303)
         response.set_cookie(
             SESSION_COOKIE,
-            sign_session(secret, user.username, datetime.now(UTC)),
+            sign_session(secret, Session(user.username, user.session_version), stamp),
             max_age=int(SESSION_LIFETIME.total_seconds()),
             httponly=True,
             samesite="strict",
@@ -403,11 +422,11 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.post("/api/documents", status_code=201)
     def api_upload(
-        _: CurrentUser, files: Annotated[list[UploadFile], File()]
+        user: CurrentUser, files: Annotated[list[UploadFile], File()]
     ) -> list[dict[str, Any]]:
         out = []
         for upload in files:
-            row, created = save_upload(upload)
+            row, created = save_upload(upload, user)
             out.append(
                 {"id": row.id, "filename": row.filename, "status": row.status, "new": created}
             )
@@ -450,10 +469,12 @@ def create_app(config: AppConfig) -> FastAPI:
         )
 
     @app.post("/upload")
-    def upload_form(_: CurrentUser, files: Annotated[list[UploadFile], File()]) -> RedirectResponse:
+    def upload_form(
+        user: CurrentUser, files: Annotated[list[UploadFile], File()]
+    ) -> RedirectResponse:
         for upload in files:
             if upload.filename:
-                save_upload(upload)
+                save_upload(upload, user)
         return RedirectResponse("/", status_code=303)
 
     @app.get("/review", response_class=HTMLResponse)

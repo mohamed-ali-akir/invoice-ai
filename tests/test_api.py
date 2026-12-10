@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from invoice_ai.api.app import AppConfig, create_app
@@ -488,3 +489,43 @@ def test_session_cookie_flags_and_password_hash(app_parts: tuple[TestClient, Wor
     assert hash_password(PASSWORD).startswith("scrypt$")
     assert check_password(PASSWORD, hash_password(PASSWORD))
     assert not check_password("autre", hash_password(PASSWORD))
+
+
+def store_of(client: TestClient) -> Store:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    store: Store = app.state.store
+    return store
+
+
+def test_disabled_account_loses_its_open_session(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    assert client.get("/api/stats").status_code == 200
+    store_of(client).set_active("alice", False)
+    assert client.get("/api/stats").status_code == 401
+
+
+def test_password_change_ends_other_sessions(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    store_of(client).set_password("alice", "nouveau-mot-de-passe-long")
+    assert client.get("/api/stats").status_code == 401
+
+
+def test_repeated_login_failures_are_throttled(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    client.cookies.clear()
+    for _ in range(5):
+        assert client.post("/login", data={"username": "bob", "password": "x"}).status_code == 401
+    blocked = client.post("/login", data={"username": "bob", "password": PASSWORD})
+    assert blocked.status_code == 429
+
+
+def test_session_key_lives_outside_the_database(
+    app_parts: tuple[TestClient, Worker], tmp_path: Path
+) -> None:
+    client, _ = app_parts
+    store = store_of(client)
+    key = store.path.parent / "session.key"
+    assert key.exists() and len(key.read_text(encoding="ascii").strip()) == 64
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0

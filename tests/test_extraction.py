@@ -2,12 +2,13 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import pytest
 
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
 from invoice_ai.domain.models import RawInvoice
 from invoice_ai.extraction.extractor import ExtractionError, LlmExtractor, ollama_schema
-from invoice_ai.extraction.ollama import OllamaClient
+from invoice_ai.extraction.ollama import OllamaClient, OllamaError
 
 
 def doc(text: str) -> OcrDocument:
@@ -89,3 +90,19 @@ def test_real_model_extracts_a_simple_invoice() -> None:
     assert raw.vendor.name == "Durand SAS"
     assert raw.customer.name == "Client SA"
     print(json.dumps(raw.model_dump(), ensure_ascii=False))
+
+
+@pytest.mark.parametrize(
+    "reply", [httpx.Response(200, text="pas du json"), httpx.Response(200, json={"done": True})]
+)
+def test_malformed_ollama_reply_is_a_transient_error(
+    monkeypatch: pytest.MonkeyPatch, reply: httpx.Response
+) -> None:
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: reply)
+    with pytest.raises(OllamaError):
+        OllamaClient(base_url="http://127.0.0.1:1").chat([], {})
+
+
+def test_unavailable_when_tags_endpoint_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: httpx.Response(500, text="erreur"))
+    assert not OllamaClient(base_url="http://127.0.0.1:1").is_available()

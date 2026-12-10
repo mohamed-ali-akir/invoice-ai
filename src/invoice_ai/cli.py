@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import os
+import logging
+import shutil
 import sqlite3
 import sys
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from invoice_ai.storage.db import Store
 
 
 def cmd_synth(args: argparse.Namespace) -> int:
@@ -158,6 +163,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0 if summary["silent_errors"] == 0 else 1
 
 
+def configure_logging(path: Path) -> None:
+    """Journal applicatif : console et fichier tournant (5 × 5 Mo) à côté de la base."""
+    from logging.handlers import RotatingFileHandler
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [
+        logging.StreamHandler(),
+        RotatingFileHandler(path, maxBytes=5_000_000, backupCount=5, encoding="utf-8"),
+    ]
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s : %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -169,8 +191,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from invoice_ai.worker import Worker
 
     data = Path(args.data)
+    configure_logging(data / "invoice-ai.log")
     store = Store(data / "invoice-ai.sqlite3")
     client = OllamaClient()
+    if not client.is_available():
+        logging.getLogger(__name__).warning(
+            "Ollama ne répond pas sur %s : les documents resteront en file", client.base_url
+        )
     worker = Worker(
         store=store,
         loader=load_document_with_images,
@@ -191,20 +218,67 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_user_add(args: argparse.Namespace) -> int:
+def _ask_password() -> str | None:
+    """Saisie masquée et confirmée ; `--password-stdin` pour les scripts d'installation."""
+    password = getpass.getpass("Mot de passe : ")
+    if getpass.getpass("Encore : ") != password:
+        print("les deux saisies diffèrent", file=sys.stderr)
+        return None
+    return password
+
+
+def _password(args: argparse.Namespace) -> str | None:
+    if args.password_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    return _ask_password()
+
+
+def _store(args: argparse.Namespace) -> Store:
     from invoice_ai.storage.db import Store
 
-    password = os.environ.get("INVOICE_AI_PASSWORD") or getpass.getpass("Mot de passe : ")
-    if "INVOICE_AI_PASSWORD" not in os.environ and getpass.getpass("Encore : ") != password:
-        print("les deux saisies diffèrent", file=sys.stderr)
-        return 1
-    store = Store(Path(args.data) / "invoice-ai.sqlite3")
+    return Store(Path(args.data) / "invoice-ai.sqlite3")
+
+
+def cmd_user(args: argparse.Namespace) -> int:
+    store = _store(args)
     try:
-        user = store.add_user(args.username, password, args.role)
+        if args.user_command == "list":
+            for u in store.users():
+                state = "actif" if u.active else "désactivé"
+                print(f"{u.username:20} {u.role:9} {state}")
+            return 0
+        if args.user_command in ("add", "passwd"):
+            password = _password(args)
+            if password is None:
+                return 1
+            if args.user_command == "add":
+                store.add_user(args.username, password, args.role)
+            else:
+                store.set_password(args.username, password)
+        elif args.user_command == "role":
+            store.set_role(args.username, args.role)
+        else:
+            store.set_active(args.username, args.user_command == "enable")
     except (ValueError, sqlite3.IntegrityError) as exc:
         print(f"refusé : {exc}", file=sys.stderr)
         return 1
-    print(f"compte créé : {user.username} ({user.role})")
+    print(f"{args.username} : {args.user_command} fait ; ses sessions ouvertes sont fermées")
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """Base (copie cohérente) et fichiers déposés. La clé de session n'est pas copiée : une
+    sauvegarde volée ne permet pas d'ouvrir une session ; après restauration, il suffit de se
+    reconnecter."""
+    data = Path(args.data)
+    target = Path(args.out) / datetime.now().astimezone().strftime("invoice-ai-%Y%m%d-%H%M%S")
+    if target.exists():
+        print(f"refusé : {target} existe déjà", file=sys.stderr)
+        return 1
+    _store(args).backup(target / "invoice-ai.sqlite3")
+    if (data / "files").is_dir():
+        shutil.copytree(data / "files", target / "files")
+    print(f"sauvegarde : {target}")
     return 0
 
 
@@ -262,11 +336,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     user = sub.add_parser("user", help="gérer les comptes")
     user_sub = user.add_subparsers(dest="user_command", required=True)
-    add = user_sub.add_parser("add", help="créer un compte (mot de passe demandé)")
-    add.add_argument("username")
-    add.add_argument("--role", choices=["reviewer", "approver"], default="reviewer")
-    add.add_argument("--data", default="data/app", help="dossier de la base")
-    add.set_defaults(func=cmd_user_add)
+    actions = {
+        "add": "créer un compte (mot de passe demandé)",
+        "passwd": "changer le mot de passe",
+        "role": "changer le rôle",
+        "disable": "désactiver un compte (ses sessions tombent)",
+        "enable": "réactiver un compte",
+        "list": "lister les comptes",
+    }
+    for name, text in actions.items():
+        action = user_sub.add_parser(name, help=text)
+        if name != "list":
+            action.add_argument("username")
+        if name in ("add", "role"):
+            default = "reviewer" if name == "add" else None
+            action.add_argument(
+                "--role", choices=["reviewer", "approver"], default=default, required=name == "role"
+            )
+        if name in ("add", "passwd"):
+            action.add_argument(
+                "--password-stdin", action="store_true", help="lire le mot de passe sur stdin"
+            )
+        action.add_argument("--data", default="data/app", help="dossier de la base")
+        action.set_defaults(func=cmd_user)
+
+    backup = sub.add_parser("backup", help="sauvegarder la base et les fichiers déposés")
+    backup.add_argument("--data", default="data/app")
+    backup.add_argument("--out", default="backups", help="dossier des sauvegardes")
+    backup.set_defaults(func=cmd_backup)
     return parser
 
 

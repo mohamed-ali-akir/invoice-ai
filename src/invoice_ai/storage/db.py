@@ -90,6 +90,26 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+MIGRATIONS: tuple[str, ...] = (
+    SCHEMA,
+    """
+    ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE documents ADD COLUMN retry_after TEXT;
+    ALTER TABLE documents ADD COLUMN uploaded_by TEXT;
+    CREATE TABLE approvals (
+        id INTEGER PRIMARY KEY,
+        document_id INTEGER NOT NULL REFERENCES documents (id),
+        username TEXT NOT NULL,
+        at TEXT NOT NULL
+    );
+    CREATE INDEX approvals_document ON approvals (document_id);
+    DELETE FROM settings WHERE key = 'session_secret';
+    """,
+)
+"""Migration n (à partir de 1) = `MIGRATIONS[n - 1]`. On n'en modifie jamais une publiée : on en
+ajoute une. `PRAGMA user_version` garde la dernière appliquée."""
+
 ROLES = ("reviewer", "approver")
 """`reviewer` corrige et enregistre ; `approver` peut en plus approuver."""
 
@@ -103,21 +123,47 @@ def hash_password(password: str) -> str:
 
 
 def check_password(password: str, stored: str) -> bool:
-    scheme, salt, digest = stored.split("$")
-    if scheme != "scrypt":
+    try:
+        scheme, salt, digest = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        candidate = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), **_SCRYPT)
+    except ValueError:
         return False
-    candidate = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), **_SCRYPT)
     return hmac.compare_digest(candidate.hex(), digest)
+
+
+MIN_PASSWORD = 12
+
+
+def _check_new_password(password: str) -> None:
+    if len(password) < MIN_PASSWORD:
+        raise ValueError(f"mot de passe trop court ({MIN_PASSWORD} caractères au moins)")
 
 
 @dataclass(frozen=True)
 class User:
     username: str
     role: str
+    session_version: int = 0
+    active: bool = True
 
     @property
     def can_approve(self) -> bool:
         return self.role == "approver"
+
+
+def _by(detail: str, username: str | None) -> str:
+    return f"{detail} (déposé par {username})" if username else detail
+
+
+def _check_role(role: str) -> None:
+    if role not in ROLES:
+        raise ValueError(f"rôle inconnu : {role} (attendu : {', '.join(ROLES)})")
+
+
+def _user(row: sqlite3.Row) -> User:
+    return User(row["username"], row["role"], row["session_version"], bool(row["active"]))
 
 
 MAX_ATTEMPTS = 3
@@ -198,7 +244,43 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
-            db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Applique les migrations manquantes. La version est relue sous verrou d'écriture : deux
+        processus qui démarrent ensemble n'appliquent pas deux fois la même migration."""
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            for version, script in enumerate(MIGRATIONS, start=1):
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if db.execute("PRAGMA user_version").fetchone()[0] < version:
+                        for statement in script.split(";"):
+                            if statement.strip():
+                                db.execute(statement)
+                        db.execute(f"PRAGMA user_version = {version}")
+                    db.execute("COMMIT")
+                except BaseException:
+                    db.execute("ROLLBACK")
+                    raise
+        finally:
+            db.close()
+
+    @property
+    def schema_version(self) -> int:
+        with self.connect() as db:
+            return int(db.execute("PRAGMA user_version").fetchone()[0])
+
+    def backup(self, target: Path) -> None:
+        """Copie cohérente de la base (API de sauvegarde de SQLite), même pendant l'écriture."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = sqlite3.connect(self.path, timeout=30)
+        copy = sqlite3.connect(target)
+        try:
+            source.backup(copy)
+        finally:
+            copy.close()
+            source.close()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -214,10 +296,8 @@ class Store:
     # --- Comptes ------------------------------------------------------------------------
 
     def add_user(self, username: str, password: str, role: str) -> User:
-        if role not in ROLES:
-            raise ValueError(f"rôle inconnu : {role} (attendu : {', '.join(ROLES)})")
-        if len(password) < 12:
-            raise ValueError("mot de passe trop court (12 caractères au moins)")
+        _check_role(role)
+        _check_new_password(password)
         with self.connect() as db:
             db.execute(
                 "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
@@ -226,45 +306,64 @@ class Store:
         return User(username, role)
 
     def authenticate(self, username: str, password: str) -> User | None:
+        """Compte actif dont le mot de passe est juste, sinon None."""
         with self.connect() as db:
-            row = db.execute(
-                "SELECT username, password_hash, role FROM users WHERE username = ?", (username,)
-            ).fetchone()
+            row = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
         if row is None or not check_password(password, row["password_hash"]):
             return None
-        return User(row["username"], row["role"])
+        user = _user(row)
+        return user if user.active else None
 
     def user(self, username: str) -> User | None:
         with self.connect() as db:
-            row = db.execute(
-                "SELECT username, role FROM users WHERE username = ?", (username,)
-            ).fetchone()
-        return User(row["username"], row["role"]) if row else None
+            row = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return _user(row) if row else None
+
+    def users(self) -> list[User]:
+        with self.connect() as db:
+            return [_user(r) for r in db.execute("SELECT * FROM users ORDER BY username")]
 
     def user_count(self) -> int:
         with self.connect() as db:
-            return int(db.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            return int(db.execute("SELECT COUNT(*) FROM users WHERE active = 1").fetchone()[0])
 
-    def session_secret(self) -> bytes:
-        """Clé de signature des sessions, créée au premier appel et gardée dans la base."""
+    def set_password(self, username: str, password: str) -> None:
+        _check_new_password(password)
+        self._update_user(username, "password_hash = ?", hash_password(password))
+
+    def set_role(self, username: str, role: str) -> None:
+        _check_role(role)
+        self._update_user(username, "role = ?", role)
+
+    def set_active(self, username: str, active: bool) -> None:
+        self._update_user(username, "active = ?", int(active))
+
+    def _update_user(self, username: str, assignment: str, value: object) -> None:
+        """Toute modification d'un compte invalide ses sessions ouvertes."""
         with self.connect() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO settings (key, value) VALUES ('session_secret', ?)",
-                (secrets.token_hex(32),),
-            )
-            row = db.execute("SELECT value FROM settings WHERE key = 'session_secret'").fetchone()
-        return bytes.fromhex(row["value"])
+            changed = db.execute(
+                f"UPDATE users SET {assignment}, session_version = session_version + 1"
+                " WHERE username = ?",
+                (value, username),
+            ).rowcount
+        if not changed:
+            raise ValueError(f"compte inconnu : {username}")
 
     # --- Documents et file ---------------------------------------------------------------
 
     def add_document(
-        self, source: Path, storage_dir: Path, filename: str | None = None
+        self,
+        source: Path,
+        storage_dir: Path,
+        filename: str | None = None,
+        uploaded_by: str | None = None,
     ) -> tuple[DocumentRow, bool]:
         """Copie le fichier dans `storage_dir` et le met en file. Renvoie (ligne, nouveau ?).
 
         Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité, sauf s'il
         avait échoué (Ollama indisponible…) : le redéposer le remet en file avec de nouvelles
         tentatives. `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
+        `uploaded_by` : compte qui a déposé le fichier, gardé dans le document et le journal.
         """
         name = filename or source.name
         content = source.read_bytes()
@@ -277,7 +376,7 @@ class Store:
                     " updated_at = ? WHERE id = ? RETURNING *",
                     (now(), existing["id"]),
                 ).fetchone()
-                self._event(db, existing["id"], "requeued", "fichier redéposé après un échec")
+                self._event(db, existing["id"], "requeued", _by("fichier redéposé", uploaded_by))
                 return _row(existing), True
             if existing:
                 return _row(existing), False
@@ -286,13 +385,13 @@ class Store:
             stored.write_bytes(content)
             stamp = now()
             cursor = db.execute(
-                "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
-                " VALUES (?, ?, ?, 'queued', ?, ?)",
-                (name, str(stored), digest, stamp, stamp),
+                "INSERT INTO documents (filename, path, sha256, status, uploaded_by, created_at,"
+                " updated_at) VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+                (name, str(stored), digest, uploaded_by, stamp, stamp),
             )
             document_id = cursor.lastrowid
             assert document_id is not None
-            self._event(db, document_id, "queued", name)
+            self._event(db, document_id, "queued", _by(name, uploaded_by))
             row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
             return _row(row), True
 

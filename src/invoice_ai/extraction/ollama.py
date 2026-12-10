@@ -45,13 +45,20 @@ class OllamaClient:
             raise OllamaError(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         if response.status_code != 200:
             raise OllamaError(f"Ollama a répondu {response.status_code} : {response.text[:300]}")
-        content: str = response.json()["message"]["content"]
+        try:
+            content = response.json()["message"]["content"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OllamaError(f"réponse d'Ollama illisible : {response.text[:200]}") from exc
+        if not isinstance(content, str):
+            raise OllamaError("réponse d'Ollama sans texte")
         return content
 
     def is_available(self) -> bool:
         try:
             response = httpx.get(f"{self.base_url}/api/tags", timeout=3)
-        except httpx.HTTPError:
+            if response.status_code != 200:
+                return False
+            names = {m["name"] for m in response.json().get("models", [])}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return False
-        names = {m["name"] for m in response.json().get("models", [])}
         return self.model in names
