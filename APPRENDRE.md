@@ -288,3 +288,30 @@ le job lui-même : il doit être vert sur `main`.
 
 - Comment testes-tu en CI un système qui dépend d'un LLM local que la CI ne peut pas faire tourner ?
 - Qu'as-tu vérifié avant de rendre ce dépôt public ?
+
+## Phase 3 — Correctifs après le brainstorm (comptes, double approbation, robustesse)
+
+### Choix techniques
+
+1. **Migrations par `PRAGMA user_version`**, appliquées une par une sous `BEGIN IMMEDIATE` sur une
+   connexion en mode autocommit. `executescript` aurait validé à mi-chemin : deux processus qui
+   démarrent ensemble auraient pu appliquer deux fois la même migration. Écarté : Alembic, trop
+   lourd pour une base SQLite embarquée sans ORM.
+2. **Double approbation décidée dans la transaction** qui écrit le statut. Les approbations sont
+   lues sous verrou d'écriture, et toute correction les efface : on ne peut pas approuver, changer
+   l'IBAN, puis laisser l'autre approuver une valeur qu'il n'a pas vue. Écarté : un contrôle dans
+   la route HTTP, que deux requêtes simultanées contournaient.
+3. **Révocation par numéro de version de session** stocké avec le compte et signé dans le cookie.
+   Changer le mot de passe, le rôle, désactiver ou se déconnecter incrémente le numéro : tous les
+   jetons existants tombent sans table de sessions. Écarté : une liste noire de jetons.
+
+### Exercice
+
+Ajoute une commande `invoice-ai user sessions-end NOM` qui appelle `Store.end_sessions`. Le test
+(dans `tests/test_cli.py`) se connecte avec le client de test, lance la commande, puis vérifie que
+`GET /api/documents` renvoie 401 avec le même cookie.
+
+### Questions d'entretien
+
+- Pourquoi une approbation donnée avant une correction doit-elle être effacée ?
+- Comment révoques-tu une session signée sans stocker les sessions côté serveur ?

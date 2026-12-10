@@ -250,22 +250,33 @@ VIES/Sirene, paquet Docker, multi-sociétés.
 ## Jalons
 
 ### B1 — Schéma versionné et sauvegarde
-- [ ] `PRAGMA user_version`, migrations numérotées testées (base vide et base existante) ;
+- [x] `PRAGMA user_version`, migrations numérotées testées (base vide et base existante) ;
   `invoice-ai backup`.
 ### B2 — Double approbation et verrou transactionnel
-- [ ] Motifs sensibles (IBAN nouveau ou changé, texte caché, doublons, identité corrigée à la
+- [x] Motifs sensibles (IBAN nouveau ou changé, texte caché, doublons, identité corrigée à la
   main) : deux approbateurs distincts, dont un qui n'a pas corrigé l'identité. Verrou dans l'UPDATE.
 ### B3 — Comptes et sessions
-- [ ] Clé de session hors de la base ; `user disable|passwd|role|list` ; sessions révoquées ;
+- [x] Clé de session hors de la base ; `user disable|passwd|role|list` ; sessions révoquées ;
   limite d'échecs de connexion ; déposant tracé ; journaux configurés.
 ### B4 — Couche texte contrôlée par OCR (agent, worktree)
-- [ ] IBAN/TVA de la couche texte relus par Tesseract sur l'image ; gris clair gardé ; PDF mixte
+- [x] IBAN/TVA de la couche texte relus par Tesseract sur l'image ; gris clair gardé ; PDF mixte
   OCR page par page.
 ### B5 — Robustesse
-- [ ] Réponse Ollama malformée = panne passagère ; nouvel essai sans bloquer la file ; document
+- [x] Réponse Ollama malformée = panne passagère ; nouvel essai sans bloquer la file ; document
   trop long refusé ; texte délimité dans la consigne ; `/health`.
 ### B6 — Règles produit
-- [ ] Seuil de montant pour l'approbation seule ; taux de TVA français non légal signalé ; lignes
+- [x] Seuil de montant pour l'approbation seule ; taux de TVA français non légal signalé ; lignes
   affichées en révision.
 ### B7 — Rapport et relecture
-- [ ] `AUDIT.md`, README, APPRENDRE ; relecture neuve ; commit.
+- [x] `AUDIT.md`, README, APPRENDRE ; relecture neuve ; commit.
+
+### Décisions prises (phase 3)
+- Seuil d'approbation seule à 10 000 (devise de la facture) : ordre de grandeur des circuits
+  d'approbation des PME ; réglable par `serve --auto-approve-max`.
+- Signes de fraude cumulés sur la vie du document (colonne `flags`) plutôt que recalculés : sinon
+  renommer le fournisseur effaçait `iban_changed`. Migration 4 en Python pour réutiliser
+  `fraud_flags` au lieu de dupliquer la liste des codes en SQL.
+- Échec de connexion compté dès l'essai, effacé au succès : test et réservation atomiques.
+- Relecture de B4 confiée à un agent en worktree (fichiers OCR seulement), fusionnée après
+  `check.py`.
+- Relecture neuve : 12 défauts, 9 corrigés ; les 4 restants notés O33 à O36 dans `AUDIT.md`.

@@ -26,7 +26,8 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
   mauvaise étiquette, n'est pas « ancrée » et part en révision. Le client, les lignes, le taux et
   la devise ne sont pas ancrés.
 - **Écarte le texte invisible des PDF** (blanc sur blanc, hors page, microscopique) et signale la
-  facture : c'est une technique de fraude à l'IBAN.
+  facture : c'est une technique de fraude à l'IBAN. Un IBAN ou un n° de TVA de la couche texte est
+  aussi relu sur l'image de la page : s'il n'y figure pas, la facture est signalée.
 - **Approuve seule une facture qui passe toutes les règles et dont les champs clés sont ancrés**,
   et envoie les autres en révision avec la raison. La page de révision montre le document,
   surligne les champs signalés et garde l'historique des corrections.
@@ -35,7 +36,17 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
 
 ## Résultats
 
-Banc du 9 décembre 2026 sur 40 factures synthétiques, dont 19 scans dégradés (flou, rotation,
+Mesures du 10 décembre 2026, faites une seule fois, sans réglage ensuite :
+
+| Lot | Erreurs silencieuses | Rappel des anomalies | Exactitude des champs | Propres en révision |
+|---|---|---|---|---|
+| 60 factures tenues à l'écart (autre graine) ([eval-4](reports/eval-4-heldout-qwen2.5-7b.md)) | **1** sur 24 approuvées (≤ 18 % à 95 %) | 94 % | 94 % | 41 % |
+| 15 factures à gabarits inconnus ([eval-3](reports/eval-3-ood-qwen2.5-7b.md)) | 0 sur 1 approuvée | — | 96 % | 93 % |
+
+L'erreur silencieuse est un numéro de facture mal lu sur un scan. Sur une mise en page jamais vue,
+l'outil reste prudent : presque tout part en révision. Détail et lecture : [AUDIT.md](AUDIT.md).
+
+Banc d'origine, du 9 décembre 2026 sur 40 factures synthétiques, dont 19 scans dégradés (flou, rotation,
 compression) et 12 avec une anomalie plantée. Rapport complet :
 [reports/eval-2-qwen2.5-7b.md](reports/eval-2-qwen2.5-7b.md).
 
@@ -95,8 +106,23 @@ Générer des factures de test, les traiter en ligne de commande, puis ouvrir l'
 
 Connectez-vous, puis déposez des PDF ou des images : ils sont traités en arrière-plan et
 apparaissent dans « À revoir » ou « Approuvées ». Un compte `reviewer` corrige, seul un compte
-`approver` approuve. Pour servir sur l'intranet : `--host 0.0.0.0 --allowed-host factures.intranet`,
+`approver` approuve. Au-delà de `--auto-approve-max` (10 000 par défaut), une facture n'est
+jamais approuvée sans humain. Pour servir sur l'intranet : `--host 0.0.0.0 --allowed-host factures.intranet`,
 derrière un proxy HTTPS avec `--secure-cookies`.
+
+Comptes, sauvegarde et supervision :
+
+```bash
+.venv/Scripts/invoice-ai user list --data data/app
+.venv/Scripts/invoice-ai user disable bob --data data/app      # ses sessions tombent aussitôt
+.venv/Scripts/invoice-ai user passwd alice --data data/app
+.venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
+curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible
+```
+
+La sauvegarde copie la base et les fichiers, pas la clé de session (`data/app/session.key`) :
+après restauration, une nouvelle clé est créée et chacun se reconnecte. Le schéma de la base est
+versionné ; une mise à jour migre la base au démarrage.
 
 Refaire le banc d'évaluation :
 
@@ -148,8 +174,14 @@ Choix détaillés et alternatives écartées : [SPEC.md](SPEC.md) (décisions) e
 - Tout tourne en local par défaut : aucune facture n'est envoyée à un service externe, tant que
   `INVOICE_AI_OLLAMA_URL` pointe vers la machine elle-même.
 - Comptes avec mot de passe (scrypt), session signée, requêtes d'une autre origine refusées,
-  en-tête Host filtré. Une facture approuvée est verrouillée ; un IBAN saisi à la main doit être
-  approuvé par une autre personne.
+  en-tête Host filtré, 5 échecs de connexion bloquent le compte 15 minutes. Une facture approuvée
+  est verrouillée.
+- **Double approbation** dès qu'un signe de fraude apparaît (IBAN nouveau ou changé, texte caché,
+  couche texte qui contredit l'image, doublon, identité du fournisseur corrigée à la main) : deux
+  personnes distinctes, dont une qui n'a pas corrigé l'identité. Toute correction efface les
+  approbations déjà données.
+- Le texte du document est donné au modèle entre balises, comme une donnée ; un document trop long
+  pour le modèle est refusé au lieu d'être tronqué.
 - Dépôt de fichiers contrôlé : extension, premiers octets cohérents avec l'extension, 25 Mo au plus,
   50 pages, taille de page et nombre de pixels bornés, délai maximal pour Tesseract.
 - Approuver une facture malgré une erreur exige une raison, gardée dans l'historique.
@@ -160,8 +192,8 @@ Choix détaillés et alternatives écartées : [SPEC.md](SPEC.md) (décisions) e
 ## Limites connues
 
 - Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : pas de lecture Factur-X /
-  UBL, pas d'export comptable, un seul taux de TVA par facture, pas d'avoirs, pas de migrations
-  de schéma ni de sauvegarde.
+  UBL, pas d'export comptable, un seul taux de TVA par facture, pas d'avoirs, pas de paquet
+  d'installation.
 - Évalué sur des factures synthétiques seulement ; des factures réelles plus variées (tableaux
   complexes, écriture manuscrite) feraient baisser l'exactitude.
 - L'IBAN des scans est le champ le plus fragile (78 %) : la clé de contrôle l'envoie en révision
