@@ -53,6 +53,27 @@ class Result:
         return confidence
 
 
+HIDDEN_SAMPLE_CHARS = 40
+"""Longueur de l'extrait de texte invisible cité dans le message."""
+
+
+def hidden_text_issues(document: OcrDocument) -> list[Issue]:
+    """Texte présent dans le fichier mais invisible à l'œil : signe de fraude, révision humaine."""
+    if not document.hidden_text:
+        return []
+    text = " ".join(document.hidden_text)
+    sample = text if len(text) <= HIDDEN_SAMPLE_CHARS else text[:HIDDEN_SAMPLE_CHARS] + "…"
+    count = len(document.hidden_text)
+    return [
+        Issue(
+            code="hidden_text",
+            field=None,
+            severity="error",
+            message=f"texte invisible ignoré ({count} mot{'s' if count > 1 else ''}) : {sample}",
+        )
+    ]
+
+
 def process_document(
     path: Path, *, loader: Loader, extractor: Extractor, context: RuleContext
 ) -> Result:
@@ -86,7 +107,8 @@ def process_document(
     normalized = normalize(raw)
     evidence = ground(raw, document)
     issues = (
-        filled
+        hidden_text_issues(document)
+        + filled
         + normalized.issues
         + validate(normalized.invoice, context)
         + grounding_issues(evidence)
