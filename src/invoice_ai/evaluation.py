@@ -1,9 +1,10 @@
 """Banc d'évaluation : fait passer le pipeline sur des factures synthétiques et compare à la vérité.
 
 Métriques (voir SPEC.md, « Définition de terminé ») :
-- erreurs silencieuses : factures approuvées avec un champ principal faux, ou porteuses d'une
-  anomalie plantée. Objectif : 0.
-- rappel des anomalies : part des anomalies plantées envoyées en révision.
+- erreurs silencieuses : factures approuvées avec un champ principal ou l'IBAN faux, ou porteuses
+  d'une anomalie plantée. Objectif : 0, publié avec sa borne haute à 95 % (petit échantillon).
+- rappel des anomalies : part des anomalies plantées envoyées en révision *pour la bonne raison*
+  (le code attendu figure parmi les motifs ; une révision pour un autre motif ne compte pas).
 - exactitude par champ : valeur normalisée = vérité.
 - taux de révision des factures propres, avec les raisons, pour régler les seuils.
 """
@@ -11,6 +12,7 @@ Métriques (voir SPEC.md, « Définition de terminé ») :
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -36,6 +38,27 @@ CHECKED_FIELDS = (
     "purchase_order",
     "customer.name",
 )
+
+SILENT_FIELDS = (*CORE_FIELDS, "vendor.iban")
+"""Un IBAN faux approuvé envoie le paiement ailleurs : c'est une erreur silencieuse."""
+
+
+def upper_bound(errors: int, n: int, confidence: float = 0.95) -> float | None:
+    """Borne haute unilatérale (Clopper-Pearson) du vrai taux d'erreur après `errors` sur `n`."""
+    if n == 0:
+        return None
+
+    def cdf(p: float) -> float:
+        return sum(math.comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(errors + 1))
+
+    low, high = errors / n, 1.0
+    for _ in range(60):
+        mid = (low + high) / 2
+        if cdf(mid) > 1 - confidence:
+            low = mid
+        else:
+            high = mid
+    return high
 
 
 def expected_value(truth: dict[str, Any], path: str) -> Any:
@@ -72,11 +95,19 @@ class Case:
     reasons: list[str]
     timings: dict[str, float]
     error: str | None
+    expected: list[str] = field(default_factory=list)
 
     @property
     def silent_error(self) -> bool:
-        core_wrong = any(f in CORE_FIELDS for f in self.wrong_fields)
-        return self.status == "approved" and (core_wrong or bool(self.anomalies))
+        wrong = any(f in SILENT_FIELDS for f in self.wrong_fields)
+        return self.status == "approved" and (wrong or bool(self.anomalies))
+
+    @property
+    def caught(self) -> bool:
+        """Anomalie envoyée en révision avec le motif attendu (si la vérité le précise)."""
+        if self.status != "needs_review":
+            return False
+        return all(code in self.reasons for code in self.expected)
 
 
 @dataclass
@@ -101,8 +132,9 @@ class Report:
             "documents": len(cases),
             "failed": sum(c.status == "failed" for c in cases),
             "silent_errors": sum(c.silent_error for c in cases),
-            "anomaly_recall": _ratio(
-                sum(c.status == "needs_review" for c in planted), len(planted)
+            "anomaly_recall": _ratio(sum(c.caught for c in planted), len(planted)),
+            "silent_error_bound": upper_bound(
+                sum(c.silent_error for c in cases), sum(c.status == "approved" for c in cases)
             ),
             "core_accuracy": _ratio(core_ok, core_total),
             "clean_review_rate": _ratio(sum(c.status == "needs_review" for c in clean), len(clean)),
@@ -117,7 +149,9 @@ class Report:
             "| Métrique | Valeur | Objectif |",
             "|---|---|---|",
             f"| Documents | {s['documents']} | |",
-            f"| Erreurs silencieuses | {s['silent_errors']} | 0 |",
+            f"| Erreurs silencieuses (champ principal ou IBAN) | {s['silent_errors']} | 0 |",
+            "| Taux d'erreur parmi les approuvées, borne haute 95 % "
+            f"| {_pct(s['silent_error_bound'])} | |",
             f"| Rappel des anomalies plantées | {_pct(s['anomaly_recall'])} | ≥ 95 % |",
             f"| Exactitude des champs principaux | {_pct(s['core_accuracy'])} | ≥ 90 % |",
             f"| Approuvées automatiquement | {s['auto_approved']} | |",
@@ -139,7 +173,7 @@ class Report:
         per_anomaly: dict[str, list[bool]] = defaultdict(list)
         for c in self.cases:
             for a in c.anomalies:
-                per_anomaly[a].append(c.status == "needs_review")
+                per_anomaly[a].append(c.caught)
         for name, flags in sorted(per_anomaly.items()):
             lines.append(f"| {name} | {sum(flags)}/{len(flags)} |")
         reasons = Counter(
@@ -213,6 +247,7 @@ def evaluate(
     factures déjà traitées du lot, et compare à son `.truth.json`."""
     report = Report()
     seen: set[tuple[str | None, str | None]] = set()
+    paid: dict[str | None, set[str]] = defaultdict(set)
     truths = sorted(folder.glob("*.truth.json"))[:limit]
     for truth_path in truths:
         truth = json.loads(truth_path.read_text(encoding="utf-8"))
@@ -220,6 +255,7 @@ def evaluate(
         context = RuleContext(
             today=date.fromisoformat(truth["ref_date"]),
             is_duplicate=lambda v, n: (match_key(v), match_key(n)) in seen,
+            known_ibans=lambda inv: frozenset(paid[match_key(inv.vendor.name)]) or None,
         )
         result = process_document(document, loader=loader, extractor=extractor, context=context)
         case, checked = compare(truth, result)
@@ -227,6 +263,9 @@ def evaluate(
             seen.add(
                 (match_key(result.invoice.vendor.name), match_key(result.invoice.invoice_number))
             )
+        if not truth["anomalies"] and truth["vendor"]["iban"]:
+            # La facture propre est approuvée (par la machine ou un humain) : son IBAN est payé.
+            paid[match_key(truth["vendor"]["name"])].add(truth["vendor"]["iban"])
         report.add(case, checked)
         if on_case:
             on_case(case)
@@ -251,5 +290,6 @@ def compare(truth: dict[str, Any], result: Result) -> tuple[Case, dict[str, bool
         reasons=sorted({i.code for i in result.issues if i.severity in ("error", "warning")}),
         timings=result.timings,
         error=result.error,
+        expected=list(truth.get("expected_issues", [])),
     )
     return case, checked

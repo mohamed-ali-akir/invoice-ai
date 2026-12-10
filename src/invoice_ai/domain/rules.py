@@ -24,11 +24,20 @@ TOLERANCE = Decimal("0.02")
 DuplicateLookup = Callable[[str, str], bool]
 """(nom du fournisseur, numéro de facture) → True si déjà reçue."""
 
+IbanLookup = Callable[[Invoice], frozenset[str] | None]
+"""IBAN des factures déjà approuvées de ce fournisseur ; None s'il n'en a aucune."""
+
+SimilarLookup = Callable[[Invoice], str | None]
+"""Description d'une facture déjà reçue du même fournisseur, même total, date proche, autre
+numéro ; None s'il n'y en a pas."""
+
 
 @dataclass(frozen=True)
 class RuleContext:
     today: date
     is_duplicate: DuplicateLookup | None = None
+    known_ibans: IbanLookup | None = None
+    similar_invoice: SimilarLookup | None = None
     max_age_days: int = 365
 
 
@@ -54,6 +63,9 @@ RULE_CODES = frozenset(
         "non_positive_total",
         "same_party",
         "duplicate",
+        "new_vendor_iban",
+        "iban_changed",
+        "possible_duplicate",
     }
 )
 """Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
@@ -302,6 +314,52 @@ def not_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
     ]
 
 
+def bank_details_known(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    """Fraude au changement de RIB : un IBAN jamais payé à ce fournisseur ne passe pas seul."""
+    iban = _compact(inv.vendor.iban)
+    if ctx.known_ibans is None or not iban:
+        return []
+    known = ctx.known_ibans(inv)
+    if not known:
+        return [
+            _issue(
+                "new_vendor_iban",
+                "vendor.iban",
+                "warning",
+                f"premier IBAN connu pour {inv.vendor.name or 'ce fournisseur'} : "
+                "le confirmer par un autre canal avant le premier paiement",
+            )
+        ]
+    if iban in {_compact(k) for k in known}:
+        return []
+    return [
+        _issue(
+            "iban_changed",
+            "vendor.iban",
+            "error",
+            f"IBAN différent de ceux déjà payés à {inv.vendor.name or 'ce fournisseur'} "
+            f"({', '.join(sorted(known))}) : appeler le fournisseur au numéro habituel",
+        )
+    ]
+
+
+def not_near_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    """Même facture renvoyée sous un autre numéro (« FAC-001-B ») : même total, date proche."""
+    if ctx.similar_invoice is None:
+        return []
+    other = ctx.similar_invoice(inv)
+    if other is None:
+        return []
+    return [
+        _issue(
+            "possible_duplicate",
+            "total",
+            "warning",
+            f"même fournisseur et même total qu'une facture déjà reçue : {other}",
+        )
+    ]
+
+
 RULES: tuple[Rule, ...] = (
     required_fields,
     totals_consistent,
@@ -314,6 +372,8 @@ RULES: tuple[Rule, ...] = (
     total_positive,
     distinct_parties,
     not_duplicate,
+    bank_details_known,
+    not_near_duplicate,
 )
 
 

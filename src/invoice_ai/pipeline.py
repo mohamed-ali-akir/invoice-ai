@@ -42,6 +42,8 @@ class Result:
     document: OcrDocument | None = None
     timings: dict[str, float] = field(default_factory=dict)
     error: str | None = None
+    retryable: bool = False
+    """Échec passager (serveur du modèle injoignable) : le document peut repartir en file."""
 
     def field_confidence(self) -> dict[str, float]:
         """Confiance par champ (0..1) : ancrage × confiance OCR, ramenée à 0 si une règle le met
@@ -79,7 +81,12 @@ def process_document(
         raw = timed("extraction", lambda: extractor.extract(document))
     except (ExtractionError, OllamaError) as exc:
         return Result(
-            source, "failed", document=document, timings=timings, error=f"extraction : {exc}"
+            source,
+            "failed",
+            document=document,
+            timings=timings,
+            error=f"extraction : {exc}",
+            retryable=isinstance(exc, OllamaError),
         )
 
     raw, filled = fill_missing_ids(raw, document.text)

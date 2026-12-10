@@ -13,8 +13,9 @@ from invoice_ai.api.app import AppConfig, create_app
 from invoice_ai.api.auth import safe_next
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.models import RawInvoice
+from invoice_ai.extraction.ollama import OllamaError
 from invoice_ai.ocr.loader import load_document_with_images
-from invoice_ai.storage.db import DocumentRow, Store
+from invoice_ai.storage.db import MAX_ATTEMPTS, DocumentRow, Store
 from invoice_ai.synth.model import SynthInvoice, build_invoice, make_vendor_pool
 from invoice_ai.synth.raw import oracle_raw
 from invoice_ai.synth.render import render_pdf
@@ -424,3 +425,53 @@ def test_hand_typed_iban_needs_a_second_person(
 )
 def test_login_redirect_stays_local(target: str, expected: str) -> None:
     assert safe_next(target) == expected
+
+
+@dataclass
+class FlakyExtractor:
+    """Ollama indisponible pour les `outages` premiers appels."""
+
+    raw: RawInvoice
+    outages: int
+    calls: int = 0
+
+    def extract(self, document: OcrDocument) -> RawInvoice:
+        self.calls += 1
+        if self.calls <= self.outages:
+            raise OllamaError("Ollama injoignable sur http://127.0.0.1:11434 : délai dépassé")
+        return self.raw
+
+
+def flaky_worker(store: Store, inv: SynthInvoice, outages: int) -> Worker:
+    return Worker(
+        store=store,
+        loader=load_document_with_images,
+        extractor=FlakyExtractor(oracle_raw(inv), outages),
+        model="fake",
+        today=lambda: REF,
+        retry_delay=0.0,
+    )
+
+
+def test_ollama_outage_is_retried(tmp_path: Path, invoice: tuple[SynthInvoice, Path]) -> None:
+    inv, path = invoice
+    store = Store(tmp_path / "db.sqlite3")
+    row, _ = store.add_document(path, tmp_path / "files")
+    worker = flaky_worker(store, inv, outages=1)
+    assert worker.process_one()
+    assert (store.get(row.id) or row).status == "queued"
+    assert worker.process_one()
+    assert (store.get(row.id) or row).status == "needs_review"
+
+
+def test_ollama_outage_gives_up_after_max_attempts(
+    tmp_path: Path, invoice: tuple[SynthInvoice, Path]
+) -> None:
+    inv, path = invoice
+    store = Store(tmp_path / "db.sqlite3")
+    row, _ = store.add_document(path, tmp_path / "files")
+    worker = flaky_worker(store, inv, outages=99)
+    while worker.process_one():
+        pass
+    final = store.get(row.id)
+    assert final is not None and final.status == "failed" and final.attempts == MAX_ATTEMPTS

@@ -15,13 +15,14 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.grounding import FieldEvidence
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice
+from invoice_ai.domain.rules import RuleContext
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -350,6 +351,59 @@ class Store:
         with self.connect() as db:
             return _duplicate_of(db, document_id, match_key(vendor), match_key(number)) is not None
 
+    def vendor_ibans(self, document_id: int, invoice: Invoice) -> frozenset[str] | None:
+        """IBAN des factures approuvées du même fournisseur (même nom ou même n° de TVA)."""
+        vendor_key = match_key(invoice.vendor.name)
+        vat_key = match_key(invoice.vendor.vat_id)
+        ibans: set[str] = set()
+        for row in self._approved_invoices(document_id):
+            other = Invoice.model_validate_json(row["invoice_json"])
+            same_name = vendor_key is not None and row["vendor_key"] == vendor_key
+            same_vat = vat_key is not None and match_key(other.vendor.vat_id) == vat_key
+            if (same_name or same_vat) and other.vendor.iban:
+                ibans.add(other.vendor.iban)
+        return frozenset(ibans) or None
+
+    def similar_invoice(
+        self, document_id: int, invoice: Invoice, window_days: int = 45
+    ) -> str | None:
+        """Autre facture du même fournisseur, même total, à moins de `window_days` jours."""
+        vendor_key = match_key(invoice.vendor.name)
+        if vendor_key is None or invoice.total is None or invoice.invoice_date is None:
+            return None
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT d.id, e.invoice_json FROM documents d JOIN extractions e"
+                " ON e.document_id = d.id WHERE d.id != ? AND d.vendor_key = ?"
+                " AND d.status IN ('approved', 'needs_review')"
+                " AND COALESCE(d.number_key, '') != COALESCE(?, '')",
+                (document_id, vendor_key, match_key(invoice.invoice_number)),
+            ).fetchall()
+        for row in rows:
+            other = Invoice.model_validate_json(row["invoice_json"])
+            if other.total != invoice.total or other.invoice_date is None:
+                continue
+            if abs((other.invoice_date - invoice.invoice_date).days) <= window_days:
+                return f"{other.invoice_number} du {other.invoice_date} (document {row['id']})"
+        return None
+
+    def _approved_invoices(self, document_id: int) -> list[sqlite3.Row]:
+        with self.connect() as db:
+            return db.execute(
+                "SELECT d.vendor_key, e.invoice_json FROM documents d JOIN extractions e"
+                " ON e.document_id = d.id WHERE d.status = 'approved' AND d.id != ?",
+                (document_id,),
+            ).fetchall()
+
+    def rule_context(self, document_id: int, today: date) -> RuleContext:
+        """Contexte des règles pour un document : doublons, IBAN connus, factures proches."""
+        return RuleContext(
+            today=today,
+            is_duplicate=lambda vendor, number: self.is_duplicate(document_id, vendor, number),
+            known_ibans=lambda inv: self.vendor_ibans(document_id, inv),
+            similar_invoice=lambda inv: self.similar_invoice(document_id, inv),
+        )
+
     # --- Résultats -----------------------------------------------------------------------
 
     def save_result(
@@ -419,6 +473,20 @@ class Store:
             )
             self._event(db, document_id, status, f"{len(issues)} problème(s)")
         return status
+
+    def retry_or_fail(self, document_id: int, error: str) -> str:
+        """Échec passager : remet le document en file tant qu'il lui reste des tentatives."""
+        with self.connect() as db:
+            row = db.execute(
+                "UPDATE documents SET status = 'queued', error = ?, updated_at = ?"
+                " WHERE id = ? AND attempts < ? RETURNING id",
+                (error, now(), document_id, MAX_ATTEMPTS),
+            ).fetchone()
+            if row is not None:
+                self._event(db, document_id, "retry", error)
+                return "queued"
+        self.mark_failed(document_id, error)
+        return "failed"
 
     def mark_failed(self, document_id: int, error: str) -> None:
         with self.connect() as db:

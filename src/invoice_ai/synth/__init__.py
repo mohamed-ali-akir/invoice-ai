@@ -10,6 +10,7 @@ from pathlib import Path
 
 from invoice_ai.synth.degrade import degrade
 from invoice_ai.synth.model import ANOMALIES, SynthInvoice, build_invoice, make_vendor_pool
+from invoice_ai.synth.raw import EXPECTED_ISSUE
 from invoice_ai.synth.render import render_pdf
 
 
@@ -58,6 +59,7 @@ def generate(
         pdf_path = out_dir / f"{inv.id}.pdf"
         render_pdf(inv, pdf_path)
         truth = inv.truth()
+        truth["expected_issues"] = [EXPECTED_ISSUE[a] for a in inv.anomalies]
         truth["ref_date"] = ref.isoformat()
         if rng.random() < scan_ratio:
             scan_path = out_dir / f"{inv.id}.png"

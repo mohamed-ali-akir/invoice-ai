@@ -10,14 +10,20 @@ from __future__ import annotations
 
 import re
 
+from stdnum import iban as std_iban
+
 from invoice_ai.domain.models import Issue, RawInvoice
 
-IBAN = re.compile(r"\bIBAN\b\s*[:：]?\s*([A-Z]{2}\s?\d{2}(?:\s?[A-Z0-9]){10,30})", re.I)
+# Les valeurs ne traversent jamais une fin de ligne ([ \t], pas \s) : la ligne suivante (« BIC … »,
+# « SIRET … ») n'est pas une suite de l'identifiant.
+IBAN = re.compile(r"\bIBAN\b[ \t]*[:：]?[ \t]*([A-Z]{2}[ \t]?\d{2}(?:[ \t]?[A-Z0-9]){10,30})", re.I)
 VAT = re.compile(
-    r"\b(?:N[°o]\s*(?:de\s+)?)?(?:TVA|VAT)(?:\s*intracom\w*)?\s*(?:No\b\.?|N[°o]|number|#)?"
-    r"\s*[:：]?\s*([A-Z]{2,3}[\s.-]?[0-9][0-9A-Z\s.-]{6,16}[0-9A-Z])",
+    r"\b(?:N[°o][ \t]*(?:de[ \t]+)?)?(?:TVA|VAT)(?:[ \t]*intracom\w*)?[ \t]*"
+    r"(?:No\b\.?|N[°o]|number|#)?[ \t]*[:：]?[ \t]*"
+    r"([A-Z]{2,3}[ \t.-]?[0-9][0-9A-Z \t.-]{6,16}[0-9A-Z])",
     re.I,
 )
+MIN_IBAN = 15
 
 
 def _first(pattern: re.Pattern[str], text: str) -> str | None:
@@ -28,11 +34,23 @@ def _first(pattern: re.Pattern[str], text: str) -> str | None:
     return None
 
 
+def _iban(text: str) -> str | None:
+    """Le motif peut avaler un mot collé (« … 606 BIC ») : on garde le plus long préfixe dont la
+    clé de contrôle est juste. Sans préfixe valide, la valeur brute part aux règles (IBAN invalide)."""
+    value = _first(IBAN, text)
+    if value is None:
+        return None
+    for end in range(len(value), MIN_IBAN - 1, -1):
+        if std_iban.is_valid(value[:end]):
+            return value[:end]
+    return value
+
+
 def fill_missing_ids(raw: RawInvoice, text: str) -> tuple[RawInvoice, list[Issue]]:
     issues = []
     vendor = raw.vendor
     updates: dict[str, str] = {}
-    if not vendor.iban and (iban := _first(IBAN, text)):
+    if not vendor.iban and (iban := _iban(text)):
         updates["iban"] = iban
     if not vendor.vat_id and (vat := _first(VAT, text)):
         updates["vat_id"] = vat

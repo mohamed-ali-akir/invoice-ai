@@ -10,7 +10,6 @@ from datetime import date, datetime
 from pathlib import Path
 
 from invoice_ai.domain.document import OcrDocument
-from invoice_ai.domain.rules import RuleContext
 from invoice_ai.extraction.extractor import Extractor
 from invoice_ai.ocr.loader import LoadedDocument
 from invoice_ai.pipeline import process_document
@@ -35,6 +34,8 @@ class Worker:
     extractor: Extractor
     model: str
     today: Callable[[], date] = local_today
+    retry_delay: float = 10.0
+    """Secondes d'attente (× tentative) avant de rendre un document après une panne du modèle."""
     stop: threading.Event = field(default_factory=threading.Event)
 
     def process_one(self) -> bool:
@@ -43,12 +44,7 @@ class Worker:
         if row is None:
             return False
         document_id = row.id
-        context = RuleContext(
-            today=self.today(),
-            is_duplicate=lambda vendor, number: self.store.is_duplicate(
-                document_id, vendor, number
-            ),
-        )
+        context = self.store.rule_context(document_id, self.today())
         loaded: list[LoadedDocument] = []
 
         def load(path: Path) -> OcrDocument:
@@ -59,7 +55,10 @@ class Worker:
             result = process_document(
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )
-            if result.status == "failed" or result.raw is None or result.invoice is None:
+            if result.retryable:
+                self.stop.wait(self.retry_delay * row.attempts)
+                status = self.store.retry_or_fail(document_id, result.error or "panne passagère")
+            elif result.status == "failed" or result.raw is None or result.invoice is None:
                 self.store.mark_failed(document_id, result.error or "échec sans message")
                 status = "failed"
             else:

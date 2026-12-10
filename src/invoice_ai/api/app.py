@@ -39,7 +39,7 @@ from invoice_ai.api.auth import (
     sign_session,
 )
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
-from invoice_ai.domain.rules import RULE_CODES, RuleContext, validate
+from invoice_ai.domain.rules import RULE_CODES, validate
 from invoice_ai.storage.db import DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
@@ -280,11 +280,7 @@ def create_app(config: AppConfig) -> FastAPI:
         return out
 
     def rule_issues(invoice: Invoice, document_id: int) -> list[Issue]:
-        context = RuleContext(
-            today=config.today(),
-            is_duplicate=lambda v, n: store.is_duplicate(document_id, v, n),
-        )
-        return validate(invoice, context)
+        return validate(invoice, store.rule_context(document_id, config.today()))
 
     def review(
         document_id: int,

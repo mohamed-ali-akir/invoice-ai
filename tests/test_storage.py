@@ -1,4 +1,5 @@
 import threading
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -165,3 +166,59 @@ def test_failed_document_is_requeued_when_uploaded_again(tmp_path: Path) -> None
     assert (row.id, row.status, row.error, new) == (doc_id, "queued", None, True)
     assert store.events(doc_id)[-1]["action"] == "requeued"
     assert store.claim_next() is not None
+
+
+def save_invoice(store: Store, document_id: int, invoice: Invoice, status: str) -> None:
+    store.save_result(
+        document_id,
+        status=status,
+        raw=RawInvoice(invoice_number=invoice.invoice_number),
+        invoice=invoice,
+        issues=[],
+        evidence={},
+        confidence={},
+        document=OcrDocument("x", "ocr", (OcrPage(1, 600, 800, ()),)),
+        timings={},
+        model="fake",
+    )
+
+
+def new_doc(store: Store, tmp_path: Path, name: str) -> int:
+    source = tmp_path / name
+    source.write_bytes(name.encode())
+    row, _ = store.add_document(source, tmp_path / "files")
+    return row.id
+
+
+def test_vendor_ibans_come_from_approved_invoices_only(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    vendor = Party(name="Durand SAS", vat_id="FR40303265045", iban="FR1420041010050500013M02606")
+    approved = new_doc(store, tmp_path, "a")
+    save_invoice(store, approved, Invoice(invoice_number="1", vendor=vendor), "approved")
+    pending = new_doc(store, tmp_path, "b")
+    fraud = Party(name="Durand SAS", iban="FR8909710020118316216477863")
+    save_invoice(store, pending, Invoice(invoice_number="2", vendor=fraud), "needs_review")
+    renamed = Invoice(invoice_number="3", vendor=Party(name="DURAND", vat_id="FR 40303265045"))
+    assert store.vendor_ibans(pending, renamed) == frozenset({vendor.iban})
+    assert store.vendor_ibans(pending, Invoice(vendor=Party(name="Autre SARL"))) is None
+
+
+def test_similar_invoice_finds_same_total_near_date_other_number(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    first = new_doc(store, tmp_path, "a")
+    base = Invoice(
+        invoice_number="FAC-1",
+        invoice_date=date(2026, 5, 1),
+        vendor=Party(name="Durand SAS"),
+        total=Decimal("180.00"),
+    )
+    save_invoice(store, first, base, "approved")
+    second = new_doc(store, tmp_path, "b")
+    resent = base.model_copy(
+        update={"invoice_number": "FAC-1-B", "invoice_date": date(2026, 5, 20)}
+    )
+    assert "FAC-1" in (store.similar_invoice(second, resent) or "")
+    later = resent.model_copy(update={"invoice_date": date(2026, 9, 1)})
+    assert store.similar_invoice(second, later) is None
+    other_total = resent.model_copy(update={"total": Decimal("181.00")})
+    assert store.similar_invoice(second, other_total) is None

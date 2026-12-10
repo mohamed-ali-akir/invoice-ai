@@ -146,3 +146,42 @@ def test_vat_from_country_without_checksum_is_only_noted() -> None:
 def test_info_issues_do_not_block_approval() -> None:
     info = Issue(code="note", field=None, severity="info", message="remarque")
     assert decide([info]).status == "approved"
+
+
+LEGIT_IBAN = "FR1420041010050500013M02606"
+
+
+def codes_with(ctx: RuleContext, inv: Invoice | None = None) -> set[str]:
+    return {i.code for i in validate(inv or good_invoice(), ctx)}
+
+
+def test_first_iban_of_a_supplier_goes_to_review() -> None:
+    ctx = RuleContext(today=TODAY, known_ibans=lambda inv: None)
+    issues = validate(good_invoice(), ctx)
+    assert "new_vendor_iban" in {i.code for i in issues}
+    assert decide(issues).status == "needs_review"
+
+
+def test_changed_iban_is_an_error() -> None:
+    ctx = RuleContext(
+        today=TODAY, known_ibans=lambda inv: frozenset({"FR7630006000011234567890189"})
+    )
+    changed = [i for i in validate(good_invoice(), ctx) if i.code == "iban_changed"]
+    assert changed and changed[0].severity == "error" and changed[0].field == "vendor.iban"
+
+
+def test_known_iban_passes_whatever_the_spacing() -> None:
+    ctx = RuleContext(today=TODAY, known_ibans=lambda inv: frozenset({LEGIT_IBAN}))
+    spaced = good_invoice(vendor=Party(name="Durand SAS", iban="FR14 2004 1010 0505 0001 3M02 606"))
+    assert not codes_with(ctx, spaced) & {"new_vendor_iban", "iban_changed"}
+
+
+def test_same_amount_same_supplier_other_number_is_flagged() -> None:
+    ctx = RuleContext(
+        today=TODAY, similar_invoice=lambda inv: "FAC-00041 du 2026-05-28 (document 7)"
+    )
+    issues = [i for i in validate(good_invoice(), ctx) if i.code == "possible_duplicate"]
+    assert issues and issues[0].severity == "warning" and "FAC-00041" in issues[0].message
+    assert "possible_duplicate" not in codes_with(
+        RuleContext(today=TODAY, similar_invoice=lambda inv: None)
+    )

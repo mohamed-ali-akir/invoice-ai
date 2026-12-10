@@ -29,3 +29,32 @@ def test_english_footer() -> None:
     text = "VAT No: GB557616907 | IBAN: GB82DZUS38547862473314"
     raw, _ = fill_missing_ids(RawInvoice(), text)
     assert (raw.vendor.vat_id, raw.vendor.iban) == ("GB557616907", "GB82DZUS38547862473314")
+
+
+def filled(text: str) -> RawParty:
+    raw, _ = fill_missing_ids(RawInvoice(vendor=RawParty(name="Durand SAS")), text)
+    return raw.vendor
+
+
+def test_iban_stops_at_end_of_line() -> None:
+    text = "IBAN : FR14 2004 1010 0505 0001 3M02 606\nBIC PSSTFRPPXXX\nTotal 180,00"
+    assert filled(text).iban == "FR1420041010050500013M02606"
+
+
+def test_iban_followed_by_bic_on_same_line() -> None:
+    iban = filled("IBAN FR1420041010050500013M02606 BIC PSSTFRPP").iban
+    assert iban == "FR1420041010050500013M02606"
+
+
+def test_customer_vat_is_not_taken_for_the_vendor() -> None:
+    text = "Client : Martin SA\nN° TVA client : FR83404833048\nMerci de votre confiance"
+    assert filled(text).vat_id is None
+
+
+def test_vendor_vat_after_customer_vat_is_found() -> None:
+    text = "TVA client : FR83404833048\nDurand SAS - TVA intracom : FR40303265045"
+    assert filled(text).vat_id == "FR40303265045"
+
+
+def test_vat_label_does_not_swallow_next_line() -> None:
+    assert filled("N° TVA :\nSIRET 123 456 789 00012").vat_id is None
