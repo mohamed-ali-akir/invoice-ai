@@ -274,6 +274,17 @@ def cmd_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_verify(args: argparse.Namespace) -> int:
+    """Recalcule la chaîne du journal. Noter l'empreinte de tête hors de la machine (cahier,
+    courriel) permet aussi de détecter une troncature : une chaîne raccourcie reste cohérente."""
+    report = _store(args).verify_audit_log()
+    for problem in report.problems:
+        print(f"ALTÉRATION : {problem}")
+    state = "intègre" if report.ok else "ALTÉRÉ"
+    print(f"journal {state} : {report.entries} entrées, tête {report.head}")
+    return 0 if report.ok else 1
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     """Base (copie cohérente) et fichiers déposés. La clé de session n'est pas copiée : une
     sauvegarde volée ne permet pas d'ouvrir une session ; après restauration, il suffit de se
@@ -378,6 +389,12 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--data", default="data/app")
     backup.add_argument("--out", default="backups", help="dossier des sauvegardes")
     backup.set_defaults(func=cmd_backup)
+
+    audit = sub.add_parser("audit", help="journal d'audit")
+    audit_sub = audit.add_subparsers(dest="audit_command", required=True)
+    verify = audit_sub.add_parser("verify", help="vérifier la chaîne du journal d'audit")
+    verify.add_argument("--data", default="data/app")
+    verify.set_defaults(func=cmd_audit_verify)
     return parser
 
 
