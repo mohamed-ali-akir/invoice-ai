@@ -1,8 +1,9 @@
 """Point d'entrée : un fichier (PDF, PNG, JPG, TIFF) devient un `OcrDocument`.
 
-PDF avec couche texte : lecture directe, sans Tesseract. PDF scanné ou image : rastérisation,
-prétraitement, puis Tesseract. Les limites de `ocr.limits` sont vérifiées avant tout rendu : un
-dépassement lève `OcrLimitError`.
+PDF : chaque page est lue à sa façon. Page à couche texte : lecture directe ; Tesseract ne relit la
+page rendue que si elle porte un IBAN ou un n° de TVA, pour vérifier qu'il est bien dessiné
+(`ocr.crosscheck`). Page scannée ou image : rastérisation, prétraitement, puis Tesseract. Les
+limites de `ocr.limits` sont vérifiées avant tout rendu : un dépassement lève `OcrLimitError`.
 """
 
 from __future__ import annotations
@@ -13,9 +14,10 @@ from pathlib import Path
 from PIL import Image, ImageSequence
 
 from invoice_ai.domain.document import OcrDocument, OcrPage
+from invoice_ai.ocr.crosscheck import darken_ink, identifiers, unread
 from invoice_ai.ocr.limits import OcrLimitError, check_frame_count, check_image_size
-from invoice_ai.ocr.pdf import SCAN_DPI, check_limits, has_text_layer, rasterize, read_text_layer
-from invoice_ai.ocr.preprocess import PreprocessOptions, prepare
+from invoice_ai.ocr.pdf import check_limits, read_pages
+from invoice_ai.ocr.preprocess import PreprocessOptions, prepare, to_gray
 from invoice_ai.ocr.settings import TesseractSettings
 from invoice_ai.ocr.tesseract import run_tesseract, words_from_data
 
@@ -48,25 +50,56 @@ def load_document_with_images(
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         check_limits(path)
-        if has_text_layer(path):
-            return _load_text_layer(path)
-        pages = rasterize(path, SCAN_DPI)
-    elif suffix in IMAGE_SUFFIXES:
-        pages = _image_pages(path)
-    else:
-        raise ValueError(f"format non pris en charge : {path.suffix} ({path.name})")
-    return _ocr_pages(str(path), pages, options, settings)
+        return _load_pdf(path, options, settings)
+    if suffix in IMAGE_SUFFIXES:
+        pages = [
+            _ocr_page(number, image, options, settings)
+            for number, image in enumerate(_image_pages(path), start=1)
+        ]
+        return LoadedDocument(
+            OcrDocument(source=str(path), kind="ocr", pages=tuple(p for p, _ in pages)),
+            tuple(image for _, image in pages),
+        )
+    raise ValueError(f"format non pris en charge : {path.suffix} ({path.name})")
 
 
-def _load_text_layer(path: Path) -> LoadedDocument:
-    layer = read_text_layer(path)
+def _load_pdf(
+    path: Path, options: PreprocessOptions, settings: TesseractSettings | None
+) -> LoadedDocument:
+    pages: list[OcrPage] = []
+    images: list[Image.Image] = []
+    hidden: list[str] = []
+    mismatch: list[str] = []
+    scanned = False
+    for read in read_pages(path):
+        if read.layer is None:
+            scanned = True
+            page, image = _ocr_page(read.number, read.image, options, settings)
+        else:
+            page, image = read.layer, read.image
+            hidden.extend(word.text for word in read.hidden)
+            mismatch.extend(_unread_identifiers(page, image, settings))
+        pages.append(page)
+        images.append(image)
     document = OcrDocument(
         source=str(path),
-        kind="text_layer",
-        pages=layer.pages,
-        hidden_text=tuple(word.text for word in layer.hidden),
+        kind="ocr" if scanned else "text_layer",
+        pages=tuple(pages),
+        hidden_text=tuple(hidden),
+        text_layer_mismatch=tuple(dict.fromkeys(mismatch)),
     )
-    return LoadedDocument(document, layer.images)
+    return LoadedDocument(document, tuple(images))
+
+
+def _unread_identifiers(
+    page: OcrPage, image: Image.Image, settings: TesseractSettings | None
+) -> tuple[str, ...]:
+    """Identifiants de la couche texte que Tesseract ne lit pas sur le rendu de la page."""
+    found = identifiers(page.text)
+    if not found:
+        return ()
+    words = words_from_data(run_tesseract(darken_ink(to_gray(image)), settings))
+    return unread(found, " ".join(word.text for word in words))
 
 
 def _image_pages(path: Path) -> list[Image.Image]:
@@ -84,20 +117,14 @@ def _image_pages(path: Path) -> list[Image.Image]:
         return pages
 
 
-def _ocr_pages(
-    source: str,
-    pages: list[Image.Image],
+def _ocr_page(
+    number: int,
+    image: Image.Image,
     options: PreprocessOptions,
     settings: TesseractSettings | None,
-) -> LoadedDocument:
-    result: list[OcrPage] = []
-    images: list[Image.Image] = []
-    for number, image in enumerate(pages, start=1):
-        prepared = prepare(image, options)
-        words = words_from_data(run_tesseract(prepared.ocr, settings))
-        height, width = prepared.display.shape
-        result.append(OcrPage(number=number, width=width, height=height, words=words))
-        images.append(Image.fromarray(prepared.display))
-    return LoadedDocument(
-        OcrDocument(source=source, kind="ocr", pages=tuple(result)), tuple(images)
-    )
+) -> tuple[OcrPage, Image.Image]:
+    prepared = prepare(image, options)
+    words = words_from_data(run_tesseract(prepared.ocr, settings))
+    height, width = prepared.display.shape
+    page = OcrPage(number=number, width=width, height=height, words=words)
+    return page, Image.fromarray(prepared.display)

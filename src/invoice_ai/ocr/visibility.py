@@ -19,8 +19,9 @@ MIN_GLYPH_PX = 4
 """Hauteur minimale d'un mot, en pixels de la page rendue (1,4 pt à 200 DPI)."""
 MIN_INSIDE_RATIO = 0.5
 """Part minimale de la boîte d'un mot qui doit tomber dans la page."""
-INK_CONTRAST = 60
-"""Écart de gris au fond (0..255) à partir duquel un pixel compte comme de l'encre."""
+INK_CONTRAST = 24
+"""Écart de gris au fond (0..255) à partir duquel un pixel compte comme de l'encre. Un gris
+clair lisible (#CCCCCC sur blanc, écart 51) reste visible ; le blanc sur blanc (écart 0) non."""
 MIN_INK_RATIO = 0.02
 """Part minimale de pixels d'encre dans la boîte élargie d'un mot visible."""
 MARGIN_PX = 3

@@ -58,6 +58,9 @@ class OcrDocument:
     hidden_text: tuple[str, ...] = ()
     """Mots de la couche texte écartés car invisibles sur la page rendue (sans encre, hors page,
     microscopiques), dans l'ordre de lecture."""
+    text_layer_mismatch: tuple[str, ...] = ()
+    """Identifiants (IBAN, n° de TVA) de la couche texte que la relecture OCR de la page rendue
+    ne retrouve pas : la couche texte dit autre chose que ce qui est dessiné."""
 
     @property
     def text(self) -> str:
