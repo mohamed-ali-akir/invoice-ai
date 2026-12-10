@@ -2,7 +2,7 @@ import random
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 
 from invoice_ai.api.app import AppConfig, create_app
 from invoice_ai.api.auth import safe_next
-from invoice_ai.domain.document import OcrDocument
-from invoice_ai.domain.models import RawInvoice
+from invoice_ai.domain.document import OcrDocument, OcrPage
+from invoice_ai.domain.models import Invoice, Party, RawInvoice
 from invoice_ai.extraction.ollama import OllamaError
 from invoice_ai.ocr.loader import load_document_with_images
 from invoice_ai.storage.db import MAX_ATTEMPTS, DocumentRow, Store, check_password, hash_password
@@ -62,6 +62,7 @@ def app_parts(tmp_path: Path, invoice: tuple[SynthInvoice, Path]) -> tuple[TestC
         today=lambda: REF,
         allowed_hosts=("testserver",),
     )
+    seed_known_vendor(store, inv, tmp_path)
     store.add_user("alice", PASSWORD, "approver")
     store.add_user("bob", PASSWORD, "reviewer")
     store.add_user("carol", PASSWORD, "approver")
@@ -71,6 +72,32 @@ def app_parts(tmp_path: Path, invoice: tuple[SynthInvoice, Path]) -> tuple[TestC
 
 
 PASSWORD = "mot-de-passe-de-test-assez-long"
+
+
+def seed_known_vendor(store: Store, inv: SynthInvoice, tmp_path: Path) -> None:
+    """Une facture plus ancienne du même fournisseur, déjà approuvée : son IBAN est connu, et la
+    facture testée suit le cas courant (une seule approbation)."""
+    old = tmp_path / "ancienne.pdf"
+    old.write_bytes(b"%PDF-1 ancienne")
+    row, _ = store.add_document(old, tmp_path / "app" / "files")
+    vendor = Party(name=inv.vendor.name, vat_id=inv.vendor.vat_id, iban=inv.vendor.iban)
+    store.save_result(
+        row.id,
+        status="approved",
+        raw=RawInvoice(invoice_number="ANCIENNE-1"),
+        invoice=Invoice(
+            invoice_number="ANCIENNE-1",
+            invoice_date=REF - timedelta(days=300),
+            vendor=vendor,
+            total=Decimal("1.00"),
+        ),
+        issues=[],
+        evidence={},
+        confidence={},
+        document=OcrDocument("ancienne", "text_layer", (OcrPage(1, 600, 800, ()),)),
+        timings={},
+        model="fake",
+    )
 
 
 def login(client: TestClient, username: str) -> None:
@@ -224,7 +251,8 @@ def test_upload_checks_content_and_size(
     big = b"%PDF-" + b"0" * (3 * 1024 * 1024)
     too_big = client.post("/api/documents", files=[("files", ("big.pdf", big))])
     assert too_big.status_code == 413
-    assert client.get("/api/documents").json() == []
+    names = {d["filename"] for d in client.get("/api/documents").json()}
+    assert names == {"ancienne.pdf"}
 
 
 def test_uploaded_name_is_kept(
@@ -288,13 +316,19 @@ def test_duplicate_flag_goes_away_when_the_original_is_corrected(
         json={"values": {"invoice_number": "AUTRE-1"}, "approve": False},
     )
     good_total = format(inv.subtotal + inv.tax_amount, "f")
-    approved = client.post(
+    first_approval = client.post(
         f"/api/documents/{second}/review",
         json={"values": {"total": good_total}},
     )
-    assert approved.status_code == 200, approved.text
+    assert first_approval.status_code == 200, first_approval.text
+    assert "duplicate" not in {i["code"] for i in first_approval.json()["issues"]}
+    assert first_approval.json()["confidence"]["invoice_number"] > 0.9
+    # Le doublon a disparu, mais il a été vu : une seconde personne doit approuver.
+    assert first_approval.json()["status"] == "needs_review"
+    assert first_approval.json()["approvals"] == ["alice"]
+    login(client, "carol")
+    approved = client.post(f"/api/documents/{second}/review", json={"values": {}})
     assert approved.json()["status"] == "approved"
-    assert approved.json()["confidence"]["invoice_number"] > 0.9
 
 
 class LockedStore(Store):
@@ -412,12 +446,53 @@ def test_hand_typed_iban_needs_a_second_person(
     url = f"/api/documents/{doc_id}/review"
     good_total = format(inv.subtotal + inv.tax_amount, "f")
     values = {"total": good_total, "vendor.iban": "FR8909710020118316216477863"}
-    same_person = client.post(url, json={"values": values})
-    assert same_person.status_code == 403 and "autre personne" in same_person.json()["detail"]
-    assert client.post(url, json={"values": values, "approve": False}).status_code == 200
-    assert client.post(url, json={"values": {}}).status_code == 403
+    reason = "nouveau RIB confirmé par téléphone"
+    edited = client.post(url, json={"values": values, "override_reason": reason}).json()
+    assert edited["status"] == "needs_review" and edited["approvals"] == ["alice"]
+    assert "iban_changed" in edited["flags"] and "corrigé:vendor.iban" in edited["flags"]
+    again = client.post(url, json={"values": {}, "override_reason": reason}).json()
+    assert again["status"] == "needs_review"
     login(client, "carol")
-    assert client.post(url, json={"values": {}}).json()["status"] == "approved"
+    done = client.post(url, json={"values": {}, "override_reason": reason}).json()
+    assert done["status"] == "approved"
+
+
+def test_correction_after_first_approval_restarts_the_count(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    url = f"/api/documents/{doc_id}/review"
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    reason = "contrôlé"
+    values = {"total": good_total, "vendor.name": "Autre Nom SARL"}
+    assert client.post(url, json={"values": values}).json()["approvals"] == ["alice"]
+    login(client, "carol")
+    changed = client.post(url, json={"values": {"purchase_order": "BC-99"}}).json()
+    assert changed["status"] == "needs_review" and changed["approvals"] == ["carol"]
+    login(client, "alice")
+    assert client.post(url, json={"values": {}, "override_reason": reason}).json()["status"] == (
+        "approved"
+    )
+
+
+def test_renaming_the_vendor_does_not_hide_a_changed_iban(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path], tmp_path: Path
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    raw = oracle_raw(inv)
+    fraud = raw.vendor.model_copy(update={"iban": "FR8909710020118316216477863"})
+    worker.extractor = FixedExtractor(raw.model_copy(update={"vendor": fraud}))
+    doc_id = processed(client, worker, path)
+    extracted = client.get(f"/api/documents/{doc_id}").json()
+    assert "iban_changed" in {i["code"] for i in extracted["issues"]}
+    url = f"/api/documents/{doc_id}/review"
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    renamed = {"total": good_total, "vendor.name": "Fournisseur Inconnu", "vendor.vat_id": ""}
+    result = client.post(url, json={"values": renamed}).json()
+    assert result["status"] == "needs_review" and "iban_changed" in result["flags"]
 
 
 @pytest.mark.parametrize(

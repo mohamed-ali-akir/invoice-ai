@@ -4,10 +4,19 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
 from invoice_ai.domain.grounding import FieldEvidence
 from invoice_ai.domain.models import Invoice, Issue, Party, RawInvoice
-from invoice_ai.storage.db import MAX_ATTEMPTS, MIGRATIONS, Store, check_password, match_key
+from invoice_ai.storage.db import (
+    MAX_ATTEMPTS,
+    MIGRATIONS,
+    DocumentLocked,
+    Store,
+    check_password,
+    match_key,
+)
 
 
 def make_store(tmp_path: Path) -> Store:
@@ -284,3 +293,22 @@ def test_uploader_is_recorded(tmp_path: Path) -> None:
 def test_malformed_password_hash_is_a_refusal() -> None:
     assert not check_password("x", "pas-une-empreinte")
     assert not check_password("x", "scrypt$zz$00")
+
+
+def test_approved_document_cannot_be_rewritten_by_a_late_review(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    doc = new_doc(store, tmp_path, "a")
+    invoice = Invoice(invoice_number="1", vendor=Party(name="Durand SAS"))
+    save_invoice(store, doc, invoice, "approved")
+    with pytest.raises(DocumentLocked):
+        store.apply_review(
+            doc,
+            invoice=invoice,
+            corrections={},
+            issues=[],
+            confidence={},
+            reviewer="alice",
+            approve=True,
+        )
+    row = store.get(doc)
+    assert row is not None and row.status == "approved"

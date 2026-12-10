@@ -67,6 +67,11 @@
       {% if doc.status == "approved" %}
       <p class="muted">Facture approuvée : elle est verrouillée.</p>
       {% else %}
+      {% if doc.approvals_needed > 1 %}
+      <p class="error-box">Signe de fraude ({{ doc.flags|join(", ") }}) : deux approbateurs
+        distincts sont nécessaires. Approbations : {{ doc.approvals|join(", ") or "aucune" }}
+        ({{ doc.approvals|length }}/{{ doc.approvals_needed }}). Toute correction les efface.</p>
+      {% endif %}
       <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
         {% if user.can_approve %}
         <input name="override_reason" placeholder="Raison si vous approuvez malgré une erreur" style="max-width:320px">

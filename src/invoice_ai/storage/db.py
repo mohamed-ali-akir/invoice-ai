@@ -19,6 +19,12 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from invoice_ai.domain.approval import (
+    IDENTITY_FIELDS,
+    approval_complete,
+    approvals_needed,
+    fraud_flags,
+)
 from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.grounding import FieldEvidence
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice
@@ -106,6 +112,9 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX approvals_document ON approvals (document_id);
     DELETE FROM settings WHERE key = 'session_secret';
     """,
+    """
+    ALTER TABLE documents ADD COLUMN flags TEXT NOT NULL DEFAULT '';
+    """,
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]`. On n'en modifie jamais une publiée : on en
 ajoute une. `PRAGMA user_version` garde la dernière appliquée."""
@@ -151,6 +160,25 @@ class User:
     @property
     def can_approve(self) -> bool:
         return self.role == "approver"
+
+
+class DocumentLocked(Exception):
+    """La facture a été approuvée : plus aucune modification."""
+
+
+def _flags_text(flags: frozenset[str]) -> str:
+    return ",".join(sorted(flags))
+
+
+def _parse_flags(text: str) -> frozenset[str]:
+    return frozenset(f for f in text.split(",") if f)
+
+
+def _approvers(db: sqlite3.Connection, document_id: int) -> set[str]:
+    rows = db.execute(
+        "SELECT DISTINCT username FROM approvals WHERE document_id = ?", (document_id,)
+    )
+    return {r["username"] for r in rows}
 
 
 def _by(detail: str, username: str | None) -> str:
@@ -567,8 +595,15 @@ class Store:
             )
             db.execute(
                 "UPDATE documents SET status = ?, error = NULL, vendor_key = ?, number_key = ?,"
-                " updated_at = ? WHERE id = ?",
-                (status, vendor_key, number_key, now(), document_id),
+                " flags = ?, updated_at = ? WHERE id = ?",
+                (
+                    status,
+                    vendor_key,
+                    number_key,
+                    _flags_text(fraud_flags(issues)),
+                    now(),
+                    document_id,
+                ),
             )
             self._event(db, document_id, status, f"{len(issues)} problème(s)")
         return status
@@ -629,11 +664,27 @@ class Store:
         reviewer: str,
         approve: bool,
         override_reason: str | None = None,
-    ) -> None:
+    ) -> str:
         """Enregistre la facture corrigée, ses problèmes recalculés, l'historique champ par
-        champ et la décision. Une approbation malgré des erreurs garde sa raison au journal."""
+        champ et la décision, et renvoie le statut final. Une approbation malgré des erreurs
+        garde sa raison au journal.
+
+        Tout se décide dans une seule transaction `BEGIN IMMEDIATE` : une facture approuvée
+        entre-temps par quelqu'un d'autre lève `DocumentLocked`. Toute correction efface les
+        approbations déjà données (on approuve ce qu'on a vu). Avec un signe de fraude, présent
+        ou passé, il faut deux approbateurs distincts, dont un qui n'a pas corrigé l'identité du
+        fournisseur ; sinon l'approbation reste en attente de la seconde."""
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                "SELECT status, flags FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            if current is None or current["status"] == "approved":
+                raise DocumentLocked(document_id)
             stamp = now()
+            flags = _parse_flags(current["flags"]) | fraud_flags(issues, corrections)
+            if corrections:
+                db.execute("DELETE FROM approvals WHERE document_id = ?", (document_id,))
             for path, (old, new) in corrections.items():
                 db.execute(
                     "INSERT INTO corrections (document_id, field, old_value, new_value, reviewer,"
@@ -650,26 +701,61 @@ class Store:
                     document_id,
                 ),
             )
-            status = "approved" if approve else "needs_review"
+            status = "needs_review"
+            action = "corrected"
+            detail = f"{len(corrections)} correction(s) par {reviewer}"
+            if approve:
+                db.execute(
+                    "INSERT INTO approvals (document_id, username, at) VALUES (?, ?, ?)",
+                    (document_id, reviewer, stamp),
+                )
+                approvers = _approvers(db, document_id)
+                editors = {
+                    r["reviewer"]
+                    for r in db.execute(
+                        "SELECT DISTINCT reviewer FROM corrections WHERE document_id = ?"
+                        f" AND field IN ({', '.join('?' * len(IDENTITY_FIELDS))})",
+                        (document_id, *sorted(IDENTITY_FIELDS)),
+                    )
+                }
+                if approval_complete(flags, approvers, editors):
+                    status, action = "approved", "approved_by_human"
+                else:
+                    action = "approval_pending"
+                    detail += (
+                        f" ; approbation {len(approvers)}/{approvals_needed(flags)}"
+                        f" ({', '.join(sorted(flags))}) : une autre personne doit approuver"
+                    )
+            if approve and override_reason:
+                codes = ", ".join(sorted({i.code for i in issues if i.severity == "error"}))
+                if status == "approved":
+                    action = "approved_with_override"
+                detail += f" ; erreurs restantes : {codes} ; raison : {override_reason}"
             db.execute(
                 "UPDATE documents SET status = ?, reviewed_by = ?, vendor_key = ?,"
-                " number_key = ?, updated_at = ? WHERE id = ?",
+                " number_key = ?, flags = ?, updated_at = ? WHERE id = ?",
                 (
                     status,
                     reviewer,
                     match_key(invoice.vendor.name),
                     match_key(invoice.invoice_number),
+                    _flags_text(flags),
                     stamp,
                     document_id,
                 ),
             )
-            action = "approved_by_human" if approve else "corrected"
-            detail = f"{len(corrections)} correction(s) par {reviewer}"
-            if override_reason:
-                codes = ", ".join(sorted({i.code for i in issues if i.severity == "error"}))
-                action = "approved_with_override"
-                detail += f" ; erreurs restantes : {codes} ; raison : {override_reason}"
             self._event(db, document_id, action, detail)
+            return status
+
+    def approvals(self, document_id: int) -> list[str]:
+        """Approbateurs en attente sur ce document (effacés à chaque correction)."""
+        with self.connect() as db:
+            return sorted(_approvers(db, document_id))
+
+    def flags(self, document_id: int) -> frozenset[str]:
+        with self.connect() as db:
+            row = db.execute("SELECT flags FROM documents WHERE id = ?", (document_id,)).fetchone()
+        return _parse_flags(row["flags"]) if row else frozenset()
 
     def corrections(self, document_id: int) -> list[dict[str, Any]]:
         with self.connect() as db:

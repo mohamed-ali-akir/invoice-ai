@@ -41,9 +41,10 @@ from invoice_ai.api.auth import (
     same_origin,
     sign_session,
 )
+from invoice_ai.domain.approval import approvals_needed
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, validate
-from invoice_ai.storage.db import DocumentRow, Store, User
+from invoice_ai.storage.db import DocumentLocked, DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
 log = logging.getLogger(__name__)
@@ -269,6 +270,9 @@ def create_app(config: AppConfig) -> FastAPI:
             "status": row.status,
             "error": row.error,
             "reviewed_by": row.reviewed_by,
+            "approvals": store.approvals(row.id),
+            "approvals_needed": approvals_needed(store.flags(row.id)),
+            "flags": sorted(store.flags(row.id)),
             "created_at": row.created_at,
             "updated_at": row.updated_at,
         }
@@ -298,13 +302,14 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User,
         approve: bool,
         override_reason: str | None = None,
-    ) -> None:
+    ) -> str:
         """Applique les corrections, revalide la facture et enregistre la décision.
 
         Les règles sont rejouées sur la facture corrigée. Les signaux qui ne viennent pas des
         règles (ancrage, OCR, étiquettes) restent sur les champs non modifiés. L'ancrage repart
         de la lecture : 1 pour un champ saisi par un humain, 0 pour un champ encore en erreur.
-        Approuver alors qu'une erreur subsiste exige une raison, gardée au journal.
+        Approuver alors qu'une erreur subsiste exige une raison, gardée au journal. Renvoie le
+        statut : une approbation qui attend une seconde personne laisse `needs_review`.
         """
         row = document_or_404(document_id)
         stored = store.extraction(row.id)
@@ -318,15 +323,6 @@ def create_app(config: AppConfig) -> FastAPI:
             invoice, changes = apply_values(stored.invoice, values)
         except FieldError as exc:
             raise HTTPException(422, str(exc)) from exc
-        iban_editors = {
-            c["reviewer"] for c in store.corrections(row.id) if c["field"] == "vendor.iban"
-        }
-        if "vendor.iban" in changes:
-            iban_editors.add(user.username)
-        if approve and user.username in iban_editors:
-            raise HTTPException(
-                403, "IBAN modifié à la main : une autre personne doit approuver cette facture"
-            )
         kept = [
             i
             for i in stored.issues
@@ -347,16 +343,19 @@ def create_app(config: AppConfig) -> FastAPI:
         }
         confidence |= dict.fromkeys(human, 1.0)
         confidence |= {i.field: 0.0 for i in errors if i.field is not None}
-        store.apply_review(
-            row.id,
-            invoice=invoice,
-            corrections=changes,
-            issues=issues,
-            confidence=confidence,
-            reviewer=user.username,
-            approve=approve,
-            override_reason=reason if approve and errors else None,
-        )
+        try:
+            return store.apply_review(
+                row.id,
+                invoice=invoice,
+                corrections=changes,
+                issues=issues,
+                confidence=confidence,
+                reviewer=user.username,
+                approve=approve,
+                override_reason=reason if approve and errors else None,
+            )
+        except DocumentLocked as exc:
+            raise HTTPException(409, "facture approuvée : elle est verrouillée") from exc
 
     # --- Connexion -----------------------------------------------------------------------
 
