@@ -17,3 +17,4 @@ __pycache__/
 .claude/worktrees/
 /reports/grille.json
 /reports/grille-preuves.json
+.coverage
