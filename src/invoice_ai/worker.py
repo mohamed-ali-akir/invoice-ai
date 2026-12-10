@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from invoice_ai.domain.document import OcrDocument
@@ -35,7 +35,7 @@ class Worker:
     model: str
     today: Callable[[], date] = local_today
     retry_delay: float = 10.0
-    """Secondes d'attente (× tentative) avant de rendre un document après une panne du modèle."""
+    """Secondes (× tentative) avant qu'un document repris après une panne du modèle repasse."""
     stop: threading.Event = field(default_factory=threading.Event)
 
     def process_one(self) -> bool:
@@ -56,8 +56,11 @@ class Worker:
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )
             if result.retryable:
-                self.stop.wait(self.retry_delay * row.attempts)
-                status = self.store.retry_or_fail(document_id, result.error or "panne passagère")
+                status = self.store.retry_or_fail(
+                    document_id,
+                    result.error or "panne passagère",
+                    delay=timedelta(seconds=self.retry_delay * row.attempts),
+                )
             elif result.status == "failed" or result.raw is None or result.invoice is None:
                 self.store.mark_failed(document_id, result.error or "échec sans message")
                 status = "failed"

@@ -1,6 +1,7 @@
 import random
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -604,3 +605,40 @@ def test_session_key_lives_outside_the_database(
     assert key.exists() and len(key.read_text(encoding="ascii").strip()) == 64
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0
+
+
+def test_outage_does_not_block_the_queue(
+    tmp_path: Path, invoice: tuple[SynthInvoice, Path]
+) -> None:
+    inv, path = invoice
+    store = Store(tmp_path / "db.sqlite3")
+    row, _ = store.add_document(path, tmp_path / "files")
+    worker = flaky_worker(store, inv, outages=1)
+    worker.retry_delay = 3600.0
+    started = time.perf_counter()
+    assert worker.process_one()
+    assert not worker.process_one()  # en attente de son nouvel essai : la file ne le reprend pas
+    assert time.perf_counter() - started < 30
+    later = store.get(row.id)
+    assert later is not None and later.status == "queued"
+
+
+def test_health_needs_no_session_and_reports_the_model(
+    app_parts: tuple[TestClient, Worker],
+) -> None:
+    client, _ = app_parts
+    client.cookies.clear()
+    ok = client.get("/health")
+    assert ok.status_code == 200 and ok.json()["database"] == "ok"
+    app = client.app
+    assert isinstance(app, FastAPI)
+    config_down = AppConfig(
+        store=store_of(client),
+        files_dir=Path("unused"),
+        worker=app_parts[1],
+        background_workers=0,
+        allowed_hosts=("testserver",),
+        model_available=lambda: False,
+    )
+    down = TestClient(create_app(config_down)).get("/health")
+    assert down.status_code == 503 and down.json()["model_available"] is False

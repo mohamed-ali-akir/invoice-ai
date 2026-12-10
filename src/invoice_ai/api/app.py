@@ -13,6 +13,7 @@ approuvé par une autre personne que celle qui l'a saisi.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -89,6 +90,8 @@ class AppConfig:
     secure_cookies: bool = False
     session_key: Path | None = None
     """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
+    model_available: Callable[[], bool] | None = None
+    """Sonde du modèle pour `/health` (Ollama joignable et modèle présent)."""
 
 
 class NotAuthenticated(Exception):
@@ -443,6 +446,26 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.get("/api/stats")
     def api_stats(_: CurrentUser) -> dict[str, int]:
         return store.counts()
+
+    @app.get("/health")
+    def health() -> JSONResponse:
+        """Pour la supervision, sans session : état de la base et du modèle, longueur de la
+        file. Aucune donnée de facture."""
+        try:
+            counts = store.counts()
+            database = "ok"
+        except sqlite3.Error:
+            counts, database = {}, "indisponible"
+        model = config.model_available() if config.model_available else None
+        healthy = database == "ok" and model is not False
+        body = {
+            "status": "ok" if healthy else "dégradé",
+            "database": database,
+            "model_available": model,
+            "queued": counts.get("queued", 0),
+            "failed": counts.get("failed", 0),
+        }
+        return JSONResponse(body, status_code=200 if healthy else 503)
 
     @app.get("/documents/{document_id}/pages/{page}.jpg")
     def page_image(_: CurrentUser, document_id: int, page: int) -> FileResponse:

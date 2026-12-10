@@ -15,7 +15,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -424,13 +424,14 @@ class Store:
             return _row(row), True
 
     def claim_next(self) -> DocumentRow | None:
-        """Réclame le plus ancien document en file (atomique)."""
+        """Réclame le plus ancien document en file dont l'heure de reprise est passée (atomique)."""
+        stamp = now()
         with self.connect() as db:
             row = db.execute(
                 "UPDATE documents SET status = 'processing', attempts = attempts + 1,"
                 " updated_at = ? WHERE id = (SELECT id FROM documents WHERE status = 'queued'"
-                " ORDER BY id LIMIT 1) RETURNING *",
-                (now(),),
+                " AND (retry_after IS NULL OR retry_after <= ?) ORDER BY id LIMIT 1) RETURNING *",
+                (stamp, stamp),
             ).fetchone()
             return _row(row) if row else None
 
@@ -608,13 +609,15 @@ class Store:
             self._event(db, document_id, status, f"{len(issues)} problème(s)")
         return status
 
-    def retry_or_fail(self, document_id: int, error: str) -> str:
-        """Échec passager : remet le document en file tant qu'il lui reste des tentatives."""
+    def retry_or_fail(self, document_id: int, error: str, delay: timedelta = timedelta()) -> str:
+        """Échec passager : remet le document en file tant qu'il lui reste des tentatives. Il ne
+        sera repris qu'après `delay` ; les autres documents passent entre-temps."""
+        retry_at = (datetime.now(UTC) + delay).isoformat(timespec="seconds")
         with self.connect() as db:
             row = db.execute(
-                "UPDATE documents SET status = 'queued', error = ?, updated_at = ?"
+                "UPDATE documents SET status = 'queued', error = ?, retry_after = ?, updated_at = ?"
                 " WHERE id = ? AND attempts < ? RETURNING id",
-                (error, now(), document_id, MAX_ATTEMPTS),
+                (error, retry_at, now(), document_id, MAX_ATTEMPTS),
             ).fetchone()
             if row is not None:
                 self._event(db, document_id, "retry", error)

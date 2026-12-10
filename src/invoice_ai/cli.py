@@ -211,6 +211,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         background_workers=args.workers,
         allowed_hosts=("localhost", "127.0.0.1", *args.allowed_host),
         secure_cookies=args.secure_cookies,
+        model_available=client.is_available,
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")
