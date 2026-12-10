@@ -231,3 +231,41 @@ chez le client ; rapport public `AUDIT.md`.
   schéma à écrire avant que les migrations existent (O21).
 - Mesures LLM hors distribution et sur lot tenu à l'écart **bloquées** : Ollama figé par un autre
   modèle pendant l'audit. Commandes à rejouer dans `AUDIT.md` (O12).
+
+# Phase 3 — Correctifs après le brainstorm (10 décembre 2026)
+
+Demande : « corrige tout ce que tu peux toi-même ». Retenu : tout ce qui se fait et se teste en
+local, sans donnée réelle, sans service externe et sans décision commerciale. Exclu, avec la
+raison dans `AUDIT.md` : factures réelles, licence, Factur-X/UBL et export comptable (chantiers
+produit L), TVA multi-taux, avoirs et acomptes (changent le schéma du LLM : à remesurer),
+VIES/Sirene, paquet Docker, multi-sociétés.
+
+## Définition de « terminé »
+
+1. Chaque correctif a un test qui échoue sans lui ; `scripts/check.py` renvoie 0.
+2. Preuve sur l'appli lancée pour l'approbation à deux et les comptes révoqués.
+3. `AUDIT.md` et README mis à jour (statut de chaque point, désaccords du brainstorm traités).
+4. Relecture du diff par un agent neuf ; écarts réels corrigés.
+
+## Jalons
+
+### B1 — Schéma versionné et sauvegarde
+- [ ] `PRAGMA user_version`, migrations numérotées testées (base vide et base existante) ;
+  `invoice-ai backup`.
+### B2 — Double approbation et verrou transactionnel
+- [ ] Motifs sensibles (IBAN nouveau ou changé, texte caché, doublons, identité corrigée à la
+  main) : deux approbateurs distincts, dont un qui n'a pas corrigé l'identité. Verrou dans l'UPDATE.
+### B3 — Comptes et sessions
+- [ ] Clé de session hors de la base ; `user disable|passwd|role|list` ; sessions révoquées ;
+  limite d'échecs de connexion ; déposant tracé ; journaux configurés.
+### B4 — Couche texte contrôlée par OCR (agent, worktree)
+- [ ] IBAN/TVA de la couche texte relus par Tesseract sur l'image ; gris clair gardé ; PDF mixte
+  OCR page par page.
+### B5 — Robustesse
+- [ ] Réponse Ollama malformée = panne passagère ; nouvel essai sans bloquer la file ; document
+  trop long refusé ; texte délimité dans la consigne ; `/health`.
+### B6 — Règles produit
+- [ ] Seuil de montant pour l'approbation seule ; taux de TVA français non légal signalé ; lignes
+  affichées en révision.
+### B7 — Rapport et relecture
+- [ ] `AUDIT.md`, README, APPRENDRE ; relecture neuve ; commit.
