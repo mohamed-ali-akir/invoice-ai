@@ -56,7 +56,7 @@
           <span>{{ f.label }}{% if f.core %} *{% endif %}</span>
           {% if f.confidence is not none %}
           {% set c = f.confidence %}
-          <span class="conf {{ 'high' if c >= 0.9 else ('mid' if c >= 0.75 else 'low') }}">confiance {{ "%.0f"|format(c * 100) }} %</span>
+          <span class="conf {{ 'high' if c >= 0.9 else ('mid' if c >= 0.75 else 'low') }}" title="Indice d'ancrage : la valeur a-t-elle été retrouvée telle quelle sur le document, et lue nettement ? Ce n'est pas une probabilité d'exactitude.">ancrage {{ "%.0f"|format(c * 100) }} %</span>
           {% endif %}
         </label>
         <input id="{{ f.path }}" name="{{ f.path }}" type="{{ 'date' if f.kind == 'date' else 'text' }}" value="{{ f.value }}">
@@ -64,12 +64,17 @@
         {% for i in f.issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.message }}</div>{% endfor %}
       </div>
       {% endfor %}
+      {% if doc.status == "approved" %}
+      <p class="muted">Facture approuvée : elle est verrouillée.</p>
+      {% else %}
       <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
-        <input name="reviewer" placeholder="Votre nom" required style="max-width:180px">
+        {% if user.can_approve %}
         <input name="override_reason" placeholder="Raison si vous approuvez malgré une erreur" style="max-width:320px">
         <button type="submit" name="action" value="approve">Valider et approuver</button>
+        {% endif %}
         <button type="submit" name="action" value="save" class="secondary">Enregistrer</button>
       </div>
+      {% endif %}
       <p class="muted" style="margin-bottom:0">* champ principal. Dates au format AAAA-MM-JJ, montants 1234.56.</p>
     </form>
     {% if doc.corrections %}

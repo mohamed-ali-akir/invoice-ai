@@ -1,32 +1,46 @@
 """API HTTP et pages web de révision humaine.
 
-- Pages : tableau de bord (`/`), file à revoir (`/review`), détail d'une facture
-  (`/documents/{id}`) avec l'image, les champs signalés surlignés et le formulaire de correction.
+- Pages : connexion (`/login`), tableau de bord (`/`), file à revoir (`/review`), détail d'une
+  facture (`/documents/{id}`) avec l'image, les champs signalés et le formulaire de correction.
 - JSON : `/api/documents` (liste, dépôt), `/api/documents/{id}` (détail),
   `/api/documents/{id}/review` (correction et approbation).
+
+Toutes les routes exigent une session. Le réviseur est l'utilisateur connecté ; seul un
+`approver` approuve, une facture approuvée est verrouillée, et un IBAN modifié à la main doit être
+approuvé par une autre personne que celle qui l'a saisi.
 """
 
 from __future__ import annotations
 
 import logging
 import tempfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from invoice_ai.api.auth import (
+    SAFE_METHODS,
+    SESSION_COOKIE,
+    SESSION_LIFETIME,
+    read_session,
+    safe_next,
+    same_origin,
+    sign_session,
+)
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, RuleContext, validate
-from invoice_ai.storage.db import DocumentRow, Store
+from invoice_ai.storage.db import DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
 log = logging.getLogger(__name__)
@@ -67,6 +81,25 @@ class AppConfig:
     worker: Worker
     background_workers: int = 1
     today: Callable[[], date] = local_today
+    allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
+    secure_cookies: bool = False
+
+
+class NotAuthenticated(Exception):
+    pass
+
+
+def current_user(request: Request) -> User:
+    store: Store = request.app.state.store
+    token = request.cookies.get(SESSION_COOKIE)
+    username = read_session(request.app.state.secret, token, datetime.now(UTC)) if token else None
+    user = store.user(username) if username else None
+    if user is None:
+        raise NotAuthenticated
+    return user
+
+
+CurrentUser = Annotated[User, Depends(current_user)]
 
 
 def get_field(invoice: Invoice, path: str) -> Any:
@@ -85,7 +118,6 @@ def as_text(value: Any) -> str:
 
 class ReviewIn(BaseModel):
     values: dict[str, str]
-    reviewer: str
     approve: bool = True
     override_reason: str | None = None
 
@@ -157,8 +189,39 @@ def create_app(config: AppConfig) -> FastAPI:
         for worker in workers:
             worker.stop.set()
 
-    app = FastAPI(title="invoice-ai", lifespan=lifespan)
+    app = FastAPI(
+        title="invoice-ai", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
     store = config.store
+    secret = store.session_secret()
+
+    @app.middleware("http")
+    async def check_origin(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        headers = request.headers
+        if request.method not in SAFE_METHODS and not same_origin(
+            headers.get("host"), headers.get("origin"), headers.get("referer")
+        ):
+            return JSONResponse({"detail": "requête d'une autre origine refusée"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(config.allowed_hosts))
+
+    @app.exception_handler(NotAuthenticated)
+    async def not_authenticated(request: Request, _: NotAuthenticated) -> Response:
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": "connexion requise"}, status_code=401)
+        query = urlencode({"next": request.url.path})
+        return RedirectResponse(f"/login?{query}", status_code=303)
+
+    app.state.store = store
+    app.state.secret = secret
 
     def document_or_404(document_id: int) -> DocumentRow:
         row = store.get(document_id)
@@ -226,28 +289,38 @@ def create_app(config: AppConfig) -> FastAPI:
     def review(
         document_id: int,
         values: dict[str, str],
-        reviewer: str,
+        user: User,
         approve: bool,
         override_reason: str | None = None,
     ) -> None:
         """Applique les corrections, revalide la facture et enregistre la décision.
 
         Les règles sont rejouées sur la facture corrigée. Les signaux qui ne viennent pas des
-        règles (ancrage, OCR, étiquettes) restent sur les champs non modifiés. La confiance repart
-        de l'ancrage : 1 pour un champ saisi par un humain, 0 pour un champ encore en erreur. Approuver alors
-        qu'une erreur subsiste exige une raison, gardée au journal.
+        règles (ancrage, OCR, étiquettes) restent sur les champs non modifiés. L'ancrage repart
+        de la lecture : 1 pour un champ saisi par un humain, 0 pour un champ encore en erreur.
+        Approuver alors qu'une erreur subsiste exige une raison, gardée au journal.
         """
         row = document_or_404(document_id)
         stored = store.extraction(row.id)
         if stored is None:
             raise HTTPException(409, "pas encore d'extraction pour ce document")
-        reviewer = reviewer.strip()
-        if not reviewer:
-            raise HTTPException(422, "nom du réviseur obligatoire")
+        if row.status == "approved":
+            raise HTTPException(409, "facture approuvée : elle est verrouillée")
+        if approve and not user.can_approve:
+            raise HTTPException(403, "seul un approbateur peut approuver une facture")
         try:
             invoice, changes = apply_values(stored.invoice, values)
         except FieldError as exc:
             raise HTTPException(422, str(exc)) from exc
+        iban_editors = {
+            c["reviewer"] for c in store.corrections(row.id) if c["field"] == "vendor.iban"
+        }
+        if "vendor.iban" in changes:
+            iban_editors.add(user.username)
+        if approve and user.username in iban_editors:
+            raise HTTPException(
+                403, "IBAN modifié à la main : une autre personne doit approuver cette facture"
+            )
         kept = [
             i
             for i in stored.issues
@@ -274,22 +347,68 @@ def create_app(config: AppConfig) -> FastAPI:
             corrections=changes,
             issues=issues,
             confidence=confidence,
-            reviewer=reviewer,
+            reviewer=user.username,
             approve=approve,
             override_reason=reason if approve and errors else None,
         )
 
+    # --- Connexion -----------------------------------------------------------------------
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request, next: str = "/") -> HTMLResponse:
+        return login_form(request, next, error=None, status_code=200)
+
+    def login_form(
+        request: Request, next: str, error: str | None, status_code: int
+    ) -> HTMLResponse:
+        return TEMPLATES.TemplateResponse(
+            request,
+            "login.html",
+            {"next": safe_next(next), "error": error, "no_users": store.user_count() == 0},
+            status_code=status_code,
+        )
+
+    @app.post("/login", response_model=None)
+    def login(
+        request: Request,
+        username: Annotated[str, Form()],
+        password: Annotated[str, Form()],
+        next: Annotated[str, Form()] = "/",
+    ) -> Response:
+        user = store.authenticate(username.strip(), password)
+        if user is None:
+            log.warning("échec de connexion pour %r", username)
+            return login_form(request, next, "identifiants incorrects", status_code=401)
+        response = RedirectResponse(safe_next(next), status_code=303)
+        response.set_cookie(
+            SESSION_COOKIE,
+            sign_session(secret, user.username, datetime.now(UTC)),
+            max_age=int(SESSION_LIFETIME.total_seconds()),
+            httponly=True,
+            samesite="strict",
+            secure=config.secure_cookies,
+        )
+        return response
+
+    @app.post("/logout")
+    def logout() -> RedirectResponse:
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie(SESSION_COOKIE)
+        return response
+
     # --- API JSON ------------------------------------------------------------------------
 
     @app.get("/api/documents")
-    def api_list(status: str | None = None) -> list[dict[str, Any]]:
+    def api_list(_: CurrentUser, status: str | None = None) -> list[dict[str, Any]]:
         return [
             {"id": r.id, "filename": r.filename, "status": r.status, "updated_at": r.updated_at}
             for r in store.documents(status)
         ]
 
     @app.post("/api/documents", status_code=201)
-    def api_upload(files: Annotated[list[UploadFile], File()]) -> list[dict[str, Any]]:
+    def api_upload(
+        _: CurrentUser, files: Annotated[list[UploadFile], File()]
+    ) -> list[dict[str, Any]]:
         out = []
         for upload in files:
             row, created = save_upload(upload)
@@ -299,20 +418,20 @@ def create_app(config: AppConfig) -> FastAPI:
         return out
 
     @app.get("/api/documents/{document_id}")
-    def api_detail(document_id: int) -> dict[str, Any]:
+    def api_detail(_: CurrentUser, document_id: int) -> dict[str, Any]:
         return detail(document_or_404(document_id))
 
     @app.post("/api/documents/{document_id}/review")
-    def api_review(document_id: int, body: ReviewIn) -> dict[str, Any]:
-        review(document_id, body.values, body.reviewer, body.approve, body.override_reason)
+    def api_review(user: CurrentUser, document_id: int, body: ReviewIn) -> dict[str, Any]:
+        review(document_id, body.values, user, body.approve, body.override_reason)
         return detail(document_or_404(document_id))
 
     @app.get("/api/stats")
-    def api_stats() -> dict[str, int]:
+    def api_stats(_: CurrentUser) -> dict[str, int]:
         return store.counts()
 
     @app.get("/documents/{document_id}/pages/{page}.jpg")
-    def page_image(document_id: int, page: int) -> FileResponse:
+    def page_image(_: CurrentUser, document_id: int, page: int) -> FileResponse:
         document_or_404(document_id)
         path = page_image_path(config.files_dir, document_id, page)
         if not path.exists():
@@ -322,26 +441,33 @@ def create_app(config: AppConfig) -> FastAPI:
     # --- Pages web -----------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
-    def dashboard(request: Request, status: str | None = None) -> HTMLResponse:
+    def dashboard(user: CurrentUser, request: Request, status: str | None = None) -> HTMLResponse:
         return TEMPLATES.TemplateResponse(
             request,
             "dashboard.html",
-            {"counts": store.counts(), "documents": store.documents(status), "status": status},
+            {
+                "user": user,
+                "counts": store.counts(),
+                "documents": store.documents(status),
+                "status": status,
+            },
         )
 
     @app.post("/upload")
-    def upload_form(files: Annotated[list[UploadFile], File()]) -> RedirectResponse:
+    def upload_form(_: CurrentUser, files: Annotated[list[UploadFile], File()]) -> RedirectResponse:
         for upload in files:
             if upload.filename:
                 save_upload(upload)
         return RedirectResponse("/", status_code=303)
 
     @app.get("/review", response_class=HTMLResponse)
-    def review_queue(request: Request) -> HTMLResponse:
-        return dashboard(request, status="needs_review")
+    def review_queue(user: CurrentUser, request: Request) -> HTMLResponse:
+        return dashboard(user, request, status="needs_review")
 
     @app.get("/documents/{document_id}", response_class=HTMLResponse)
-    def document_page(request: Request, document_id: int, error: str | None = None) -> HTMLResponse:
+    def document_page(
+        user: CurrentUser, request: Request, document_id: int, error: str | None = None
+    ) -> HTMLResponse:
         row = document_or_404(document_id)
         data = detail(row)
         fields = []
@@ -387,6 +513,7 @@ def create_app(config: AppConfig) -> FastAPI:
             request,
             "document.html",
             {
+                "user": user,
                 "doc": data,
                 "fields": fields,
                 "general_issues": general,
@@ -396,14 +523,15 @@ def create_app(config: AppConfig) -> FastAPI:
         )
 
     @app.post("/documents/{document_id}/review")
-    async def review_form(request: Request, document_id: int) -> RedirectResponse:
+    async def review_form(
+        user: CurrentUser, request: Request, document_id: int
+    ) -> RedirectResponse:
         form = await request.form()
-        reviewer = str(form.get("reviewer", ""))
         approve = form.get("action") == "approve"
         reason = str(form.get("override_reason", "")) or None
         values = {path: str(form.get(path, "")) for path, _, _ in EDITABLE_FIELDS if path in form}
         try:
-            review(document_id, values, reviewer, approve, reason)
+            review(document_id, values, user, approve, reason)
         except HTTPException as exc:
             query = urlencode({"error": str(exc.detail)})
             return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)

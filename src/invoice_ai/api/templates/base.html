@@ -37,9 +37,12 @@
 <body>
 <header>
   <strong>invoice-ai</strong>
+  {% if user %}
   <a href="/">Tableau de bord</a>
   <a href="/review">À revoir</a>
-  <a href="/docs">API</a>
+  <span style="margin-left:auto" class="muted">{{ user.username }} ({{ "approbateur" if user.can_approve else "réviseur" }})</span>
+  <form method="post" action="/logout" style="margin:0"><button class="secondary" type="submit">Déconnexion</button></form>
+  {% endif %}
 </header>
 <main>{% block content %}{% endblock %}</main>
 </body>

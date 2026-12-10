@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Connexion · invoice-ai{% endblock %}
+{% block content %}
+<div class="card" style="max-width:360px;margin:60px auto">
+  <h2 style="margin-top:0">Connexion</h2>
+  {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next }}">
+    <p><label>Utilisateur<br><input name="username" autocomplete="username" required></label></p>
+    <p><label>Mot de passe<br><input name="password" type="password" autocomplete="current-password" required style="width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:6px"></label></p>
+    <button type="submit">Se connecter</button>
+  </form>
+  {% if no_users %}<p class="muted">Aucun compte : créez-en un avec <code>invoice-ai user add NOM --role approver</code>.</p>{% endif %}
+</div>
+{% endblock %}

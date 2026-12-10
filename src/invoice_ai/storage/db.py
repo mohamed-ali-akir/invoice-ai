@@ -8,7 +8,9 @@ avec plusieurs travailleurs. Une connexion par opération : simple et sans parta
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -73,7 +75,48 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT,
     at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('reviewer', 'approver')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+
+ROLES = ("reviewer", "approver")
+"""`reviewer` corrige et enregistre ; `approver` peut en plus approuver."""
+
+_SCRYPT = {"n": 2**14, "r": 8, "p": 1}
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, **_SCRYPT)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    scheme, salt, digest = stored.split("$")
+    if scheme != "scrypt":
+        return False
+    candidate = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), **_SCRYPT)
+    return hmac.compare_digest(candidate.hex(), digest)
+
+
+@dataclass(frozen=True)
+class User:
+    username: str
+    role: str
+
+    @property
+    def can_approve(self) -> bool:
+        return self.role == "approver"
 
 
 MAX_ATTEMPTS = 3
@@ -166,6 +209,50 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    # --- Comptes ------------------------------------------------------------------------
+
+    def add_user(self, username: str, password: str, role: str) -> User:
+        if role not in ROLES:
+            raise ValueError(f"rôle inconnu : {role} (attendu : {', '.join(ROLES)})")
+        if len(password) < 12:
+            raise ValueError("mot de passe trop court (12 caractères au moins)")
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+                (username, hash_password(password), role, now()),
+            )
+        return User(username, role)
+
+    def authenticate(self, username: str, password: str) -> User | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT username, password_hash, role FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        if row is None or not check_password(password, row["password_hash"]):
+            return None
+        return User(row["username"], row["role"])
+
+    def user(self, username: str) -> User | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT username, role FROM users WHERE username = ?", (username,)
+            ).fetchone()
+        return User(row["username"], row["role"]) if row else None
+
+    def user_count(self) -> int:
+        with self.connect() as db:
+            return int(db.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    def session_secret(self) -> bytes:
+        """Clé de signature des sessions, créée au premier appel et gardée dans la base."""
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('session_secret', ?)",
+                (secrets.token_hex(32),),
+            )
+            row = db.execute("SELECT value FROM settings WHERE key = 'session_secret'").fetchone()
+        return bytes.fromhex(row["value"])
 
     # --- Documents et file ---------------------------------------------------------------
 

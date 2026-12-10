@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from invoice_ai.api.app import AppConfig, create_app
+from invoice_ai.api.auth import safe_next
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.models import RawInvoice
 from invoice_ai.ocr.loader import load_document_with_images
@@ -57,8 +58,25 @@ def app_parts(tmp_path: Path, invoice: tuple[SynthInvoice, Path]) -> tuple[TestC
         worker=worker,
         background_workers=0,
         today=lambda: REF,
+        allowed_hosts=("testserver",),
     )
-    return TestClient(create_app(config)), worker
+    store.add_user("alice", PASSWORD, "approver")
+    store.add_user("bob", PASSWORD, "reviewer")
+    store.add_user("carol", PASSWORD, "approver")
+    client = TestClient(create_app(config))
+    login(client, "alice")
+    return client, worker
+
+
+PASSWORD = "mot-de-passe-de-test-assez-long"
+
+
+def login(client: TestClient, username: str) -> None:
+    client.cookies.clear()
+    response = client.post(
+        "/login", data={"username": username, "password": PASSWORD}, follow_redirects=False
+    )
+    assert response.status_code == 303, response.text
 
 
 def test_upload_process_review_and_approve(
@@ -88,7 +106,7 @@ def test_upload_process_review_and_approve(
     good_total = format(inv.subtotal + inv.tax_amount, "f")
     response = client.post(
         f"/documents/{doc_id}/review",
-        data={"total": good_total, "reviewer": "alice", "action": "approve"},
+        data={"total": good_total, "action": "approve"},
         follow_redirects=False,
     )
     assert response.status_code == 303
@@ -127,13 +145,9 @@ def test_bad_inputs_are_rejected(
     worker.process_one()
     bad_date = client.post(
         f"/api/documents/{doc_id}/review",
-        json={"values": {"invoice_date": "31/02/2026"}, "reviewer": "bob"},
+        json={"values": {"invoice_date": "31/02/2026"}},
     )
     assert bad_date.status_code == 422
-    no_reviewer = client.post(
-        f"/api/documents/{doc_id}/review", json={"values": {}, "reviewer": " "}
-    )
-    assert no_reviewer.status_code == 422
 
 
 def test_dashboard_lists_documents(app_parts: tuple[TestClient, Worker]) -> None:
@@ -155,12 +169,12 @@ def test_approving_over_an_error_needs_a_reason(
     client, worker = app_parts
     doc_id = processed(client, worker, invoice[1])
     url = f"/api/documents/{doc_id}/review"
-    refused = client.post(url, json={"values": {}, "reviewer": "bob"})
+    refused = client.post(url, json={"values": {}})
     assert refused.status_code == 422 and "total_mismatch" in refused.json()["detail"]
     assert client.get(f"/api/documents/{doc_id}").json()["status"] == "needs_review"
 
     reason = "avoir partiel confirmé par téléphone"
-    done = client.post(url, json={"values": {}, "reviewer": "bob", "override_reason": reason})
+    done = client.post(url, json={"values": {}, "override_reason": reason})
     assert done.status_code == 200
     final = done.json()
     assert final["status"] == "approved"
@@ -176,7 +190,7 @@ def test_saving_without_approval_keeps_the_document_in_review(
     doc_id = processed(client, worker, invoice[1])
     response = client.post(
         f"/api/documents/{doc_id}/review",
-        json={"values": {"currency": "usd"}, "reviewer": "bob", "approve": False},
+        json={"values": {"currency": "usd"}, "approve": False},
     )
     assert response.status_code == 200
     detail = response.json()
@@ -192,7 +206,7 @@ def test_form_error_is_shown_on_the_page(
     doc_id = processed(client, worker, invoice[1])
     response = client.post(
         f"/documents/{doc_id}/review",
-        data={"invoice_date": "31/02/2026 & co", "reviewer": "bob", "action": "save"},
+        data={"invoice_date": "31/02/2026 & co", "action": "save"},
     )
     assert response.status_code == 200
     assert "31/02/2026 &amp; co" in response.text
@@ -269,12 +283,12 @@ def test_duplicate_flag_goes_away_when_the_original_is_corrected(
 
     client.post(
         f"/api/documents/{first}/review",
-        json={"values": {"invoice_number": "AUTRE-1"}, "reviewer": "bob", "approve": False},
+        json={"values": {"invoice_number": "AUTRE-1"}, "approve": False},
     )
     good_total = format(inv.subtotal + inv.tax_amount, "f")
     approved = client.post(
         f"/api/documents/{second}/review",
-        json={"values": {"total": good_total}, "reviewer": "bob"},
+        json={"values": {"total": good_total}},
     )
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "approved"
@@ -306,3 +320,107 @@ def test_worker_loop_survives_database_errors(tmp_path: Path) -> None:
     )
     worker.run(poll_seconds=0.01)
     assert store.calls == 2
+
+
+def test_everything_requires_a_session(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    client.cookies.clear()
+    assert client.get("/api/documents").status_code == 401
+    assert client.post("/api/documents", files=[("files", ("f.pdf", b"%PDF-1"))]).status_code == 401
+    page = client.get("/documents/1", follow_redirects=False)
+    assert page.status_code == 303 and page.headers["location"] == "/login?next=%2Fdocuments%2F1"
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+
+
+def test_wrong_password_and_forged_cookie_are_refused(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    client.cookies.clear()
+    bad = client.post("/login", data={"username": "alice", "password": "devine"})
+    assert bad.status_code == 401 and "identifiants incorrects" in bad.text
+    client.cookies.set("invoice_ai_session", "YWxpY2U=.9999999999.0000")
+    assert client.get("/api/documents").status_code == 401
+
+
+def test_cross_site_form_post_is_refused(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    doc_id = processed(client, worker, invoice[1])
+    attack = client.post(
+        f"/documents/{doc_id}/review",
+        data={"vendor.iban": "FR8909710020118316216477863", "action": "approve"},
+        headers={"Origin": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert attack.status_code == 403
+    detail = client.get(f"/api/documents/{doc_id}").json()
+    assert detail["status"] == "needs_review" and detail["corrections"] == []
+
+
+def test_unknown_host_header_is_refused(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    assert client.get("/api/stats", headers={"Host": "rebind.attacker.example"}).status_code == 400
+
+
+def test_pages_cannot_be_framed(app_parts: tuple[TestClient, Worker]) -> None:
+    client, _ = app_parts
+    response = client.get("/")
+    assert response.headers["X-Frame-Options"] == "DENY"
+
+
+def test_reviewer_cannot_approve(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    login(client, "bob")
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    url = f"/api/documents/{doc_id}/review"
+    assert client.post(url, json={"values": {"total": good_total}}).status_code == 403
+    saved = client.post(url, json={"values": {"total": good_total}, "approve": False})
+    assert saved.status_code == 200 and saved.json()["reviewed_by"] == "bob"
+
+
+def test_approved_invoice_is_locked(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    url = f"/api/documents/{doc_id}/review"
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    assert client.post(url, json={"values": {"total": good_total}}).status_code == 200
+    relock = client.post(
+        url, json={"values": {"vendor.iban": "FR8909710020118316216477863"}, "approve": False}
+    )
+    assert relock.status_code == 409
+    assert client.get(f"/api/documents/{doc_id}").json()["invoice"]["vendor"]["iban"] != (
+        "FR8909710020118316216477863"
+    )
+
+
+def test_hand_typed_iban_needs_a_second_person(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    url = f"/api/documents/{doc_id}/review"
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    values = {"total": good_total, "vendor.iban": "FR8909710020118316216477863"}
+    same_person = client.post(url, json={"values": values})
+    assert same_person.status_code == 403 and "autre personne" in same_person.json()["detail"]
+    assert client.post(url, json={"values": values, "approve": False}).status_code == 200
+    assert client.post(url, json={"values": {}}).status_code == 403
+    login(client, "carol")
+    assert client.post(url, json={"values": {}}).json()["status"] == "approved"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("/documents/3", "/documents/3"), ("https://evil.example", "/"), ("//evil.example", "/")],
+)
+def test_login_redirect_stays_local(target: str, expected: str) -> None:
+    assert safe_next(target) == expected

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import os
+import sqlite3
 import sys
 from collections import Counter
 from datetime import date, datetime
@@ -175,9 +178,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
         model=client.model,
     )
     config = AppConfig(
-        store=store, files_dir=data / "files", worker=worker, background_workers=args.workers
+        store=store,
+        files_dir=data / "files",
+        worker=worker,
+        background_workers=args.workers,
+        allowed_hosts=("localhost", "127.0.0.1", *args.allowed_host),
+        secure_cookies=args.secure_cookies,
     )
+    if store.user_count() == 0:
+        print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")
     uvicorn.run(create_app(config), host=args.host, port=args.port)
+    return 0
+
+
+def cmd_user_add(args: argparse.Namespace) -> int:
+    from invoice_ai.storage.db import Store
+
+    password = os.environ.get("INVOICE_AI_PASSWORD") or getpass.getpass("Mot de passe : ")
+    if "INVOICE_AI_PASSWORD" not in os.environ and getpass.getpass("Encore : ") != password:
+        print("les deux saisies diffèrent", file=sys.stderr)
+        return 1
+    store = Store(Path(args.data) / "invoice-ai.sqlite3")
+    try:
+        user = store.add_user(args.username, password, args.role)
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+    print(f"compte créé : {user.username} ({user.role})")
     return 0
 
 
@@ -222,7 +249,24 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--data", default="data/app", help="dossier de la base et des fichiers")
     serve.add_argument("--workers", type=int, default=1, help="travailleurs de file")
+    serve.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="nom d'hôte accepté en plus de localhost (répétable), ex. factures.intranet",
+    )
+    serve.add_argument(
+        "--secure-cookies", action="store_true", help="cookie de session HTTPS seulement"
+    )
     serve.set_defaults(func=cmd_serve)
+
+    user = sub.add_parser("user", help="gérer les comptes")
+    user_sub = user.add_subparsers(dest="user_command", required=True)
+    add = user_sub.add_parser("add", help="créer un compte (mot de passe demandé)")
+    add.add_argument("username")
+    add.add_argument("--role", choices=["reviewer", "approver"], default="reviewer")
+    add.add_argument("--data", default="data/app", help="dossier de la base")
+    add.set_defaults(func=cmd_user_add)
     return parser
 
 

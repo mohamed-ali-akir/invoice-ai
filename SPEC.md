@@ -191,3 +191,30 @@ déploiement en production, données réelles de clients (seulement des factures
 
 - « Valider les bons résultats » est interprété comme : approbation automatique seulement si aucune
   règle n'échoue et si chaque champ principal a une confiance suffisante. Tout le reste va en révision.
+
+---
+
+# Phase 2 — Audit de commercialisation (10 décembre 2026)
+
+Demande : « l'app est-elle prête à être commercialisée ? Sinon, audit de toutes les limites et
+points fallacieux, et comment les régler. » Cadrage choisi par l'utilisateur : audit complet +
+correctifs critiques faisables en local ; cible PME et ETI françaises ; logiciel auto-hébergé
+chez le client ; rapport public `AUDIT.md`.
+
+## Définition de « terminé » (audit)
+
+1. `AUDIT.md` : verdict, puis chaque limite avec preuve (fichier:ligne, commande ou mesure),
+   impact et correctif ; classée par gravité ; points fallacieux du README et du banc nommés.
+2. Les sondes sur le produit réel sont rejouables (`scripts/probes/`) et leurs résultats cités.
+3. Les correctifs critiques ont chacun un test qui échouait avant ; `scripts/check.py` renvoie 0.
+4. README corrigé : plus aucune affirmation plus forte que ce qui est mesuré.
+5. Relecture du rapport par un agent neuf (vérification des affirmations contre le code).
+
+## Jalons
+
+### A1 — Audit (code, sécurité, produit, légal, mesures)
+- [ ] Relectures neuves sécurité et produit ; sondes : gabarits inédits, IBAN invisible.
+### A2 — Correctifs critiques
+- [ ] Liste arrêtée après A1 ; chaque correctif = test d'abord.
+### A3 — Rapport et README
+- [ ] `AUDIT.md`, README honnête, relecture neuve, commit.
