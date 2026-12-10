@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -101,15 +102,38 @@ class LoginThrottle:
 
     max_failures: int = 5
     lockout: timedelta = timedelta(minutes=15)
+    max_tracked: int = 10_000
+    """Identifiants suivis au plus : des noms au hasard ne font pas grossir la mémoire sans fin."""
     _failures: dict[str, list[datetime]] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def blocked(self, username: str, now: datetime) -> bool:
-        recent = [t for t in self._failures.get(username.casefold(), []) if now - t < self.lockout]
-        self._failures[username.casefold()] = recent
-        return len(recent) >= self.max_failures
-
-    def failed(self, username: str, now: datetime) -> None:
-        self._failures.setdefault(username.casefold(), []).append(now)
+    def attempt(self, username: str, now: datetime) -> bool:
+        """Réserve un essai, compté comme un échec jusqu'à `succeeded`. Faux si le compte est
+        bloqué. Test et réservation sous verrou : des requêtes parallèles ne passent pas toutes."""
+        key = username.casefold()
+        with self._lock:
+            recent = [t for t in self._failures.get(key, []) if now - t < self.lockout]
+            if len(recent) >= self.max_failures:
+                self._failures[key] = recent
+                return False
+            self._failures[key] = [*recent, now]
+            if len(self._failures) > self.max_tracked:
+                self._forget(now)
+            return True
 
     def succeeded(self, username: str) -> None:
-        self._failures.pop(username.casefold(), None)
+        with self._lock:
+            self._failures.pop(username.casefold(), None)
+
+    def tracked(self) -> int:
+        return len(self._failures)
+
+    def _forget(self, now: datetime) -> None:
+        """Oublie les échecs expirés, puis, s'il le faut, les identifiants les plus anciens."""
+        for key in [k for k, times in self._failures.items() if now - times[-1] >= self.lockout]:
+            del self._failures[key]
+        excess = len(self._failures) - self.max_tracked
+        if excess > 0:
+            oldest = sorted(self._failures, key=lambda k: self._failures[k][-1])[:excess]
+            for key in oldest:
+                del self._failures[key]

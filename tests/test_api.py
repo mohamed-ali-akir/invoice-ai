@@ -16,6 +16,7 @@ from invoice_ai.api.app import AppConfig, create_app
 from invoice_ai.api.auth import safe_next
 from invoice_ai.domain.document import OcrDocument, OcrPage
 from invoice_ai.domain.models import Invoice, Party, RawInvoice
+from invoice_ai.domain.rules import RuleContext
 from invoice_ai.extraction.ollama import OllamaError
 from invoice_ai.ocr.loader import load_document_with_images
 from invoice_ai.storage.db import MAX_ATTEMPTS, DocumentRow, Store, check_password, hash_password
@@ -346,6 +347,39 @@ class LockedStore(Store):
         raise sqlite3.OperationalError("database is locked")
 
 
+def test_logout_ends_the_session_even_for_a_copied_token(
+    app_parts: tuple[TestClient, Worker],
+) -> None:
+    client, _ = app_parts
+    login(client, "alice")
+    copied = dict(client.cookies)
+    assert client.post("/logout", follow_redirects=False).status_code == 303
+    client.cookies.update(copied)
+    assert client.get("/api/documents").status_code == 401
+
+
+class BrokenContextStore(Store):
+    def rule_context(self, *args: object, **kwargs: object) -> RuleContext:
+        raise sqlite3.OperationalError("disk I/O error")
+
+
+def test_database_error_before_processing_does_not_leave_the_document_stuck(
+    tmp_path: Path, invoice: tuple[SynthInvoice, Path]
+) -> None:
+    _, path = invoice
+    store = BrokenContextStore(tmp_path / "db.sqlite3")
+    row, _ = store.add_document(path, tmp_path / "files")
+    worker = Worker(
+        store=store,
+        loader=load_document_with_images,
+        extractor=FixedExtractor(RawInvoice()),
+        model="fake",
+    )
+    assert worker.process_one()
+    after = store.get(row.id)
+    assert after is not None and after.status != "processing"
+
+
 def test_worker_loop_survives_database_errors(tmp_path: Path) -> None:
     stop = threading.Event()
     store = LockedStore(tmp_path / "locked.sqlite3", stop)
@@ -437,6 +471,22 @@ def test_approved_invoice_is_locked(
     assert client.get(f"/api/documents/{doc_id}").json()["invoice"]["vendor"]["iban"] != (
         "FR8909710020118316216477863"
     )
+
+
+def test_approval_of_a_disabled_account_no_longer_counts(
+    app_parts: tuple[TestClient, Worker], invoice: tuple[SynthInvoice, Path]
+) -> None:
+    client, worker = app_parts
+    inv, path = invoice
+    doc_id = processed(client, worker, path)
+    url = f"/api/documents/{doc_id}/review"
+    good_total = format(inv.subtotal + inv.tax_amount, "f")
+    first = client.post(url, json={"values": {"total": good_total, "vendor.name": "Autre SARL"}})
+    assert first.json()["approvals"] == ["alice"]
+    store_of(client).set_active("alice", False)
+    login(client, "carol")
+    alone = client.post(url, json={"values": {}, "override_reason": "contrôlé"}).json()
+    assert alone["status"] == "needs_review" and alone["approvals"] == ["carol"]
 
 
 def test_hand_typed_iban_needs_a_second_person(

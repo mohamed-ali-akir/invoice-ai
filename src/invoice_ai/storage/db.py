@@ -12,7 +12,7 @@ import hmac
 import json
 import secrets
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -97,7 +97,9 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (
+Migration = str | Callable[[sqlite3.Connection], None]
+
+MIGRATIONS: tuple[Migration, ...] = (
     SCHEMA,
     """
     ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
@@ -116,9 +118,32 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE documents ADD COLUMN flags TEXT NOT NULL DEFAULT '';
     """,
+    lambda db: _backfill_flags(db),
 )
-"""Migration n (à partir de 1) = `MIGRATIONS[n - 1]`. On n'en modifie jamais une publiée : on en
-ajoute une. `PRAGMA user_version` garde la dernière appliquée."""
+"""Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
+la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
+garde la dernière appliquée."""
+
+
+def _backfill_flags(db: sqlite3.Connection) -> None:
+    """Signes de fraude des documents antérieurs à la migration 3, recalculés depuis leurs
+    contrôles et leurs corrections : sans eux, une seule approbation suffirait."""
+    rows = db.execute(
+        "SELECT d.id, e.issues_json FROM documents d JOIN extractions e ON e.document_id = d.id"
+    ).fetchall()
+    for document_id, issues_json in rows:
+        issues = [Issue.model_validate(i) for i in json.loads(issues_json)]
+        fields = [
+            r[0]
+            for r in db.execute(
+                "SELECT field FROM corrections WHERE document_id = ?", (document_id,)
+            )
+        ]
+        db.execute(
+            "UPDATE documents SET flags = ? WHERE id = ? AND flags = ''",
+            (_flags_text(fraud_flags(issues, fields)), document_id),
+        )
+
 
 ROLES = ("reviewer", "approver")
 """`reviewer` corrige et enregistre ; `approver` peut en plus approuver."""
@@ -176,8 +201,12 @@ def _parse_flags(text: str) -> frozenset[str]:
 
 
 def _approvers(db: sqlite3.Connection, document_id: int) -> set[str]:
+    """Approbations encore valables : celles d'un compte désactivé ou qui n'est plus approbateur
+    ne comptent plus."""
     rows = db.execute(
-        "SELECT DISTINCT username FROM approvals WHERE document_id = ?", (document_id,)
+        "SELECT DISTINCT a.username FROM approvals a JOIN users u ON u.username = a.username"
+        " WHERE a.document_id = ? AND u.active = 1 AND u.role = 'approver'",
+        (document_id,),
     )
     return {r["username"] for r in rows}
 
@@ -284,9 +313,12 @@ class Store:
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     if db.execute("PRAGMA user_version").fetchone()[0] < version:
-                        for statement in script.split(";"):
-                            if statement.strip():
-                                db.execute(statement)
+                        if callable(script):
+                            script(db)
+                        else:
+                            for statement in script.split(";"):
+                                if statement.strip():
+                                    db.execute(statement)
                         db.execute(f"PRAGMA user_version = {version}")
                     db.execute("COMMIT")
                 except BaseException:
@@ -366,6 +398,14 @@ class Store:
 
     def set_active(self, username: str, active: bool) -> None:
         self._update_user(username, "active = ?", int(active))
+
+    def end_sessions(self, username: str) -> None:
+        """Invalide toutes les sessions ouvertes du compte (déconnexion)."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE users SET session_version = session_version + 1 WHERE username = ?",
+                (username,),
+            )
 
     def _update_user(self, username: str, assignment: str, value: object) -> None:
         """Toute modification d'un compte invalide ses sessions ouvertes."""

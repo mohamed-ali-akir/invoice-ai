@@ -44,7 +44,7 @@ Rules:
 - line_items: one entry per invoice line, values copied as written."""
 
 
-FENCE = re.compile(r"</?\s*invoice\s*>", re.I)
+FENCE = re.compile(r"<\s*/?\s*invoice\b[^>]*>", re.I)
 CHARS_PER_TOKEN = 3
 """Estimation prudente (texte français avec chiffres) : surestime plutôt le nombre de jetons."""
 ANSWER_TOKENS = 1500
@@ -98,14 +98,9 @@ class LlmExtractor:
                 "content": f"JSON schema:\n{json.dumps(schema)}\n\n{fenced(document.text)}",
             },
         ]
-        size = sum(len(m["content"]) for m in messages) // CHARS_PER_TOKEN + ANSWER_TOKENS
-        if size > self.context_tokens:
-            raise ExtractionError(
-                f"document trop long pour le modèle (environ {size} jetons pour une fenêtre de "
-                f"{self.context_tokens}) : à découper ou à saisir à la main"
-            )
         error = ""
         for attempt in range(1, self.max_attempts + 1):
+            self.check_size(messages)
             self.last_attempts = attempt
             content = self.client.chat(messages, schema)
             try:
@@ -121,6 +116,17 @@ class LlmExtractor:
                     },
                 ]
         raise ExtractionError(f"réponse invalide après {self.max_attempts} essais : {error}")
+
+    def check_size(self, messages: list[dict[str, str]]) -> None:
+        """Refuse un appel qui ne tiendrait pas dans la fenêtre, réponse comprise : Ollama
+        tronquerait le début sans le dire. Contrôlé avant chaque essai, car le second porte aussi
+        la première réponse et les erreurs de validation."""
+        size = sum(len(m["content"]) for m in messages) // CHARS_PER_TOKEN + ANSWER_TOKENS
+        if size > self.context_tokens:
+            raise ExtractionError(
+                f"document trop long pour le modèle (environ {size} jetons pour une fenêtre de "
+                f"{self.context_tokens}) : à découper ou à saisir à la main"
+            )
 
 
 def dump_schema() -> str:

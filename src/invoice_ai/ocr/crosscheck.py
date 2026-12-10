@@ -36,8 +36,13 @@ def darken_ink(gray: Gray) -> Gray:
     return np.asarray(255 - np.clip(ink, 0, 255), dtype=np.uint8)
 
 
+_GROUPING = re.compile(r"[\s.\-/_]")
+
+
 def compact(text: str) -> str:
-    return "".join(text.split()).upper()
+    """Texte sans espaces ni séparateurs de groupes (« FR76-3000.6000 » → « FR7630006000 »),
+    comme le fait `domain.normalize.compact_id` pour la valeur extraite."""
+    return _GROUPING.sub("", text).upper()
 
 
 def _longest_valid_prefix(value: str, is_valid: Callable[[str], bool], shortest: int) -> str | None:
@@ -73,10 +78,17 @@ def _vat_ids(line: str) -> list[str]:
 
 
 def identifiers(text: str) -> tuple[str, ...]:
-    """IBAN et n° de TVA du texte, ligne par ligne, sans doublon, dans l'ordre de lecture."""
+    """IBAN et n° de TVA du texte, ligne par ligne, sans doublon, dans l'ordre de lecture. Un IBAN
+    coupé sur deux lignes est cherché dans leur réunion, seulement si aucune des deux n'en porte
+    déjà un (sinon la suite de la ligne pourrait former un faux IBAN de clé juste)."""
     found: dict[str, None] = {}
-    for line in text.splitlines():
-        for value in [*_ibans(line), *_vat_ids(line)]:
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        values = [*_ibans(line), *_vat_ids(line)]
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if following and not _ibans(line) and not _ibans(following):
+            values += _ibans(line + following)
+        for value in values:
             found.setdefault(value, None)
     return tuple(found)
 

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import threading
 from datetime import date
@@ -12,6 +13,7 @@ from invoice_ai.domain.models import Invoice, Issue, Party, RawInvoice
 from invoice_ai.storage.db import (
     MAX_ATTEMPTS,
     MIGRATIONS,
+    SCHEMA,
     DocumentLocked,
     Store,
     check_password,
@@ -118,6 +120,7 @@ def test_duplicate_lookup_ignores_case_spacing_and_self(tmp_path: Path) -> None:
 
 def test_review_keeps_history(tmp_path: Path) -> None:
     store = make_store(tmp_path)
+    store.add_user("alice", "un-mot-de-passe-long", "approver")
     doc_id = upload(tmp_path, store, b"x")
     save(store, doc_id, "Durand SAS", "F-1", "needs_review")
     corrected = Invoice(invoice_number="F-10", vendor=Party(name="Durand SAS"))
@@ -243,7 +246,7 @@ def test_fresh_database_is_at_latest_schema(tmp_path: Path) -> None:
 def test_old_database_is_migrated_without_losing_data(tmp_path: Path) -> None:
     path = tmp_path / "old.sqlite3"
     db = sqlite3.connect(path)
-    db.executescript(MIGRATIONS[0])
+    db.executescript(SCHEMA)
     db.execute(
         "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
         " VALUES ('a.pdf', 'x', 'h', 'approved', 't', 't')"
@@ -256,6 +259,33 @@ def test_old_database_is_migrated_without_losing_data(tmp_path: Path) -> None:
     assert [r.filename for r in store.documents()] == ["a.pdf"]
     with store.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0
+
+
+def test_migration_recomputes_fraud_flags_of_old_documents(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA)
+    db.execute(
+        "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
+        " VALUES ('a.pdf', 'x', 'h', 'needs_review', 't', 't')"
+    )
+    issues = [
+        {"code": "duplicate", "field": "invoice_number", "severity": "error", "message": "m"},
+        {"code": "total_mismatch", "field": "total", "severity": "error", "message": "m"},
+    ]
+    db.execute(
+        "INSERT INTO extractions VALUES (1, '{}', '{}', ?, '{}', '{}', 'ocr', '', 1.0, '[]',"
+        " '{}', 'm', 't')",
+        (json.dumps(issues),),
+    )
+    db.execute(
+        "INSERT INTO corrections (document_id, field, old_value, new_value, reviewer, created_at)"
+        " VALUES (1, 'vendor.iban', 'a', 'b', 'eve', 't'), (1, 'total', '1', '2', 'eve', 't')"
+    )
+    db.commit()
+    db.close()
+    store = Store(path)
+    assert store.flags(1) == {"duplicate", "corrigé:vendor.iban"}
 
 
 def test_backup_is_a_readable_copy(tmp_path: Path) -> None:

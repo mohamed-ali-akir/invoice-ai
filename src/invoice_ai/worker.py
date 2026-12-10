@@ -47,7 +47,6 @@ class Worker:
         if row is None:
             return False
         document_id = row.id
-        context = self.store.rule_context(document_id, self.today(), self.auto_approve_max)
         loaded: list[LoadedDocument] = []
 
         def load(path: Path) -> OcrDocument:
@@ -55,6 +54,7 @@ class Worker:
             return loaded[0].document
 
         try:
+            context = self.store.rule_context(document_id, self.today(), self.auto_approve_max)
             result = process_document(
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )

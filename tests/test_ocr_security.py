@@ -167,6 +167,16 @@ def test_identifiers_are_found_line_by_line() -> None:
     assert identifiers(text) == (LEGIT_IBAN, FRAUD_IBAN, "FR40303265045")
 
 
+@pytest.mark.parametrize("separator", ["-", ".", "/"])
+def test_identifiers_ignore_punctuation_between_groups(separator: str) -> None:
+    grouped = separator.join(LEGIT_IBAN[i : i + 4] for i in range(0, len(LEGIT_IBAN), 4))
+    assert identifiers(f"IBAN : {grouped}") == (LEGIT_IBAN,)
+
+
+def test_iban_split_over_two_lines_is_found() -> None:
+    assert identifiers(f"IBAN : {LEGIT_IBAN[:14]}\n{LEGIT_IBAN[14:]}") == (LEGIT_IBAN,)
+
+
 def test_identifier_is_read_with_two_edits_at_most() -> None:
     ocr = "IBAN : FR89 0971 OO20 1183 1621 6477 863 BIC"
     assert unread([FRAUD_IBAN], ocr) == ()

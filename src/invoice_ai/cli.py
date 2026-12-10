@@ -188,7 +188,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from invoice_ai.extraction.extractor import LlmExtractor
     from invoice_ai.extraction.ollama import OllamaClient
     from invoice_ai.ocr.loader import load_document_with_images
-    from invoice_ai.storage.db import Store
+    from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
     data = Path(args.data)
@@ -197,7 +197,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     client = OllamaClient()
     if not client.is_available():
         logging.getLogger(__name__).warning(
-            "Ollama ne répond pas sur %s : les documents resteront en file", client.base_url
+            "Ollama ne répond pas sur %s : chaque document déposé passera en échec après %s essais",
+            client.base_url,
+            MAX_ATTEMPTS,
         )
     worker = Worker(
         store=store,
@@ -265,7 +267,10 @@ def cmd_user(args: argparse.Namespace) -> int:
     except (ValueError, sqlite3.IntegrityError) as exc:
         print(f"refusé : {exc}", file=sys.stderr)
         return 1
-    print(f"{args.username} : {args.user_command} fait ; ses sessions ouvertes sont fermées")
+    if args.user_command == "add":
+        print(f"{args.username} : compte créé ({args.role})")
+    else:
+        print(f"{args.username} : {args.user_command} fait ; ses sessions ouvertes sont fermées")
     return 0
 
 

@@ -16,7 +16,7 @@ import logging
 import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -386,13 +386,12 @@ def create_app(config: AppConfig) -> FastAPI:
     ) -> Response:
         name = username.strip()
         stamp = datetime.now(UTC)
-        if throttle.blocked(name, stamp):
+        if not throttle.attempt(name, stamp):
             log.warning("connexion bloquée après trop d'échecs : %r", name[:64])
             message = "trop d'échecs : réessayez dans 15 minutes"
             return login_form(request, next, message, status_code=429)
         user = store.authenticate(name, password)
         if user is None:
-            throttle.failed(name, stamp)
             log.warning("échec de connexion pour %r", name[:64])
             return login_form(request, next, "identifiants incorrects", status_code=401)
         throttle.succeeded(name)
@@ -409,7 +408,10 @@ def create_app(config: AppConfig) -> FastAPI:
         return response
 
     @app.post("/logout")
-    def logout() -> RedirectResponse:
+    def logout(request: Request) -> RedirectResponse:
+        """Ferme toutes les sessions du compte : un jeton copié ne sert plus."""
+        with suppress(NotAuthenticated):
+            store.end_sessions(current_user(request).username)
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(SESSION_COOKIE)
         return response
