@@ -120,6 +120,7 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai user disable bob --data data/app      # ses sessions tombent aussitôt
 .venv/Scripts/invoice-ai user passwd alice --data data/app
 .venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
+.venv/Scripts/invoice-ai restore --from sauvegardes/2026-12-10/invoice-ai-AAAAMMJJ-HHMMSS --data data/app  # service arrêté ; --replace met la base présente de côté
 .venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
 .venv/Scripts/invoice-ai doctor --data data/app                # Tesseract, modèles OCR, Ollama, modèle, droits, disque, horloge ; 1 si un point bloque
 .venv/Scripts/invoice-ai export fec --out exports/fec-2026-12.txt --data data/app    # FEC des factures approuvées, jamais deux fois sans --again
