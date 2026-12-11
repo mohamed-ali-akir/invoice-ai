@@ -24,6 +24,7 @@ def steps(fast: bool) -> list[tuple[str, list[str]]]:
         ("ruff lint", [py, "-m", "ruff", "check", "src", "tests", "scripts"]),
         ("ruff format", [py, "-m", "ruff", "format", "--check", "src", "tests", "scripts"]),
         ("import-linter", [str(BIN / "lint-imports")]),
+        ("fichiers gelés", [py, str(ROOT / "scripts" / "check_frozen.py")]),
         (
             "pytest",
             [py, "-m", "pytest", "--cov=invoice_ai", f"--cov-fail-under={COVERAGE_FLOOR}"],
