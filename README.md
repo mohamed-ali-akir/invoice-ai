@@ -26,8 +26,11 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
   mauvaise étiquette, n'est pas « ancrée » et part en révision. Le client, les lignes, le taux et
   la devise ne sont pas ancrés.
 - **Écarte le texte invisible des PDF** (blanc sur blanc, hors page, microscopique) et signale la
-  facture : c'est une technique de fraude à l'IBAN. Un IBAN ou un n° de TVA de la couche texte est
-  aussi relu sur l'image de la page : s'il n'y figure pas, la facture est signalée.
+  facture : c'est une technique de fraude à l'IBAN. Un IBAN, ou un n° de TVA précédé de son
+  étiquette (« TVA », « VAT No »…), lu dans la couche texte est aussi relu sur l'image de la page :
+  s'il n'y figure pas, à deux confusions d'OCR près (0/O, 1/I, 5/S…), la facture est signalée ; un
+  chiffre changé suffit (testé, `tests/test_sondes_juge.py`). Un n° de TVA sans étiquette n'est pas
+  relu.
 - **Approuve seule une facture qui passe toutes les règles et dont les champs clés sont ancrés**,
   et envoie les autres en révision avec la raison. La page de révision montre le document,
   surligne les champs signalés et garde l'historique des corrections.
@@ -107,7 +110,7 @@ Générer des factures de test, les traiter en ligne de commande, puis ouvrir l'
 Connectez-vous, puis déposez des PDF ou des images : ils sont traités en arrière-plan et
 apparaissent dans « À revoir » ou « Approuvées ». Un compte `reviewer` corrige, seul un compte
 `approver` approuve. Au-delà de `--auto-approve-max` (10 000 par défaut), une facture n'est
-jamais approuvée sans humain. Pour servir sur l'intranet : `--host 0.0.0.0 --allowed-host factures.intranet`,
+jamais approuvée sans humain, y compris par les travailleurs du serveur (testé). Pour servir sur l'intranet : `--host 0.0.0.0 --allowed-host factures.intranet`,
 derrière un proxy HTTPS avec `--secure-cookies`.
 
 Comptes, sauvegarde et supervision :
