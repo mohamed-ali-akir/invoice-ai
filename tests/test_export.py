@@ -213,3 +213,40 @@ def test_an_unapproved_invoice_is_never_exported(tmp_path: Path) -> None:
     assert lines == ["id;numero;ttc", f"{approved};F-1;120,00"]
     assert "F-2" not in out.read_text(encoding="utf-8")
     assert "exported" not in [e["action"] for e in store.events(pending)]
+
+
+REFERENCE = Path(__file__).parent / "data" / "export"
+
+
+def reference_invoices() -> list[tuple[int, Invoice]]:
+    """Une facture complète, un avoir, une facture sans taux ni échéance dont le nom de
+    fournisseur ressemble à une formule de tableur et contient un séparateur et un saut de ligne."""
+    bare = Invoice(
+        invoice_number="F-3",
+        invoice_date=date(2026, 6, 2),
+        currency="EUR",
+        vendor=Party(name='=Cmd "x";\nsuite'),
+        subtotal=Decimal("10"),
+        tax_rate=None,
+        tax_amount=Decimal("0.55"),
+        total=Decimal("10.55"),
+    )
+    credit = invoice(
+        number="AV-2", subtotal="-50.00", tax="-10.00", total="-60.00", vendor="Martin et fils"
+    )
+    return [(1, invoice()), (2, credit), (3, bare)]
+
+
+def test_fec_matches_the_reference_file_exactly() -> None:
+    """Fichier relu à la main : libellés, comptes, sens des avoirs, dates, compte auxiliaire."""
+    expected = (REFERENCE / "reference.fec.txt").read_text(encoding="utf-8")
+    assert fec_text(reference_invoices(), ExportSettings(), 7, VALID) == expected
+
+
+def test_csv_matches_the_reference_file_exactly() -> None:
+    """Les montants d'un avoir restent des nombres (« -50,00 », pas « '-50,00 ») ; seul le texte
+    qui commence comme une formule est neutralisé."""
+    expected = (REFERENCE / "reference.csv").read_text(encoding="utf-8")
+    assert csv_text(reference_invoices(), CSV_COLUMNS) == expected
+    tricky = invoice(vendor="-2+3")
+    assert ";'-2+3;" in csv_text([(1, tricky)], CSV_COLUMNS)

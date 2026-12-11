@@ -1,0 +1,10 @@
+JournalCode|JournalLib|EcritureNum|EcritureDate|CompteNum|CompteLib|CompAuxNum|CompAuxLib|PieceRef|PieceDate|EcritureLib|Debit|Credit|EcritureLet|DateLet|ValidDate|Montantdevise|Idevise
+HA|Achats|7|20260601|607000|Achats de marchandises|||F-1|20260601|Durand SAS F-1|100,00|0,00|||20261211||
+HA|Achats|7|20260601|445660|TVA déductible 20 %|||F-1|20260601|Durand SAS F-1|20,00|0,00|||20261211||
+HA|Achats|7|20260601|401000|Fournisseurs|FDURANDSAS|Durand SAS|F-1|20260601|Durand SAS F-1|0,00|120,00|||20261211||
+HA|Achats|8|20260601|607000|Achats de marchandises|||AV-2|20260601|Martin et fils AV-2|0,00|50,00|||20261211||
+HA|Achats|8|20260601|445660|TVA déductible 20 %|||AV-2|20260601|Martin et fils AV-2|0,00|10,00|||20261211||
+HA|Achats|8|20260601|401000|Fournisseurs|FMARTINETFILS|Martin et fils|AV-2|20260601|Martin et fils AV-2|60,00|0,00|||20261211||
+HA|Achats|9|20260602|607000|Achats de marchandises|||F-3|20260602|=Cmd "x"; suite F-3|10,00|0,00|||20261211||
+HA|Achats|9|20260602|445660|TVA déductible taux non lu|||F-3|20260602|=Cmd "x"; suite F-3|0,55|0,00|||20261211||
+HA|Achats|9|20260602|401000|Fournisseurs|FCMDXSUITE|=Cmd "x"; suite|F-3|20260602|=Cmd "x"; suite F-3|0,00|10,55|||20261211||
