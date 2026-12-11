@@ -17,6 +17,7 @@ import logging
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -32,6 +33,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from invoice_ai.alerts import AlertMonitor
 from invoice_ai.api.auth import (
     SAFE_METHODS,
     SESSION_COOKIE,
@@ -94,6 +96,12 @@ class AppConfig:
     """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
     model_available: Callable[[], bool] | None = None
     """Sonde du modèle pour `/health` (Ollama joignable et modèle présent)."""
+    health_ttl: float = 5.0
+    """Secondes pendant lesquelles `/health` rend sa dernière réponse : une rafale de sondes ne
+    relance pas la base et le modèle à chaque fois (O36)."""
+    clock: Callable[[], float] = time.monotonic
+    alert_webhook: str | None = None
+    """URL du webhook d'alerte (file longue, modèle indisponible) ; aucun contrôle sans elle."""
     shutdown_timeout: float = 120.0
     """Secondes laissées au document en cours à l'arrêt du service."""
     metrics_token: str | None = None
@@ -196,7 +204,15 @@ def create_app(config: AppConfig) -> FastAPI:
             replace(config.worker, stop=threading.Event()) for _ in range(config.background_workers)
         ]
         threads = [worker.start() for worker in workers]
+        monitor = None
+        if config.alert_webhook:
+            monitor = AlertMonitor(
+                store=config.store, url=config.alert_webhook, model_available=config.model_available
+            )
+            monitor.start()
         yield
+        if monitor is not None:
+            monitor.stop.set()
         # Arrêt progressif : plus de nouveau document, celui en cours se termine.
         for worker in workers:
             worker.stop.set()
@@ -454,10 +470,15 @@ def create_app(config: AppConfig) -> FastAPI:
     def api_stats(_: CurrentUser) -> dict[str, int]:
         return store.counts()
 
+    health_cache: dict[str, Any] = {}
+
     @app.get("/health")
     def health() -> JSONResponse:
         """Pour la supervision, sans session : état de la base et du modèle, longueur de la
-        file. Aucune donnée de facture."""
+        file. Aucune donnée de facture. Réponse gardée `health_ttl` secondes."""
+        now = config.clock()
+        if health_cache and now - health_cache["at"] < config.health_ttl:
+            return JSONResponse(health_cache["body"], status_code=health_cache["status"])
         try:
             counts = store.counts()
             database = "ok"
@@ -472,7 +493,9 @@ def create_app(config: AppConfig) -> FastAPI:
             "queued": counts.get("queued", 0),
             "failed": counts.get("failed", 0),
         }
-        return JSONResponse(body, status_code=200 if healthy else 503)
+        status = 200 if healthy else 503
+        health_cache.update(at=now, body=body, status=status)
+        return JSONResponse(body, status_code=status)
 
     @app.get("/metrics")
     def metrics(request: Request) -> Response:
