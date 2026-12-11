@@ -1,0 +1,13 @@
+.git
+.venv
+.claude
+.tessdata
+data
+reports
+tests
+docs
+scripts
+**/__pycache__
+*.sqlite3
+.env
+secrets

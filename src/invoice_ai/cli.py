@@ -200,6 +200,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
     import uvicorn
 
     from invoice_ai.api.app import AppConfig, create_app
+    from invoice_ai.doctor import describe, startup_report
     from invoice_ai.extraction.extractor import LlmExtractor
     from invoice_ai.extraction.ollama import OllamaClient
     from invoice_ai.ocr.loader import load_document_with_images
@@ -207,13 +208,21 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
     from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
-    configure_logging(data / "invoice-ai.log")
-    store = Store(data / "invoice-ai.sqlite3")
     try:
         client = OllamaClient()
     except ValueError as exc:
         print(f"refusé : {exc}", file=sys.stderr)
         return 1
+    report = startup_report(doctor_environment(args))
+    for line in describe(report):
+        print(line, file=sys.stderr)
+    if not report.ok:
+        print(
+            "refusé : corriger les points BLOQUANT ci-dessus (invoice-ai doctor)", file=sys.stderr
+        )
+        return 1
+    configure_logging(data / "invoice-ai.log")
+    store = Store(data / "invoice-ai.sqlite3")
     if not client.is_available():
         logging.getLogger(__name__).warning(
             "Ollama ne répond pas sur %s : chaque document déposé passera en échec après %s essais",
@@ -235,6 +244,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         allowed_hosts=("localhost", "127.0.0.1", *args.allowed_host),
         secure_cookies=args.secure_cookies,
         model_available=client.is_available,
+        model_status=client.status,
         metrics_token=os.environ.get("INVOICE_AI_METRICS_TOKEN") or None,
         alert_webhook=os.environ.get("INVOICE_AI_ALERT_WEBHOOK") or None,
         retention=RetentionPolicy(work_days=args.work_retention_days),

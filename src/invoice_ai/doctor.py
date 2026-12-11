@@ -189,6 +189,17 @@ def run_doctor(env: Environment) -> Report:
     return Report(checks)
 
 
+def startup_report(env: Environment) -> Report:
+    """Contrôle fait par `serve` au démarrage. Ollama ou le modèle absent n'empêchent pas de
+    démarrer (le modèle se télécharge souvent après le premier lancement) : le service tourne en
+    mode dégradé, `/health` répond 503 et dit pourquoi. Tout le reste bloque."""
+    checks = tuple(
+        Check(c.name, c.ok, c.detail, blocking=False) if c.name in ("ollama", "modele") else c
+        for c in run_doctor(env).checks
+    )
+    return Report(checks)
+
+
 def describe(report: Report) -> Sequence[str]:
     lines = []
     for check in report.checks:

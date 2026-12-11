@@ -96,6 +96,8 @@ class AppConfig:
     session_key: Path | None = None
     """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
     model_available: Callable[[], bool] | None = None
+    model_status: Callable[[], str] | None = None
+    """Raison lisible quand le modèle ne sert pas (« modèle absent : ollama pull … »)."""
     """Sonde du modèle pour `/health` (Ollama joignable et modèle présent)."""
     health_ttl: float = 5.0
     """Secondes pendant lesquelles `/health` rend sa dernière réponse : une rafale de sondes ne
@@ -511,6 +513,8 @@ def create_app(config: AppConfig) -> FastAPI:
             "queued": counts.get("queued", 0),
             "failed": counts.get("failed", 0),
         }
+        if model is False and config.model_status is not None:
+            body["detail"] = config.model_status()
         status = 200 if healthy else 503
         health_cache.update(at=now, body=body, status=status)
         return JSONResponse(body, status_code=status)
