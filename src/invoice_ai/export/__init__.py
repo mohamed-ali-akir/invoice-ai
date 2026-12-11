@@ -1,0 +1,243 @@
+"""Export comptable des factures approuvées : CSV paramétrable et fichier des écritures
+comptables (FEC, article A47 A-1 du livre des procédures fiscales).
+
+Fonctions pures : elles reçoivent des factures et rendent du texte. Le choix des factures (jamais
+une non approuvée, jamais deux fois sans le demander) est fait par le stockage et la CLI.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+from invoice_ai.domain.models import Invoice
+
+FEC_COLUMNS = (
+    "JournalCode",
+    "JournalLib",
+    "EcritureNum",
+    "EcritureDate",
+    "CompteNum",
+    "CompteLib",
+    "CompAuxNum",
+    "CompAuxLib",
+    "PieceRef",
+    "PieceDate",
+    "EcritureLib",
+    "Debit",
+    "Credit",
+    "EcritureLet",
+    "DateLet",
+    "ValidDate",
+    "Montantdevise",
+    "Idevise",
+)
+"""Les 18 colonnes du FEC, dans l'ordre imposé."""
+
+FEC_SEPARATORS = ("|", "\t")
+FORMULA_START = ("=", "+", "-", "@")
+ZERO = Decimal("0.00")
+
+
+class ExportError(ValueError):
+    """Facture ou réglage qui ne permet pas un export juste : rien n'est écrit."""
+
+
+@dataclass(frozen=True)
+class ExportSettings:
+    journal_code: str = "HA"
+    journal_label: str = "Achats"
+    expense_account: str = "607000"
+    expense_label: str = "Achats de marchandises"
+    vat_account: str = "445660"
+    vat_label: str = "TVA déductible"
+    supplier_account: str = "401000"
+    supplier_label: str = "Fournisseurs"
+    supplier_prefix: str = "F"
+    """Préfixe du compte auxiliaire fournisseur (`F` + nom réduit)."""
+    separator: str = "|"
+
+    def __post_init__(self) -> None:
+        if self.separator not in FEC_SEPARATORS:
+            raise ExportError("séparateur du FEC : barre verticale ou tabulation seulement")
+
+
+@dataclass(frozen=True)
+class Entry:
+    """Une ligne d'écriture : un compte, un montant au débit ou au crédit."""
+
+    account: str
+    account_label: str
+    debit: Decimal
+    credit: Decimal
+    label: str
+    auxiliary: str = ""
+    auxiliary_label: str = ""
+
+
+def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
+    if inv.subtotal is None or inv.tax_amount is None or inv.total is None:
+        raise ExportError(f"facture {inv.invoice_number} : montant manquant (HT, TVA ou TTC)")
+    if inv.subtotal + inv.tax_amount != inv.total:
+        raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
+    return inv.subtotal, inv.tax_amount, inv.total
+
+
+def _side(value: Decimal, debit_when_positive: bool) -> tuple[Decimal, Decimal]:
+    """(débit, crédit) : un montant négatif (avoir) passe de l'autre côté."""
+    size = abs(value).quantize(ZERO)
+    if (value >= 0) == debit_when_positive:
+        return size, ZERO
+    return ZERO, size
+
+
+def _rate_text(rate: Decimal | None) -> str:
+    if rate is None:
+        return "taux non lu"
+    return f"{rate.normalize():f}".replace(".", ",") + " %"
+
+
+def auxiliary_account(settings: ExportSettings, vendor: str | None) -> str:
+    key = "".join(ch for ch in (vendor or "").upper() if ch.isascii() and ch.isalnum())
+    return (settings.supplier_prefix + key)[:17]
+
+
+def purchase_entries(
+    document_id: int, inv: Invoice, settings: ExportSettings, number: int, valid_date: date
+) -> list[Entry]:
+    """Écriture d'achat : charge (HT) et TVA déductible au débit, fournisseur (TTC) au crédit ;
+    sens inverse pour un avoir (montants négatifs). `number`, `valid_date` et `document_id` sont
+    portés par le FEC ; ils figurent ici pour que l'écriture soit complète."""
+    del document_id, number, valid_date
+    if (inv.currency or "EUR") != "EUR":
+        raise ExportError(
+            f"facture {inv.invoice_number} : devise {inv.currency}, conversion en euros non gérée"
+        )
+    subtotal, tax, total = _amounts(inv)
+    vendor = inv.vendor.name or ""
+    label = f"{vendor} {inv.invoice_number or ''}".strip()
+    debit, credit = _side(subtotal, debit_when_positive=True)
+    entries = [Entry(settings.expense_account, settings.expense_label, debit, credit, label)]
+    if tax != 0:
+        debit, credit = _side(tax, debit_when_positive=True)
+        vat_label = f"{settings.vat_label} {_rate_text(inv.tax_rate)}"
+        entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
+    debit, credit = _side(total, debit_when_positive=False)
+    entries.append(
+        Entry(
+            settings.supplier_account,
+            settings.supplier_label,
+            debit,
+            credit,
+            label,
+            auxiliary_account(settings, vendor),
+            vendor,
+        )
+    )
+    return entries
+
+
+def _cell(value: str, separator: str) -> str:
+    """Texte sur une seule ligne, sans le séparateur : un libellé ne crée pas de colonne."""
+    for char in (separator, "\t", "\r", "\n", "|"):
+        value = value.replace(char, " ")
+    return value
+
+
+def _fec_amount(value: Decimal) -> str:
+    return f"{value.quantize(ZERO):f}".replace(".", ",")
+
+
+def _fec_date(value: date | None) -> str:
+    return value.strftime("%Y%m%d") if value else ""
+
+
+def fec_text(
+    invoices: Iterable[tuple[int, Invoice]],
+    settings: ExportSettings,
+    first_number: int,
+    valid_date: date,
+) -> str:
+    """FEC : une ligne d'en-tête, puis les lignes d'écriture ; une écriture par facture,
+    numérotée à partir de `first_number`."""
+    sep = settings.separator
+    lines = [sep.join(FEC_COLUMNS)]
+    for number, (document_id, inv) in enumerate(invoices, start=first_number):
+        for entry in purchase_entries(document_id, inv, settings, number, valid_date):
+            cells = (
+                settings.journal_code,
+                settings.journal_label,
+                str(number),
+                _fec_date(inv.invoice_date),
+                entry.account,
+                entry.account_label,
+                entry.auxiliary,
+                entry.auxiliary_label,
+                inv.invoice_number or str(document_id),
+                _fec_date(inv.invoice_date),
+                entry.label,
+                _fec_amount(entry.debit),
+                _fec_amount(entry.credit),
+                "",
+                "",
+                _fec_date(valid_date),
+                "",
+                "",
+            )
+            lines.append(sep.join(_cell(c, sep) for c in cells))
+    return "\n".join(lines) + "\n"
+
+
+def _csv_amount(value: Decimal | None, decimal: str) -> str:
+    if value is None:
+        return ""
+    return f"{value.quantize(ZERO):f}".replace(".", decimal)
+
+
+def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
+    return {
+        "id": str(document_id),
+        "numero": inv.invoice_number or "",
+        "date": inv.invoice_date.isoformat() if inv.invoice_date else "",
+        "echeance": inv.due_date.isoformat() if inv.due_date else "",
+        "fournisseur": inv.vendor.name or "",
+        "tva_fournisseur": inv.vendor.vat_id or "",
+        "iban": inv.vendor.iban or "",
+        "ht": _csv_amount(inv.subtotal, decimal),
+        "taux": _csv_amount(inv.tax_rate, decimal),
+        "tva": _csv_amount(inv.tax_amount, decimal),
+        "ttc": _csv_amount(inv.total, decimal),
+        "devise": inv.currency or "",
+    }
+
+
+CSV_COLUMNS = tuple(_csv_values(0, Invoice(), ",").keys())
+
+
+def _csv_cell(value: str, separator: str) -> str:
+    value = value.replace("\r", " ").replace("\n", " ")
+    if value.startswith(FORMULA_START):
+        value = "'" + value  # un tableur ne l'évalue pas comme une formule
+    if separator in value or '"' in value:
+        value = '"' + value.replace('"', '""') + '"'
+    return value
+
+
+def csv_text(
+    invoices: Iterable[tuple[int, Invoice]],
+    columns: Sequence[str],
+    separator: str = ";",
+    decimal: str = ",",
+) -> str:
+    unknown = [c for c in columns if c not in CSV_COLUMNS]
+    if unknown:
+        raise ExportError(f"colonne inconnue : {', '.join(unknown)} (connues : {CSV_COLUMNS})")
+    if separator == decimal:
+        raise ExportError("le séparateur de colonnes et la marque décimale doivent différer")
+    lines = [separator.join(columns)]
+    for document_id, inv in invoices:
+        values = _csv_values(document_id, inv, decimal)
+        lines.append(separator.join(_csv_cell(values[c], separator) for c in columns))
+    return "\n".join(lines) + "\n"

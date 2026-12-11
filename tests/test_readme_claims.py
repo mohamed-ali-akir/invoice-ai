@@ -34,11 +34,11 @@ def test_factur_x_xml_is_refused_at_upload(
     assert response.status_code == 415
 
 
-def test_there_is_no_export_or_mailbox_command() -> None:
+def test_there_is_no_mailbox_command() -> None:
     parser = build_parser()
     commands = next(a for a in parser._actions if a.dest == "command").choices
     assert commands
-    assert not {"export", "fec", "watch", "imap", "inbox"} & set(commands)
+    assert not {"watch", "imap", "inbox"} & set(commands)
 
 
 def test_readme_gives_a_proof_mode_for_every_subject() -> None:

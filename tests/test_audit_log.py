@@ -137,6 +137,7 @@ def test_old_events_are_brought_into_the_chain_by_the_migration(tmp_path: Path) 
     store, _ = reviewed_store(tmp_path)
     db = raw(store)
     db.execute("DROP TABLE audit_log")
+    db.execute("DROP TABLE exports")  # base en version 4 : ni chaîne ni exports
     db.execute("PRAGMA user_version = 4")
     db.close()
     migrated = Store(store.path)
