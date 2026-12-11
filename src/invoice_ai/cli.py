@@ -276,6 +276,45 @@ def cmd_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    """Seules les factures approuvées sortent, et une seule fois sauf `--again`. Le texte est
+    entièrement calculé avant de réserver les numéros : une facture fausse n'en consomme pas."""
+    from invoice_ai.export import ExportError, ExportSettings, csv_text, fec_text
+    from invoice_ai.worker import local_today
+
+    out = Path(args.out)
+    if out.exists():
+        print(f"refusé : {out} existe déjà", file=sys.stderr)
+        return 1
+    store = _store(args)
+    rows = store.exportable(again=args.again)
+    today = local_today()
+    try:
+        if args.export_format == "fec":
+            settings = ExportSettings(
+                journal_code=args.journal,
+                expense_account=args.expense_account,
+                vat_account=args.vat_account,
+                supplier_account=args.supplier_account,
+                separator="|" if args.separator == "pipe" else "\t",
+            )
+            fec_text(rows, settings, first_number=1, valid_date=today)  # contrôle seul
+            first = store.record_export([doc_id for doc_id, _ in rows], "fec") if rows else 1
+            text = fec_text(rows, settings, first_number=first, valid_date=today)
+        else:
+            columns = [c.strip() for c in args.columns.split(",") if c.strip()]
+            text = csv_text(rows, columns, separator=args.separator, decimal=args.decimal)
+            if rows:
+                store.record_export([doc_id for doc_id, _ in rows], "csv")
+    except ExportError as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8", newline="\n")
+    print(f"{len(rows)} facture(s) exportée(s) : {out}")
+    return 0
+
+
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     """Recalcule la chaîne du journal. Noter l'empreinte de tête hors de la machine (cahier,
     courriel) permet aussi de détecter une troncature : une chaîne raccourcie reste cohérente."""
@@ -397,6 +436,27 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--data", default="data/app")
     backup.add_argument("--out", default="backups", help="dossier des sauvegardes")
     backup.set_defaults(func=cmd_backup)
+
+    export = sub.add_parser("export", help="exporter les factures approuvées (FEC ou CSV)")
+    export_sub = export.add_subparsers(dest="export_format", required=True)
+    fec = export_sub.add_parser("fec", help="fichier des écritures comptables (art. A47 A-1 LPF)")
+    fec.add_argument("--separator", choices=("pipe", "tab"), default="pipe")
+    for name, accounts in (
+        ("--journal", "HA"),
+        ("--expense-account", "607000"),
+        ("--vat-account", "445660"),
+        ("--supplier-account", "401000"),
+    ):
+        fec.add_argument(name, default=accounts)
+    csv = export_sub.add_parser("csv", help="CSV aux colonnes choisies")
+    csv.add_argument("--columns", default="id,numero,date,fournisseur,ht,tva,ttc,devise")
+    csv.add_argument("--separator", default=";")
+    csv.add_argument("--decimal", default=",")
+    for parser_ in (fec, csv):
+        parser_.add_argument("--out", required=True, help="fichier à créer (jamais écrasé)")
+        parser_.add_argument("--again", action="store_true", help="réexporter les déjà exportées")
+        parser_.add_argument("--data", default="data/app")
+        parser_.set_defaults(func=cmd_export)
 
     audit = sub.add_parser("audit", help="journal d'audit")
     audit_sub = audit.add_subparsers(dest="audit_command", required=True)

@@ -90,7 +90,7 @@ layers = [
   "invoice_ai.api",
   "invoice_ai.worker | invoice_ai.evaluation",
   "invoice_ai.pipeline",
-  "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage",
+  "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage | invoice_ai.export",
   "invoice_ai.domain",
 ]
 exhaustive = false

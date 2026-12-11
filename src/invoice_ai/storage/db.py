@@ -121,6 +121,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     lambda db: _backfill_flags(db),
     lambda db: _create_audit_log(db),
     lambda db: _chain_approvals(db),
+    lambda db: _create_exports(db),
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
@@ -200,7 +201,7 @@ def _approval_data(row: sqlite3.Row | tuple[Any, ...]) -> dict[str, Any]:
 
 EXPECTED_TRIGGERS = frozenset(
     {f"{table}_no_{verb}" for table in APPEND_ONLY for verb in ("update", "delete")}
-    | {"approvals_no_update"}
+    | {"approvals_no_update", "exports_no_update", "exports_no_delete"}
 )
 
 
@@ -215,6 +216,22 @@ def _chain_approvals(db: sqlite3.Connection) -> None:
     db.create_function("audit_hash", 2, audit_hash, deterministic=True)
     for row in db.execute(f"SELECT {APPROVAL_COLUMNS} FROM approvals ORDER BY id").fetchall():
         Store._audit(db, "approvals", row[0], row[1], _approval_data(row))
+
+
+def _create_exports(db: sqlite3.Connection) -> None:
+    """Migration 7 : journal des exports comptables, en ajout seul (une instruction par appel :
+    le corps d'un déclencheur contient un point-virgule)."""
+    db.execute(
+        "CREATE TABLE exports (id INTEGER PRIMARY KEY,"
+        " document_id INTEGER NOT NULL REFERENCES documents (id), number INTEGER NOT NULL,"
+        " format TEXT NOT NULL, exported_at TEXT NOT NULL)"
+    )
+    db.execute("CREATE INDEX exports_document ON exports (document_id)")
+    for verb in ("UPDATE", "DELETE"):
+        db.execute(
+            f"CREATE TRIGGER exports_no_{verb.lower()} BEFORE {verb} ON exports"
+            " BEGIN SELECT RAISE(ABORT, 'exports : journal en ajout seul'); END"
+        )
 
 
 @dataclass(frozen=True)
@@ -972,6 +989,41 @@ class Store:
             " (SELECT COALESCE((SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1), '') AS p)",
             (payload, payload),
         )
+
+    def exportable(self, *, again: bool) -> list[tuple[int, Invoice]]:
+        """Factures approuvées à exporter, par ordre de dépôt. Sans `again`, celles déjà
+        exportées sont écartées. Une facture non approuvée n'y figure jamais."""
+        query = (
+            "SELECT d.id, e.invoice_json FROM documents d JOIN extractions e"
+            " ON e.document_id = d.id WHERE d.status = 'approved'"
+        )
+        if not again:
+            query += " AND d.id NOT IN (SELECT document_id FROM exports)"
+        with self.connect() as db:
+            rows = db.execute(query + " ORDER BY d.id").fetchall()
+        return [(row["id"], Invoice.model_validate_json(row["invoice_json"])) for row in rows]
+
+    def record_export(self, document_ids: list[int], fmt: str) -> int:
+        """Réserve un numéro d'écriture par facture, à la suite des exports précédents, et
+        journalise l'export. Renvoie le premier numéro. Refuse une facture qui n'est plus
+        approuvée (statut relu sous verrou d'écriture)."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            first = db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM exports").fetchone()[0]
+            stamp = now()
+            for offset, document_id in enumerate(document_ids):
+                status = db.execute(
+                    "SELECT status FROM documents WHERE id = ?", (document_id,)
+                ).fetchone()
+                if status is None or status["status"] != "approved":
+                    raise DocumentLocked(document_id)
+                db.execute(
+                    "INSERT INTO exports (document_id, number, format, exported_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (document_id, first + offset, fmt, stamp),
+                )
+                self._event(db, document_id, "exported", f"{fmt}, écriture {first + offset}")
+            return int(first)
 
     def step_durations(self) -> dict[str, float]:
         """Durée moyenne (secondes) de chaque étape mesurée (`timings` des extractions)."""

@@ -121,6 +121,7 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai user passwd alice --data data/app
 .venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
 .venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
+.venv/Scripts/invoice-ai export fec --out exports/fec-2026-12.txt --data data/app    # FEC des factures approuvées, jamais deux fois sans --again
 curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible
 curl -H "Authorization: Bearer $INVOICE_AI_METRICS_TOKEN" http://localhost:8000/metrics  # Prometheus ; 403 si le serveur a démarré sans INVOICE_AI_METRICS_TOKEN
 ```
@@ -207,8 +208,8 @@ ou sur des factures **réelles** (aucune à ce jour).
 | Extraction | Le LLM répond dans un schéma JSON imposé, validé par Pydantic ; un document trop long pour la fenêtre du modèle est refusé, pas tronqué. | test `tests/test_extraction.py` ; exactitude mesurée sur factures synthétiques (Résultats) |
 | Règles | HT + TVA = TTC, somme des lignes, clés du n° de TVA et de l'IBAN, dates, doublons ; une valeur absente du document (non ancrée) part en révision. | test `tests/test_rules.py`, `tests/test_grounding.py`, `tests/test_pipeline.py` |
 | Fraude | Texte caché écarté et signalé ; IBAN nouveau ou changé, ou relu différent sur l'image, signalé ; double approbation sur tout signe de fraude. | test `tests/test_ocr_security.py`, `tests/test_approval.py`, `tests/test_sondes_juge.py` |
-| Export | Pas d'export comptable (ni CSV, ni FEC) : aucune commande `export`. | test `tests/test_readme_claims.py::test_there_is_no_export_or_mailbox_command` |
-| Réception | Dépôt manuel seulement (formulaire et API) : ni dossier surveillé, ni boîte IMAP. | test `tests/test_readme_claims.py::test_there_is_no_export_or_mailbox_command`, inventaire des routes `tests/test_routes.py` |
+| Export | `invoice-ai export fec` (18 colonnes de l'article A47 A-1 du LPF, dates AAAAMMJJ, virgule décimale, barre verticale ou tabulation) et `invoice-ai export csv --columns ...` : factures approuvées seulement, une seule fois sauf `--again` ; écriture d'achat équilibrée (charge, TVA déductible, 401), sens inverse pour un avoir ; euros seulement, un seul taux de TVA par facture. | test `tests/test_export.py` (dont un contrôle débit = crédit sur 300 factures générées et un contrôle du format ligne par ligne) |
+| Réception | Dépôt manuel seulement (formulaire et API) : ni dossier surveillé, ni boîte IMAP. | test `tests/test_readme_claims.py::test_there_is_no_mailbox_command`, inventaire des routes `tests/test_routes.py` |
 | Sécurité | Toute route exige une session, sauf `/login` et `/health` ; `/metrics` exige un jeton ; écritures d'une autre origine refusées ; journal d'audit chaîné vérifiable par `invoice-ai audit verify`. | test `tests/test_routes.py`, `tests/test_api.py`, `tests/test_audit_log.py` |
 | Données personnelles | Une erreur du modèle ne recopie pas la valeur lue (IBAN, nom) dans le journal ; `/health` et `/metrics` ne renvoient aucune donnée de facture. Pas encore de durée de conservation ni de purge, ni de registre RGPD. | test `tests/test_sondes_juge.py::test_s4_llm_validation_error_does_not_log_invoice_values`, `tests/test_routes.py::test_metrics_need_the_configured_bearer_token` |
 | Mesures | Erreurs silencieuses, rappel des anomalies et exactitude par champ mesurés une fois, sans réglage ensuite ; aucune mesure sur factures réelles. | factures synthétiques : `reports/eval-4-heldout-qwen2.5-7b.md`, `reports/eval-3-ood-qwen2.5-7b.md` |
@@ -216,7 +217,7 @@ ou sur des factures **réelles** (aucune à ce jour).
 ## Limites connues
 
 - Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : pas de lecture Factur-X /
-  UBL, pas d'export comptable, un seul taux de TVA par facture, pas d'avoirs, pas de paquet
+  UBL, un seul taux de TVA par facture, pas de type de document « avoir » (un avoir n'est reconnu qu'à ses montants négatifs), pas de paquet
   d'installation.
 - Évalué sur des factures synthétiques seulement ; des factures réelles plus variées (tableaux
   complexes, écriture manuscrite) feraient baisser l'exactitude.
