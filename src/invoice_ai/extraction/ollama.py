@@ -6,9 +6,11 @@ le modèle ne peut produire qu'un JSON conforme à ce schéma (types, champs, é
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -20,6 +22,29 @@ class OllamaError(RuntimeError):
     pass
 
 
+def check_url(url: str) -> str:
+    """Le texte des factures part vers cette adresse : en clair (`http`), seulement vers la machine
+    elle-même ou un service du même réseau Docker (nom sans point, comme `ollama`). Toute autre
+    adresse exige `https` (O19)."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme == "https" and host:
+        return url
+    if parts.scheme != "http" or not host:
+        raise ValueError(f"INVOICE_AI_OLLAMA_URL invalide : {url!r} (http:// ou https:// attendu)")
+    if host == "localhost" or ("." not in host and ":" not in host):
+        return url
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return url
+    except ValueError:
+        pass
+    raise ValueError(
+        f"INVOICE_AI_OLLAMA_URL {url!r} : un serveur distant doit être joint en https, "
+        "le texte des factures ne circule pas en clair sur le réseau"
+    )
+
+
 @dataclass
 class OllamaClient:
     base_url: str = field(
@@ -28,6 +53,9 @@ class OllamaClient:
     model: str = field(default_factory=lambda: os.environ.get("INVOICE_AI_MODEL", DEFAULT_MODEL))
     timeout: float = 180.0
     num_ctx: int = 8192
+
+    def __post_init__(self) -> None:
+        self.base_url = check_url(self.base_url.rstrip("/"))
 
     def chat(self, messages: list[dict[str, str]], schema: dict[str, Any]) -> str:
         """Renvoie le contenu JSON (texte) de la réponse du modèle, contrainte par `schema`."""
