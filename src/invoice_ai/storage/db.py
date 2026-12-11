@@ -629,17 +629,22 @@ class Store:
             return _duplicate_of(db, document_id, match_key(vendor), match_key(number)) is not None
 
     def vendor_ibans(self, document_id: int, invoice: Invoice) -> frozenset[str] | None:
-        """IBAN des factures approuvées du même fournisseur (même nom ou même n° de TVA)."""
+        """IBAN des factures approuvées du même fournisseur : ceux du même nom quand le nom est
+        connu, sinon ceux du même n° de TVA (fournisseur renommé). Jamais l'union des deux : une
+        facture au nom d'un fournisseur connu ne doit pas emprunter la TVA et l'IBAN d'un autre."""
         vendor_key = match_key(invoice.vendor.name)
         vat_key = match_key(invoice.vendor.vat_id)
-        ibans: set[str] = set()
+        by_name: set[str] = set()
+        by_vat: set[str] = set()
         for row in self._approved_invoices(document_id):
             other = Invoice.model_validate_json(row["invoice_json"])
-            same_name = vendor_key is not None and row["vendor_key"] == vendor_key
-            same_vat = vat_key is not None and match_key(other.vendor.vat_id) == vat_key
-            if (same_name or same_vat) and other.vendor.iban:
-                ibans.add(other.vendor.iban)
-        return frozenset(ibans) or None
+            if not other.vendor.iban:
+                continue
+            if vendor_key is not None and row["vendor_key"] == vendor_key:
+                by_name.add(other.vendor.iban)
+            if vat_key is not None and match_key(other.vendor.vat_id) == vat_key:
+                by_vat.add(other.vendor.iban)
+        return frozenset(by_name or by_vat) or None
 
     def similar_invoice(
         self, document_id: int, invoice: Invoice, window_days: int = 45

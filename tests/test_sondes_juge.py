@@ -231,3 +231,76 @@ def test_s4_llm_validation_error_does_not_log_invoice_values(tmp_path: Path) -> 
         logged += [r[0] or "" for r in db.execute("SELECT error FROM documents")]
     assert logged and all(secret not in text for text in logged)
     assert any("extra_iban" in text for text in logged), "le champ fautif reste nommé"
+
+
+def test_s2_iban_of_another_vendor_is_not_accepted_through_its_vat_number(tmp_path: Path) -> None:
+    """S2 : les IBAN connus étaient l'union « même nom OU même TVA » ; une facture au nom d'un
+    fournisseur connu, avec la TVA et l'IBAN d'un autre, passait pour connue."""
+    legit, fraud = "FR1420041010050500013M02606", "FR8909710020118316216477863"
+    raw = RawInvoice(
+        language="fr",
+        invoice_number="FAC-9500",
+        invoice_date="01/06/2026",
+        due_date="01/07/2026",
+        currency="EUR",
+        vendor=RawParty(name="Durand SAS", vat_id="FR83404833048", iban=fraud),
+        customer=RawParty(name="Client SA"),
+        subtotal="8000.00",
+        tax_rate="20 %",
+        tax_amount="1600.00",
+        total="9600.00",
+        line_items=[
+            RawLineItem(description="x", quantity="1", unit_price="8000.00", amount="8000.00")
+        ],
+    )
+    tokens = ["Durand", "SAS", "FAC-9500", "01/06/2026", "01/07/2026", "FR83404833048", fraud]
+    tokens += ["8000.00", "1600.00", "9600.00", "EUR"]
+    store = Store(tmp_path / "db.sqlite3")
+    known = [("Durand SAS", "FR40303265045", legit), ("Complice SARL", "FR83404833048", fraud)]
+    for idx, (name, vat, iban) in enumerate(known, 1):
+        f = tmp_path / f"s{idx}.pdf"
+        f.write_bytes(f"%PDF-1 seed {idx}".encode())
+        r, _ = store.add_document(f, tmp_path / "files")
+        store.save_result(
+            r.id,
+            status="approved",
+            raw=RawInvoice(invoice_number=f"OLD-{idx}"),
+            invoice=Invoice(
+                invoice_number=f"OLD-{idx}",
+                invoice_date=date(2025, 1, 1),
+                vendor=Party(name=name, vat_id=vat, iban=iban),
+                total=Decimal("10.00"),
+            ),
+            issues=[],
+            evidence={},
+            confidence={},
+            document=EMPTY,
+            timings={},
+            model="fake",
+        )
+    target = tmp_path / "fraud.pdf"
+    target.write_bytes(b"%PDF-1.4 fraud")
+    row, _ = store.add_document(target, tmp_path / "files")
+    worker = Worker(
+        store=store,
+        loader=text_layer_loader(tokens),  # type: ignore[arg-type]
+        extractor=FixedRaw(raw),
+        model="fake",
+        today=lambda: REF,
+        auto_approve_max=Decimal(10000),
+    )
+    assert worker.process_one()
+    after = store.get(row.id)
+    assert after is not None and after.status == "needs_review", after
+    stored = store.extraction(row.id)
+    assert stored is not None and "iban_changed" in {i.code for i in stored.issues}
+
+
+def test_s5_valid_iban_two_digits_away_is_not_taken_as_read() -> None:
+    """S5 : deux chiffres changés (clé mod 97 juste) passaient pour une erreur d'OCR."""
+    from invoice_ai.ocr.crosscheck import unread
+
+    legit, fraud = "FR7630004000031234567890143", "FR7630004000031234567899843"
+    assert unread([fraud], f"IBAN : {legit}") == (fraud,)
+    # Les confusions d'OCR (O pour 0, I pour 1) restent tolérées.
+    assert unread([legit], "IBAN : FR763OO04000031234567890143") == ()

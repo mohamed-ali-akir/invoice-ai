@@ -14,7 +14,6 @@ import re
 from collections.abc import Callable, Iterable
 
 import numpy as np
-from rapidfuzz.distance import Levenshtein
 from stdnum import iban as std_iban
 from stdnum.eu import vat as std_vat
 
@@ -23,7 +22,12 @@ from invoice_ai.ocr.preprocess import Gray
 
 INK_GAIN = 4
 MAX_EDITS = 2
-"""Distance d'édition tolérée entre l'identifiant et le texte OCR (confusions 0/O, 1/I…)."""
+"""Substitutions tolérées entre l'identifiant et le texte OCR, seulement entre caractères que
+l'OCR confond (`OCR_CONFUSIONS`) : deux chiffres changés font un autre IBAN de clé juste."""
+OCR_CONFUSIONS = frozenset(
+    frozenset(pair)
+    for pair in ("0O", "0D", "0Q", "1I", "1L", "2Z", "5S", "9S", "6G", "8B", "OD", "OQ", "IL")
+)
 _IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
 _MIN_IBAN = 15
 _MIN_VAT = 8
@@ -93,17 +97,23 @@ def identifiers(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _confusable(a: str, b: str) -> bool:
+    return frozenset((a, b)) in OCR_CONFUSIONS
+
+
 def is_read(identifier: str, ocr_text: str) -> bool:
-    """Vrai si un passage du texte OCR compacté est à `MAX_EDITS` éditions au plus."""
+    """Vrai si un passage du texte OCR compacté de même longueur ne diffère de l'identifiant que
+    par `MAX_EDITS` confusions d'OCR au plus. Ni ajout ni retrait : un caractère manquant ou en
+    trop n'est pas une lecture de cet identifiant."""
     text = compact(ocr_text)
     if identifier in text:
         return True
     size = len(identifier)
-    for length in range(max(1, size - MAX_EDITS), size + MAX_EDITS + 1):
-        for start in range(len(text) - length + 1):
-            window = text[start : start + length]
-            if Levenshtein.distance(identifier, window, score_cutoff=MAX_EDITS) <= MAX_EDITS:
-                return True
+    for start in range(len(text) - size + 1):
+        window = text[start : start + size]
+        pairs = [(a, b) for a, b in zip(identifier, window, strict=True) if a != b]
+        if len(pairs) <= MAX_EDITS and all(_confusable(a, b) for a, b in pairs):
+            return True
     return False
 
 
