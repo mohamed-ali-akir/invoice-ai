@@ -34,6 +34,8 @@ dev = [
   "import-linter>=2.1",
   "reportlab>=4.2",
   "faker>=30",
+  "pip-tools>=7.4",
+  "pip-audit>=2.7",
 ]
 
 [project.scripts]

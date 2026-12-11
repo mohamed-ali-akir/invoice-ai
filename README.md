@@ -147,6 +147,12 @@ Refaire le banc d'évaluation :
 Variables utiles : `INVOICE_AI_MODEL` (modèle Ollama), `INVOICE_AI_OLLAMA_URL`
 (par défaut `http://localhost:11434` ; un serveur distant doit être en `https`, sinon le service refuse de démarrer).
 
+## Dépendances
+
+`requirements.lock` fixe chaque dépendance avec ses empreintes ; la CI le passe à `pip-audit --strict`.
+Après un changement de `pyproject.toml` : `python -m piptools compile --generate-hashes --strip-extras --no-emit-index-url -o requirements.lock pyproject.toml`
+(un test échoue tant que le verrou n'est pas régénéré). Les actions GitHub sont épinglées par empreinte de commit.
+
 ## Tests
 
 ```bash
