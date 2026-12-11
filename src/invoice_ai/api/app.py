@@ -49,6 +49,7 @@ from invoice_ai.api.auth import (
 from invoice_ai.domain.approval import approvals_needed
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, validate
+from invoice_ai.retention import RetentionPolicy, RetentionWorker
 from invoice_ai.storage.db import DocumentChanged, DocumentLocked, DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
@@ -101,6 +102,8 @@ class AppConfig:
     relance pas la base et le modèle à chaque fois (O36)."""
     clock: Callable[[], float] = time.monotonic
     alert_webhook: str | None = None
+    retention: RetentionPolicy | None = None
+    """Purge des données de travail et des pièces échues, une fois par jour (O18)."""
     """URL du webhook d'alerte (file longue, modèle indisponible) ; aucun contrôle sans elle."""
     shutdown_timeout: float = 120.0
     """Secondes laissées au document en cours à l'arrêt du service."""
@@ -212,9 +215,15 @@ def create_app(config: AppConfig) -> FastAPI:
                 store=config.store, url=config.alert_webhook, model_available=config.model_available
             )
             monitor.start()
+        retention = None
+        if config.retention is not None:
+            retention = RetentionWorker(config.store, config.files_dir, config.retention)
+            retention.start()
         yield
         if monitor is not None:
             monitor.stop.set()
+        if retention is not None:
+            retention.stop.set()
         # Arrêt progressif : plus de nouveau document, celui en cours se termine.
         for worker in workers:
             worker.stop.set()

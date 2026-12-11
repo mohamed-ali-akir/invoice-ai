@@ -44,11 +44,14 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise OllamaError(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         if response.status_code != 200:
-            raise OllamaError(f"Ollama a répondu {response.status_code} : {response.text[:300]}")
+            # Le corps peut recopier la requête (texte de la facture) : jamais dans le message.
+            raise OllamaError(f"Ollama a répondu {response.status_code}")
         try:
             content = response.json()["message"]["content"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise OllamaError(f"réponse d'Ollama illisible : {response.text[:200]}") from exc
+            raise OllamaError(
+                f"réponse d'Ollama illisible ({len(response.content)} octets)"
+            ) from exc
         if not isinstance(content, str):
             raise OllamaError("réponse d'Ollama sans texte")
         return content

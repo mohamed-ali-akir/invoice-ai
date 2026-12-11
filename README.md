@@ -123,6 +123,8 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai user passwd alice --data data/app
 .venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
 .venv/Scripts/invoice-ai restore --from sauvegardes/2026-12-10/invoice-ai-AAAAMMJJ-HHMMSS --data data/app  # service arrêté ; --replace met la base présente de côté
+.venv/Scripts/invoice-ai purge --data data/app            # RGPD : aussi fait chaque jour par serve (--work-retention-days 90)
+.venv/Scripts/invoice-ai erase 12 --motif "envoyé par erreur" --par alice --data data/app  # refusé si exportée
 .venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
 .venv/Scripts/invoice-ai doctor --data data/app                # Tesseract, modèles OCR, Ollama, modèle, droits, disque, horloge ; 1 si un point bloque
 .venv/Scripts/invoice-ai export fec --out exports/fec-2026-12.txt --data data/app    # FEC des factures approuvées, jamais deux fois sans --again
@@ -216,7 +218,7 @@ ou sur des factures **réelles** (aucune à ce jour).
 | Export | `invoice-ai export fec` (18 colonnes de l'article A47 A-1 du LPF, dates AAAAMMJJ, virgule décimale, barre verticale ou tabulation) et `invoice-ai export csv --columns ...` : factures approuvées seulement, une seule fois sauf `--again` ; écriture d'achat équilibrée (charge, TVA déductible, 401), sens inverse pour un avoir ; euros seulement, un seul taux de TVA par facture. | test `tests/test_export.py` (dont un contrôle débit = crédit sur 300 factures générées et un contrôle du format ligne par ligne) |
 | Réception | Dépôt manuel seulement (formulaire et API) : ni dossier surveillé, ni boîte IMAP. | test `tests/test_readme_claims.py::test_there_is_no_mailbox_command`, inventaire des routes `tests/test_routes.py` |
 | Sécurité | Toute route exige une session, sauf `/login` et `/health` ; `/metrics` exige un jeton ; écritures d'une autre origine refusées ; journal d'audit chaîné vérifiable par `invoice-ai audit verify`. | test `tests/test_routes.py`, `tests/test_api.py`, `tests/test_audit_log.py` |
-| Données personnelles | Une erreur du modèle ne recopie pas la valeur lue (IBAN, nom) dans le journal ; `/health` et `/metrics` ne renvoient aucune donnée de facture. Pas encore de durée de conservation ni de purge, ni de registre RGPD. | test `tests/test_sondes_juge.py::test_s4_llm_validation_error_does_not_log_invoice_values`, `tests/test_routes.py::test_metrics_need_the_configured_bearer_token` |
+| Données personnelles | Texte OCR, images et sortie du modèle purgés 90 jours après approbation ; pièce comptable effacée après 10 ans ; suppression sur demande (`invoice-ai erase`), refusée pour une facture exportée ; aucune valeur de facture ni réponse du modèle dans le journal ; `/health` et `/metrics` sans donnée de facture ; registre, clauses de sous-traitance et chiffrement du disque dans `docs/rgpd/`. | test `tests/test_sondes_juge.py::test_s4_llm_validation_error_does_not_log_invoice_values`, `tests/test_routes.py::test_metrics_need_the_configured_bearer_token`, `tests/test_rgpd.py` |
 | Mesures | Erreurs silencieuses, rappel des anomalies et exactitude par champ mesurés une fois, sans réglage ensuite ; aucune mesure sur factures réelles. | factures synthétiques : `reports/eval-4-heldout-qwen2.5-7b.md`, `reports/eval-3-ood-qwen2.5-7b.md` |
 
 ## Limites connues
