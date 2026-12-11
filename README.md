@@ -122,6 +122,7 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai backup --data data/app --out sauvegardes/2026-12-10
 .venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
 curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible
+curl -H "Authorization: Bearer $INVOICE_AI_METRICS_TOKEN" http://localhost:8000/metrics  # Prometheus ; 403 si le serveur a démarré sans INVOICE_AI_METRICS_TOKEN
 ```
 
 La sauvegarde copie la base et les fichiers, pas la clé de session (`data/app/session.key`) :
