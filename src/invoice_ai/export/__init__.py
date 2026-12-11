@@ -7,6 +7,7 @@ une non approuvée, jamais deux fois sans le demander) est fait par le stockage 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -38,6 +39,8 @@ FEC_COLUMNS = (
 
 FEC_SEPARATORS = ("|", "\t")
 FORMULA_START = ("=", "+", "-", "@")
+PLAIN_NUMBER = re.compile(r"-?[0-9]+([.,][0-9]+)?")
+"""Un montant négatif (avoir) commence par « - » mais n'est pas une formule : il reste un nombre."""
 ZERO = Decimal("0.00")
 
 
@@ -218,7 +221,7 @@ CSV_COLUMNS = tuple(_csv_values(0, Invoice(), ",").keys())
 
 def _csv_cell(value: str, separator: str) -> str:
     value = value.replace("\r", " ").replace("\n", " ")
-    if value.startswith(FORMULA_START):
+    if value.startswith(FORMULA_START) and not PLAIN_NUMBER.fullmatch(value):
         value = "'" + value  # un tableur ne l'évalue pas comme une formule
     if separator in value or '"' in value:
         value = '"' + value.replace('"', '""') + '"'
