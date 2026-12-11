@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import logging
+import os
 import shutil
 import sqlite3
 import sys
@@ -216,6 +217,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         allowed_hosts=("localhost", "127.0.0.1", *args.allowed_host),
         secure_cookies=args.secure_cookies,
         model_available=client.is_available,
+        metrics_token=os.environ.get("INVOICE_AI_METRICS_TOKEN") or None,
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")

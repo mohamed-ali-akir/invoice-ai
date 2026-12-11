@@ -12,12 +12,13 @@ approuvé par une autre personne que celle qui l'a saisi.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import sqlite3
 import tempfile
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -93,6 +94,8 @@ class AppConfig:
     """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
     model_available: Callable[[], bool] | None = None
     """Sonde du modèle pour `/health` (Ollama joignable et modèle présent)."""
+    metrics_token: str | None = None
+    """Jeton porteur de `/metrics` ; sans jeton, la route reste fermée (403)."""
 
 
 class NotAuthenticated(Exception):
@@ -406,8 +409,7 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.post("/logout")
     def logout(request: Request) -> RedirectResponse:
         """Ferme toutes les sessions du compte : un jeton copié ne sert plus."""
-        with suppress(NotAuthenticated):
-            store.end_sessions(current_user(request).username)
+        store.end_sessions(current_user(request).username)
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(SESSION_COOKIE)
         return response
@@ -465,6 +467,24 @@ def create_app(config: AppConfig) -> FastAPI:
             "failed": counts.get("failed", 0),
         }
         return JSONResponse(body, status_code=200 if healthy else 503)
+
+    @app.get("/metrics")
+    def metrics(request: Request) -> Response:
+        """Format texte Prometheus : documents par statut, durée moyenne par étape. Sans
+        session, mais avec le jeton porteur configuré ; aucune donnée de facture."""
+        if not config.metrics_token:
+            return Response("métriques désactivées : aucun jeton configuré", status_code=403)
+        given = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(given.encode(), config.metrics_token.encode()):
+            return Response("jeton requis", status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        counts = store.counts()
+        lines = ["# TYPE invoice_ai_documents gauge"]
+        for status in ("queued", "processing", "needs_review", "approved", "failed"):
+            lines.append(f'invoice_ai_documents{{status="{status}"}} {counts.get(status, 0)}')
+        lines.append("# TYPE invoice_ai_step_seconds_avg gauge")
+        for step, average in sorted(store.step_durations().items()):
+            lines.append(f'invoice_ai_step_seconds_avg{{step="{step}"}} {average:.3f}')
+        return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
     @app.get("/documents/{document_id}/pages/{page}.jpg")
     def page_image(_: CurrentUser, document_id: int, page: int) -> FileResponse:

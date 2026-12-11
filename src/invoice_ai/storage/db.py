@@ -973,6 +973,15 @@ class Store:
             (payload, payload),
         )
 
+    def step_durations(self) -> dict[str, float]:
+        """Durée moyenne (secondes) de chaque étape mesurée (`timings` des extractions)."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT t.key, AVG(t.value) FROM extractions, json_each(extractions.timings_json)"
+                " AS t GROUP BY t.key"
+            ).fetchall()
+        return {str(key): float(average) for key, average in rows}
+
     def verify_audit_log(self) -> AuditReport:
         """Recalcule la chaîne et la confronte aux tables `events`, `corrections` et
         `approvals` ; contrôle la version du schéma et la présence des déclencheurs."""
