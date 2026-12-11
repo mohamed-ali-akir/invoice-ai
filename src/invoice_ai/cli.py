@@ -209,7 +209,11 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
 
     configure_logging(data / "invoice-ai.log")
     store = Store(data / "invoice-ai.sqlite3")
-    client = OllamaClient()
+    try:
+        client = OllamaClient()
+    except ValueError as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
     if not client.is_available():
         logging.getLogger(__name__).warning(
             "Ollama ne répond pas sur %s : chaque document déposé passera en échec après %s essais",

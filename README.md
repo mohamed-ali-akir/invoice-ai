@@ -145,7 +145,7 @@ Refaire le banc d'évaluation :
 ```
 
 Variables utiles : `INVOICE_AI_MODEL` (modèle Ollama), `INVOICE_AI_OLLAMA_URL`
-(par défaut `http://localhost:11434`).
+(par défaut `http://localhost:11434` ; un serveur distant doit être en `https`, sinon le service refuse de démarrer).
 
 ## Tests
 
