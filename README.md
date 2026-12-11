@@ -105,6 +105,8 @@ Générer des factures de test, les traiter en ligne de commande, puis ouvrir l'
 .venv/Scripts/invoice-ai process data/synth/inv-0001.pdf --json
 .venv/Scripts/invoice-ai user add alice --role approver --data data/app   # mot de passe demandé
 .venv/Scripts/invoice-ai serve --port 8000          # http://localhost:8000
+# une seule instance par dossier de données (verrou invoice-ai.lock) : une seconde refuse de démarrer.
+# Deux personnes qui révisent la même facture : la seconde reçoit 409 et doit la recharger.
 ```
 
 Connectez-vous, puis déposez des PDF ou des images : ils sont traités en arrière-plan et

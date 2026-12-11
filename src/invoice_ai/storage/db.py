@@ -122,6 +122,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     lambda db: _create_audit_log(db),
     lambda db: _chain_approvals(db),
     lambda db: _create_exports(db),
+    """
+    ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
@@ -313,6 +316,10 @@ class DocumentLocked(Exception):
     """La facture a été approuvée : plus aucune modification."""
 
 
+class DocumentChanged(Exception):
+    """La facture a été modifiée depuis que le réviseur l'a ouverte (version périmée)."""
+
+
 def _flags_text(flags: frozenset[str]) -> str:
     return ",".join(sorted(flags))
 
@@ -373,6 +380,8 @@ class DocumentRow:
     reviewed_by: str | None
     created_at: str
     updated_at: str
+    version: int = 0
+    """Augmente à chaque révision : deux révisions sur la même version, la seconde est refusée."""
 
 
 @dataclass(frozen=True)
@@ -855,6 +864,7 @@ class Store:
         reviewer: str,
         approve: bool,
         override_reason: str | None = None,
+        expected_version: int | None = None,
     ) -> str:
         """Enregistre la facture corrigée, ses problèmes recalculés, l'historique champ par
         champ et la décision, et renvoie le statut final. Une approbation malgré des erreurs
@@ -864,14 +874,19 @@ class Store:
         entre-temps par quelqu'un d'autre lève `DocumentLocked`. Toute correction efface les
         approbations déjà données (on approuve ce qu'on a vu). Avec un signe de fraude, présent
         ou passé, il faut deux approbateurs distincts, dont un qui n'a pas corrigé l'identité du
-        fournisseur ; sinon l'approbation reste en attente de la seconde."""
+        fournisseur ; sinon l'approbation reste en attente de la seconde.
+
+        `expected_version` : la version que le réviseur a vue ; si quelqu'un a révisé la facture
+        depuis, `DocumentChanged` est levée et rien n'est écrit."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute(
-                "SELECT status, flags FROM documents WHERE id = ?", (document_id,)
+                "SELECT status, flags, version FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
             if current is None or current["status"] == "approved":
                 raise DocumentLocked(document_id)
+            if expected_version is not None and current["version"] != expected_version:
+                raise DocumentChanged(document_id)
             stamp = now()
             flags = _parse_flags(current["flags"]) | fraud_flags(issues, corrections)
             if corrections:
@@ -933,7 +948,8 @@ class Store:
                 detail += f" ; erreurs restantes : {codes} ; raison : {override_reason}"
             db.execute(
                 "UPDATE documents SET status = ?, reviewed_by = ?, vendor_key = ?,"
-                " number_key = ?, flags = ?, updated_at = ? WHERE id = ?",
+                " number_key = ?, flags = ?, updated_at = ?, version = version + 1"
+                " WHERE id = ? AND version = ?",
                 (
                     status,
                     reviewer,
@@ -942,6 +958,7 @@ class Store:
                     _flags_text(flags),
                     stamp,
                     document_id,
+                    current["version"],
                 ),
             )
             self._event(db, document_id, action, detail)
@@ -1137,4 +1154,5 @@ def _row(row: sqlite3.Row) -> DocumentRow:
         reviewed_by=row["reviewed_by"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        version=row["version"],
     )

@@ -49,7 +49,7 @@ from invoice_ai.api.auth import (
 from invoice_ai.domain.approval import approvals_needed
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, validate
-from invoice_ai.storage.db import DocumentLocked, DocumentRow, Store, User
+from invoice_ai.storage.db import DocumentChanged, DocumentLocked, DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
 log = logging.getLogger(__name__)
@@ -145,6 +145,8 @@ class ReviewIn(BaseModel):
     values: dict[str, str]
     approve: bool = True
     override_reason: str | None = None
+    version: int | None = None
+    """Version vue à l'ouverture (`GET /api/documents/{id}`) : 409 si la facture a changé depuis."""
 
 
 class FieldError(ValueError):
@@ -294,6 +296,7 @@ def create_app(config: AppConfig) -> FastAPI:
             "status": row.status,
             "error": row.error,
             "reviewed_by": row.reviewed_by,
+            "version": row.version,
             "approvals": store.approvals(row.id),
             "approvals_needed": approvals_needed(store.flags(row.id)),
             "flags": sorted(store.flags(row.id)),
@@ -327,6 +330,7 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User,
         approve: bool,
         override_reason: str | None = None,
+        version: int | None = None,
     ) -> str:
         """Applique les corrections, revalide la facture et enregistre la décision.
 
@@ -378,9 +382,14 @@ def create_app(config: AppConfig) -> FastAPI:
                 reviewer=user.username,
                 approve=approve,
                 override_reason=reason if approve and errors else None,
+                expected_version=version,
             )
         except DocumentLocked as exc:
             raise HTTPException(409, "facture approuvée : elle est verrouillée") from exc
+        except DocumentChanged as exc:
+            raise HTTPException(
+                409, "facture modifiée entre-temps par quelqu'un d'autre : rechargez-la"
+            ) from exc
 
     # --- Connexion -----------------------------------------------------------------------
 
@@ -463,7 +472,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.post("/api/documents/{document_id}/review")
     def api_review(user: CurrentUser, document_id: int, body: ReviewIn) -> dict[str, Any]:
-        review(document_id, body.values, user, body.approve, body.override_reason)
+        review(document_id, body.values, user, body.approve, body.override_reason, body.version)
         return detail(document_or_404(document_id))
 
     @app.get("/api/stats")
@@ -617,8 +626,11 @@ def create_app(config: AppConfig) -> FastAPI:
         approve = form.get("action") == "approve"
         reason = str(form.get("override_reason", "")) or None
         values = {path: str(form.get(path, "")) for path, _, _ in EDITABLE_FIELDS if path in form}
+        seen = str(form.get("version", ""))
         try:
-            review(document_id, values, user, approve, reason)
+            review(
+                document_id, values, user, approve, reason, int(seen) if seen.isdigit() else None
+            )
         except HTTPException as exc:
             query = urlencode({"error": str(exc.detail)})
             return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)

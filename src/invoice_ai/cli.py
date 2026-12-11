@@ -184,6 +184,19 @@ def configure_logging(path: Path) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    """Refuse de démarrer si une autre instance tient déjà ce dossier de données."""
+    from invoice_ai.storage.lock import InstanceLocked, instance_lock
+
+    data = Path(args.data)
+    try:
+        with instance_lock(data):
+            return _serve(args, data)
+    except InstanceLocked as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+
+
+def _serve(args: argparse.Namespace, data: Path) -> int:
     import uvicorn
 
     from invoice_ai.api.app import AppConfig, create_app
@@ -193,7 +206,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
-    data = Path(args.data)
     configure_logging(data / "invoice-ai.log")
     store = Store(data / "invoice-ai.sqlite3")
     client = OllamaClient()
