@@ -1,0 +1,33 @@
+# Installation chez le client : `docker compose up -d`, puis une fois
+# `docker compose exec ollama ollama pull qwen2.5:7b` (le service démarre sans modèle,
+# en mode dégradé : /health répond 503 « modèle absent » tant que le modèle manque).
+services:
+  app:
+    build: .
+    image: invoice-ai:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - invoice-data:/data
+    environment:
+      INVOICE_AI_OLLAMA_URL: http://ollama:11434
+      INVOICE_AI_MODEL: ${INVOICE_AI_MODEL:-qwen2.5:7b}
+    depends_on:
+      - ollama
+
+  ollama:
+    image: ollama/ollama:0.40.22
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    # Carte graphique NVIDIA : décommenter (NVIDIA Container Toolkit requis).
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - capabilities: [gpu]
+
+volumes:
+  invoice-data:
+  ollama-models:

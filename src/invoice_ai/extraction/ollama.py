@@ -84,6 +84,17 @@ class OllamaClient:
             raise OllamaError("réponse d'Ollama sans texte")
         return content
 
+    def status(self) -> str:
+        """« ok », ou la raison pour laquelle le modèle ne peut pas servir."""
+        try:
+            response = httpx.get(f"{self.base_url}/api/tags", timeout=3)
+            if response.status_code != 200:
+                return f"Ollama répond {response.status_code} à {self.base_url}"
+            names = {m["name"] for m in response.json().get("models", [])}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return f"Ollama injoignable à {self.base_url}"
+        return "ok" if self.model in names else f"modèle absent : ollama pull {self.model}"
+
     def is_available(self) -> bool:
         try:
             response = httpx.get(f"{self.base_url}/api/tags", timeout=3)

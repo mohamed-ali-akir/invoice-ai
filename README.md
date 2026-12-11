@@ -86,7 +86,23 @@ l'historique.
 | API et pages | FastAPI, Jinja2 |
 | Qualité | pytest, mypy strict, ruff, import-linter, GitHub Actions |
 
-## Démarrer
+## Installation chez le client (Docker)
+
+```bash
+docker compose up -d                                   # application + Ollama, volumes persistants
+docker compose exec ollama ollama pull qwen2.5:7b      # une fois : le modèle (environ 5 Go)
+docker compose exec app invoice-ai user add alice --role approver --data /data   # premier compte
+```
+
+L'interface répond sur `http://127.0.0.1:8000` (port publié sur la machine seulement).
+L'application tourne sans privilèges (utilisateur `invoice`, uid 10001), redémarre seule
+(`restart: unless-stopped`) et garde la base et les fichiers dans le volume `invoice-data`.
+Au démarrage, elle vérifie Tesseract, ses langues, les droits d'écriture et le disque :
+un point bloquant arrête le service avec un message clair (`invoice-ai doctor` pour le revoir).
+Sans modèle, elle démarre en mode dégradé : `/health` répond 503 avec
+« modèle absent : ollama pull qwen2.5:7b ». Preuve : jobs `image` et `compose` de la CI.
+
+## Démarrer (développement)
 
 Prérequis : Python 3.12, [Tesseract](https://github.com/tesseract-ocr/tesseract) et
 [Ollama](https://ollama.com).

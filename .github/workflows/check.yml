@@ -22,3 +22,43 @@ jobs:
         run: python scripts/check.py
       - name: Audit des dépendances verrouillées (pip-audit)
         run: python -m pip_audit -r requirements.lock --strict
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Construction de l'image
+        run: docker build -t invoice-ai:ci .
+      - name: L'application ne tourne pas en root
+        run: |
+          user=$(docker run --rm --entrypoint id invoice-ai:ci -u)
+          echo "uid=$user"
+          test "$user" != "0"
+      - name: Tesseract et ses langues présents dans l'image
+        run: docker run --rm --entrypoint tesseract invoice-ai:ci --list-langs | grep -x fra
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: docker compose up (sans modèle)
+        run: docker compose up -d --build
+      - name: /health répond 503 « modèle absent »
+        run: |
+          # Ollama met quelques secondes à répondre : on attend « modèle absent ».
+          for i in $(seq 1 60); do
+            code=$(curl -s -o health.json -w '%{http_code}' http://127.0.0.1:8000/health || true)
+            grep -q "modèle absent" health.json 2>/dev/null && break
+            sleep 3
+          done
+          cat health.json; echo
+          test "$code" = "503"
+          grep -q "modèle absent" health.json
+      - name: Message clair au démarrage dans les journaux
+        run: docker compose logs app | tee app.log && grep -qE "attention.*(ollama|modele)" app.log
+      - name: Journaux en cas d'échec
+        if: failure()
+        run: docker compose logs
+      - name: Arrêt
+        if: always()
+        run: docker compose down -v
