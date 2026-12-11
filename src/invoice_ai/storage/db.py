@@ -1034,6 +1034,67 @@ class Store:
             rows = db.execute(query + " ORDER BY d.id").fetchall()
         return [(row["id"], Invoice.model_validate_json(row["invoice_json"])) for row in rows]
 
+    # --- Rétention (RGPD) ------------------------------------------------------------------
+
+    def work_purge_candidates(self, cutoff: str) -> list[int]:
+        """Documents traités (approuvés ou en échec) dont la dernière modification précède
+        `cutoff` et qui gardent encore des données de travail."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT d.id FROM documents d LEFT JOIN extractions e ON e.document_id = d.id"
+                " WHERE d.status IN ('approved', 'failed') AND d.updated_at < ? AND d.path != ''"
+                " AND (e.ocr_text != '' OR d.error IS NOT NULL) ORDER BY d.id",
+                (cutoff,),
+            )
+            return [r["id"] for r in rows]
+
+    def legal_purge_candidates(self, cutoff: str) -> list[int]:
+        """Documents reçus avant `cutoff` et pas encore effacés."""
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id FROM documents WHERE created_at < ? AND path != '' ORDER BY id",
+                (cutoff,),
+            )
+            return [r["id"] for r in rows]
+
+    def is_exported(self, document_id: int) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM exports WHERE document_id = ? LIMIT 1", (document_id,)
+            ).fetchone()
+            return row is not None
+
+    def wipe_work_data(self, document_id: int) -> None:
+        """Efface le texte OCR, la sortie brute du modèle, les boîtes des mots, les pages et le
+        message d'erreur ; garde la facture structurée, ses problèmes et ses corrections."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE extractions SET raw_json = '{}', evidence_json = '{}', ocr_text = '',"
+                " pages_json = '[]' WHERE document_id = ?",
+                (document_id,),
+            )
+            db.execute("UPDATE documents SET error = NULL WHERE id = ?", (document_id,))
+            self._event(db, document_id, "work_data_purged", "données de travail effacées")
+
+    def erase(self, document_id: int, detail: str) -> str:
+        """Efface l'extraction et ce qui identifie le document ; renvoie le chemin du fichier, à
+        supprimer par l'appelant. L'empreinte est libérée : le même fichier peut être redéposé.
+        Restent la ligne du document (numéro, dates, statut) et le journal chaîné."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT path FROM documents WHERE id = ?", (document_id,)).fetchone()
+            if row is None:
+                raise KeyError(document_id)
+            db.execute("DELETE FROM extractions WHERE document_id = ?", (document_id,))
+            db.execute(
+                "UPDATE documents SET filename = '(effacé)', path = '', sha256 = ?, error = NULL,"
+                " vendor_key = NULL, number_key = NULL, updated_at = ? WHERE id = ?",
+                (f"effacé-{document_id}", now(), document_id),
+            )
+            self._event(db, document_id, "erased", detail)
+            return str(row["path"])
+
     def record_export(self, document_ids: list[int], fmt: str) -> int:
         """Réserve un numéro d'écriture par facture, à la suite des exports précédents, et
         journalise l'export. Renvoie le premier numéro. Refuse une facture qui n'est plus

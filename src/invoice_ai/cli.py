@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import sys
 from collections import Counter
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -203,6 +203,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
     from invoice_ai.extraction.extractor import LlmExtractor
     from invoice_ai.extraction.ollama import OllamaClient
     from invoice_ai.ocr.loader import load_document_with_images
+    from invoice_ai.retention import RetentionPolicy
     from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
@@ -232,6 +233,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         model_available=client.is_available,
         metrics_token=os.environ.get("INVOICE_AI_METRICS_TOKEN") or None,
         alert_webhook=os.environ.get("INVOICE_AI_ALERT_WEBHOOK") or None,
+        retention=RetentionPolicy(work_days=args.work_retention_days),
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")
@@ -361,6 +363,36 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def cmd_purge(args: argparse.Namespace) -> int:
+    from invoice_ai.retention import RetentionPolicy, purge
+    from invoice_ai.storage.db import Store
+
+    data = Path(args.data)
+    store = Store(data / "invoice-ai.sqlite3")
+    policy = RetentionPolicy(work_days=args.work_retention_days)
+    report = purge(store, data / "files", policy, datetime.now(UTC))
+    print(
+        f"purge : données de travail effacées pour {len(report.work)} document(s), "
+        f"{len(report.erased)} pièce(s) échue(s) effacée(s)"
+    )
+    return 0
+
+
+def cmd_erase(args: argparse.Namespace) -> int:
+    from invoice_ai.retention import ErasureRefused, erase_on_request
+    from invoice_ai.storage.db import Store
+
+    data = Path(args.data)
+    store = Store(data / "invoice-ai.sqlite3")
+    try:
+        erase_on_request(store, data / "files", args.document, reason=args.motif, by=args.par)
+    except ErasureRefused as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+    print(f"document {args.document} supprimé ; la suppression est au journal")
+    return 0
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
     """Base et fichiers d'une sauvegarde remis en place, puis base migrée et journal vérifié. Une
     base présente n'est remplacée qu'avec `--replace`, après avoir été mise de côté. Le service
@@ -450,6 +482,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--data", default="data/app", help="dossier de la base et des fichiers")
     serve.add_argument("--workers", type=int, default=1, help="travailleurs de file")
     serve.add_argument(
+        "--work-retention-days",
+        type=int,
+        default=90,
+        help="jours avant la purge du texte OCR et des images (RGPD)",
+    )
+    serve.add_argument(
         "--allowed-host",
         action="append",
         default=[],
@@ -491,6 +529,18 @@ def build_parser() -> argparse.ArgumentParser:
             )
         action.add_argument("--data", default="data/app", help="dossier de la base")
         action.set_defaults(func=cmd_user)
+
+    purge_cmd = sub.add_parser("purge", help="appliquer la durée de rétention maintenant (RGPD)")
+    purge_cmd.add_argument("--data", default="data/app")
+    purge_cmd.add_argument("--work-retention-days", type=int, default=90)
+    purge_cmd.set_defaults(func=cmd_purge)
+
+    erase = sub.add_parser("erase", help="supprimer un document sur demande (RGPD)")
+    erase.add_argument("document", type=int)
+    erase.add_argument("--motif", required=True)
+    erase.add_argument("--par", required=True, help="qui demande ou exécute la suppression")
+    erase.add_argument("--data", default="data/app")
+    erase.set_defaults(func=cmd_erase)
 
     restore = sub.add_parser("restore", help="restaurer une sauvegarde de `backup`")
     restore.add_argument("--from", dest="source", required=True, help="dossier de la sauvegarde")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -85,7 +86,12 @@ class Worker:
                     model=self.model,
                 )
         except Exception as exc:  # un bug ne doit pas tuer le travailleur ni bloquer la file
-            log.exception("document %s : erreur inattendue", document_id)
+            # Journal : type et pile d'appels seulement ; le message d'une exception peut
+            # recopier des valeurs de la facture. La base le garde, purgé avec le travail.
+            stack = "".join(traceback.format_tb(exc.__traceback__))
+            log.error(
+                "document %s : erreur inattendue %s\n%s", document_id, type(exc).__name__, stack
+            )
             self.store.mark_failed(document_id, f"erreur inattendue : {exc!r}")
             return True
         log.info("document %s : %s", document_id, status)
