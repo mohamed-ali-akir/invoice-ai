@@ -16,6 +16,7 @@ from invoice_ai.cli import main
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.models import RawInvoice
 from invoice_ai.ocr.loader import load_document_with_images
+from invoice_ai.storage import db as db_module
 from invoice_ai.storage.db import MIGRATIONS, Store
 from invoice_ai.synth.model import SynthInvoice
 from invoice_ai.synth.raw import oracle_raw
@@ -25,18 +26,22 @@ from tests.test_storage import save, upload
 
 
 @pytest.mark.grille("D2", "sauvegarde_avant_migration")
-def test_database_is_saved_before_a_migration(tmp_path: Path) -> None:
+def test_database_is_saved_before_a_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Base créée par la version précédente du logiciel (sans la dernière migration).
+    monkeypatch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:-1])
     store = Store(tmp_path / "invoice-ai.sqlite3")
-    doc_id = upload(tmp_path, store, b"x")
-    save(store, doc_id, "Durand SAS", "F-1", "needs_review")
+    old = sqlite3.connect(store.path)
+    old.execute(
+        "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at)"
+        " VALUES ('a.pdf', 'a.pdf', 'x', 'queued', '2026-01-01', '2026-01-01')"
+    )
+    old.commit()
+    old.close()
+    Store(store.path)
     assert not (tmp_path / "sauvegardes-migration").exists(), "base à jour : aucune copie"
-    db = sqlite3.connect(store.path)
-    db.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 1}")
-    db.execute("DROP TRIGGER exports_no_update")
-    db.execute("DROP TRIGGER exports_no_delete")
-    db.execute("DROP TABLE exports")
-    db.commit()
-    db.close()
+    monkeypatch.undo()
 
     Store(store.path)
     (copy,) = (tmp_path / "sauvegardes-migration").iterdir()

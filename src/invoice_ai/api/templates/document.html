@@ -50,6 +50,7 @@
     </div>
     {% endif %}
     <form class="card" method="post" action="/documents/{{ doc.id }}/review">
+      <input type="hidden" name="version" value="{{ doc.version }}">
       {% for f in fields %}
       <div class="field{% if f.flagged %} flagged{% endif %}" data-field="{{ f.path }}">
         <label for="{{ f.path }}">
