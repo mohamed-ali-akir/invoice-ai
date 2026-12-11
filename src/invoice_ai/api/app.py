@@ -15,9 +15,10 @@ from __future__ import annotations
 import logging
 import sqlite3
 import tempfile
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -184,15 +185,10 @@ def create_app(config: AppConfig) -> FastAPI:
         requeued = config.store.requeue_stale()
         if requeued:
             log.info("%s document(s) interrompu(s) remis en file", requeued)
+        # Copie de tous les réglages (plafond d'approbation automatique compris) ; seul le signal
+        # d'arrêt est propre à chaque travailleur.
         workers = [
-            Worker(
-                store=config.worker.store,
-                loader=config.worker.loader,
-                extractor=config.worker.extractor,
-                model=config.worker.model,
-                today=config.worker.today,
-            )
-            for _ in range(config.background_workers)
+            replace(config.worker, stop=threading.Event()) for _ in range(config.background_workers)
         ]
         for worker in workers:
             worker.start()

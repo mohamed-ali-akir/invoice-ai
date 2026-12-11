@@ -120,6 +120,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     """,
     lambda db: _backfill_flags(db),
     lambda db: _create_audit_log(db),
+    lambda db: _chain_approvals(db),
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
@@ -187,6 +188,33 @@ def _create_audit_log(db: sqlite3.Connection) -> None:
             (payload, prev, digest),
         )
         prev = digest
+
+
+APPROVAL_COLUMNS = "id, document_id, username, at"
+
+
+def _approval_data(row: sqlite3.Row | tuple[Any, ...]) -> dict[str, Any]:
+    _, _, username, at = row
+    return {"username": username, "at": at}
+
+
+EXPECTED_TRIGGERS = frozenset(
+    {f"{table}_no_{verb}" for table in APPEND_ONLY for verb in ("update", "delete")}
+    | {"approvals_no_update"}
+)
+
+
+def _chain_approvals(db: sqlite3.Connection) -> None:
+    """Migration 6 : les approbations en cours entrent dans la chaîne, et une approbation ne se
+    modifie plus. Elle s'efface encore (une correction les remet à zéro), mais l'effacement est
+    journalisé : `audit verify` rejoue le journal et compare le résultat à la table."""
+    db.execute(
+        "CREATE TRIGGER approvals_no_update BEFORE UPDATE ON approvals"
+        " BEGIN SELECT RAISE(ABORT, 'approvals : modification interdite'); END"
+    )
+    db.create_function("audit_hash", 2, audit_hash, deterministic=True)
+    for row in db.execute(f"SELECT {APPROVAL_COLUMNS} FROM approvals ORDER BY id").fetchall():
+        Store._audit(db, "approvals", row[0], row[1], _approval_data(row))
 
 
 @dataclass(frozen=True)
@@ -373,12 +401,15 @@ def _evidence_json(evidence: dict[str, FieldEvidence], document: OcrDocument) ->
 
 
 class Store:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, migrate: bool = True) -> None:
+        """`migrate=False` ouvre la base telle quelle : la vérification du journal ne doit pas
+        réécrire ce qu'elle vérifie."""
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
-        self._migrate()
+        if migrate:
+            self._migrate()
 
     def _migrate(self) -> None:
         """Applique les migrations manquantes. La version est relue sous verrou d'écriture : deux
@@ -838,8 +869,10 @@ class Store:
                     "INSERT INTO approvals (document_id, username, at) VALUES (?, ?, ?)",
                     (document_id, reviewer, stamp),
                 )
-                data = {"username": reviewer, "at": stamp}
-                self._audit(db, "approvals", cursor.lastrowid, document_id, data)
+                approval = (cursor.lastrowid, document_id, reviewer, stamp)
+                self._audit(
+                    db, "approvals", cursor.lastrowid, document_id, _approval_data(approval)
+                )
                 approvers = _approvers(db, document_id)
                 editors = {
                     r["reviewer"]
@@ -936,10 +969,25 @@ class Store:
         )
 
     def verify_audit_log(self) -> AuditReport:
-        """Recalcule la chaîne et la confronte aux tables `events` et `corrections`."""
+        """Recalcule la chaîne et la confronte aux tables `events`, `corrections` et
+        `approvals` ; contrôle la version du schéma et la présence des déclencheurs."""
         problems: list[str] = []
         logged: dict[tuple[str, int], str] = {}
+        approvals: dict[int, str] = {}
         with self.connect() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version != len(MIGRATIONS):
+                problems.append(
+                    f"schéma en version {version} au lieu de {len(MIGRATIONS)} : base rétrogradée"
+                    " ou non migrée, journal non vérifiable"
+                )
+                return AuditReport(entries=0, head="", problems=tuple(problems))
+            triggers = {
+                r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            }
+            problems += [
+                f"déclencheur {name} absent" for name in sorted(EXPECTED_TRIGGERS - triggers)
+            ]
             rows = db.execute("SELECT id, payload, prev_hash, hash FROM audit_log ORDER BY id")
             expected_prev = ""
             for entry in rows.fetchall():
@@ -950,10 +998,26 @@ class Store:
                         f"chaîne rompue à l'entrée {entry['id']} : entrée supprimée ou insérée"
                     )
                 expected_prev = entry["hash"]
-                content = json.loads(entry["payload"])
-                if content["table"] in ("events", "corrections"):
-                    logged[(content["table"], content["row"])] = entry["payload"]
+                try:
+                    content = json.loads(entry["payload"])
+                    table = content["table"]
+                except (ValueError, TypeError, KeyError):
+                    problems.append(f"entrée {entry['id']} illisible")
+                    continue
+                if table in ("events", "corrections"):
+                    logged[(table, content["row"])] = entry["payload"]
+                elif table == "approvals" and content.get("row") is not None:
+                    approvals[content["row"]] = entry["payload"]
+                elif table == "approvals" and "reset" in content:
+                    for row_id, payload in list(approvals.items()):
+                        if json.loads(payload)["document_id"] == content["document_id"]:
+                            del approvals[row_id]
             head = expected_prev
+            for row in db.execute(f"SELECT {APPROVAL_COLUMNS} FROM approvals").fetchall():
+                expected = _audit_payload("approvals", row[0], row[1], _approval_data(row))
+                if approvals.pop(row[0], None) != expected:
+                    problems.append(f"approvals {row[0]} absente du journal : approbation forgée")
+            problems += [f"approvals {row} effacée hors journal" for row in approvals]
             for table, columns, to_data in (
                 ("events", EVENT_COLUMNS, _event_data),
                 ("corrections", CORRECTION_COLUMNS, _correction_data),

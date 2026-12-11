@@ -277,7 +277,13 @@ def cmd_user(args: argparse.Namespace) -> int:
 def cmd_audit_verify(args: argparse.Namespace) -> int:
     """Recalcule la chaîne du journal. Noter l'empreinte de tête hors de la machine (cahier,
     courriel) permet aussi de détecter une troncature : une chaîne raccourcie reste cohérente."""
-    report = _store(args).verify_audit_log()
+    from invoice_ai.storage.db import Store
+
+    path = Path(args.data) / "invoice-ai.sqlite3"
+    if not path.is_file():
+        print(f"refusé : {path} introuvable", file=sys.stderr)
+        return 1
+    report = Store(path, migrate=False).verify_audit_log()
     for problem in report.problems:
         print(f"ALTÉRATION : {problem}")
     state = "intègre" if report.ok else "ALTÉRÉ"
