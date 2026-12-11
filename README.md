@@ -194,6 +194,25 @@ Choix détaillés et alternatives écartées : [SPEC.md](SPEC.md) (décisions) e
   même traités en parallèle (contrôle refait dans une transaction `BEGIN IMMEDIATE`). Un
   approbateur peut passer outre en donnant une raison.
 
+## Affirmations et preuves
+
+Chaque sujet, ce que le logiciel fait ou ne fait pas, et comment c'est prouvé : un **test**
+automatique (lancé par `scripts/check.py` et la CI), une mesure sur des **factures synthétiques**,
+ou sur des factures **réelles** (aucune à ce jour).
+
+| Sujet | Affirmation | Preuve |
+|---|---|---|
+| Factur-X | Pas de lecture Factur-X, UBL ni CII : un fichier `.xml` déposé est refusé (415). | test `tests/test_readme_claims.py::test_factur_x_xml_is_refused_at_upload` |
+| OCR | Un PDF numérique est lu par sa couche texte, un scan par Tesseract, mot par mot avec position et confiance ; un autre format est refusé. | test `tests/test_ocr.py` (`test_text_layer_is_read_from_the_pdf`, `test_scan_is_read_by_ocr`, `test_unsupported_format_is_rejected`) |
+| Extraction | Le LLM répond dans un schéma JSON imposé, validé par Pydantic ; un document trop long pour la fenêtre du modèle est refusé, pas tronqué. | test `tests/test_extraction.py` ; exactitude mesurée sur factures synthétiques (Résultats) |
+| Règles | HT + TVA = TTC, somme des lignes, clés du n° de TVA et de l'IBAN, dates, doublons ; une valeur absente du document (non ancrée) part en révision. | test `tests/test_rules.py`, `tests/test_grounding.py`, `tests/test_pipeline.py` |
+| Fraude | Texte caché écarté et signalé ; IBAN nouveau ou changé, ou relu différent sur l'image, signalé ; double approbation sur tout signe de fraude. | test `tests/test_ocr_security.py`, `tests/test_approval.py`, `tests/test_sondes_juge.py` |
+| Export | Pas d'export comptable (ni CSV, ni FEC) : aucune commande `export`. | test `tests/test_readme_claims.py::test_there_is_no_export_or_mailbox_command` |
+| Réception | Dépôt manuel seulement (formulaire et API) : ni dossier surveillé, ni boîte IMAP. | test `tests/test_readme_claims.py::test_there_is_no_export_or_mailbox_command`, inventaire des routes `tests/test_routes.py` |
+| Sécurité | Toute route exige une session, sauf `/login` et `/health` ; `/metrics` exige un jeton ; écritures d'une autre origine refusées ; journal d'audit chaîné vérifiable par `invoice-ai audit verify`. | test `tests/test_routes.py`, `tests/test_api.py`, `tests/test_audit_log.py` |
+| Données personnelles | Une erreur du modèle ne recopie pas la valeur lue (IBAN, nom) dans le journal ; `/health` et `/metrics` ne renvoient aucune donnée de facture. Pas encore de durée de conservation ni de purge, ni de registre RGPD. | test `tests/test_sondes_juge.py::test_s4_llm_validation_error_does_not_log_invoice_values`, `tests/test_routes.py::test_metrics_need_the_configured_bearer_token` |
+| Mesures | Erreurs silencieuses, rappel des anomalies et exactitude par champ mesurés une fois, sans réglage ensuite ; aucune mesure sur factures réelles. | factures synthétiques : `reports/eval-4-heldout-qwen2.5-7b.md`, `reports/eval-3-ood-qwen2.5-7b.md` |
+
 ## Limites connues
 
 - Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : pas de lecture Factur-X /
