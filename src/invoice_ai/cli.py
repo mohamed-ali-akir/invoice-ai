@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from invoice_ai.doctor import Environment
     from invoice_ai.storage.db import Store
 
 
@@ -276,6 +277,21 @@ def cmd_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def doctor_environment(args: argparse.Namespace) -> Environment:
+    from invoice_ai.doctor import system_environment
+
+    return system_environment(Path(args.data))
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from invoice_ai.doctor import describe, run_doctor
+
+    report = run_doctor(doctor_environment(args))
+    for line in describe(report):
+        print(line)
+    return 0 if report.ok else 1
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     """Seules les factures approuvées sortent, et une seule fois sauf `--again`. Le texte est
     entièrement calculé avant de réserver les numéros : une facture fausse n'en consomme pas."""
@@ -436,6 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--data", default="data/app")
     backup.add_argument("--out", default="backups", help="dossier des sauvegardes")
     backup.set_defaults(func=cmd_backup)
+
+    doctor = sub.add_parser(
+        "doctor", help="diagnostiquer l'installation (code 1 si un point bloque)"
+    )
+    doctor.add_argument("--data", default="data/app")
+    doctor.set_defaults(func=cmd_doctor)
 
     export = sub.add_parser("export", help="exporter les factures approuvées (FEC ou CSV)")
     export_sub = export.add_subparsers(dest="export_format", required=True)
