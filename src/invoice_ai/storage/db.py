@@ -428,9 +428,23 @@ class Store:
         if migrate:
             self._migrate()
 
+    def _save_before_migration(self) -> None:
+        """Copie de la base avant toute migration d'une base existante (`sauvegardes-migration/`
+        à côté de la base) : une migration ratée ou une version boguée se défait en la
+        restaurant. Une base neuve (version 0) n'a rien à sauvegarder."""
+        with self.connect() as db:
+            version = int(db.execute("PRAGMA user_version").fetchone()[0])
+        if version == 0 or version >= len(MIGRATIONS):
+            return
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        self.backup(
+            self.path.parent / "sauvegardes-migration" / f"avant-v{version}-{stamp}.sqlite3"
+        )
+
     def _migrate(self) -> None:
         """Applique les migrations manquantes. La version est relue sous verrou d'écriture : deux
         processus qui démarrent ensemble n'appliquent pas deux fois la même migration."""
+        self._save_before_migration()
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
             for version, script in enumerate(MIGRATIONS, start=1):

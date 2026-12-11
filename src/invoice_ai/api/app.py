@@ -94,6 +94,8 @@ class AppConfig:
     """Fichier de la clé de session ; par défaut `session.key` à côté de la base."""
     model_available: Callable[[], bool] | None = None
     """Sonde du modèle pour `/health` (Ollama joignable et modèle présent)."""
+    shutdown_timeout: float = 120.0
+    """Secondes laissées au document en cours à l'arrêt du service."""
     metrics_token: str | None = None
     """Jeton porteur de `/metrics` ; sans jeton, la route reste fermée (403)."""
 
@@ -193,11 +195,15 @@ def create_app(config: AppConfig) -> FastAPI:
         workers = [
             replace(config.worker, stop=threading.Event()) for _ in range(config.background_workers)
         ]
-        for worker in workers:
-            worker.start()
+        threads = [worker.start() for worker in workers]
         yield
+        # Arrêt progressif : plus de nouveau document, celui en cours se termine.
         for worker in workers:
             worker.stop.set()
+        for thread in threads:
+            thread.join(timeout=config.shutdown_timeout)
+            if thread.is_alive():
+                log.warning("arrêt : un document est encore en cours, il sera repris au démarrage")
 
     app = FastAPI(
         title="invoice-ai", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None

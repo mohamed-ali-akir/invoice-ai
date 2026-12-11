@@ -348,6 +348,37 @@ def cmd_audit_verify(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Base et fichiers d'une sauvegarde remis en place, puis base migrée et journal vérifié. Une
+    base présente n'est remplacée qu'avec `--replace`, après avoir été mise de côté. Le service
+    doit être arrêté pendant la restauration."""
+    from invoice_ai.storage.db import Store
+
+    source, data = Path(args.source), Path(args.data)
+    saved = source / "invoice-ai.sqlite3"
+    if not saved.is_file():
+        print(f"refusé : pas de base dans {source}", file=sys.stderr)
+        return 1
+    target = data / "invoice-ai.sqlite3"
+    if target.exists():
+        if not args.replace:
+            print(f"refusé : {target} existe (--replace pour la remplacer)", file=sys.stderr)
+            return 1
+        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        Store(target, migrate=False).backup(data / "avant-restauration" / f"{stamp}.sqlite3")
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{target}{suffix}").unlink(missing_ok=True)
+    Store(saved, migrate=False).backup(target)
+    if (source / "files").is_dir():
+        shutil.copytree(source / "files", data / "files", dirs_exist_ok=True)
+    report = Store(target).verify_audit_log()
+    state = "intègre" if report.ok else "ALTÉRÉ"
+    print(f"restauré depuis {source} : journal {state} ({report.entries} entrées)")
+    for problem in report.problems:
+        print(f"ALTÉRATION : {problem}")
+    return 0 if report.ok else 1
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     """Base (copie cohérente) et fichiers déposés. La clé de session n'est pas copiée : une
     sauvegarde volée ne permet pas d'ouvrir une session ; après restauration, il suffit de se
@@ -447,6 +478,14 @@ def build_parser() -> argparse.ArgumentParser:
             )
         action.add_argument("--data", default="data/app", help="dossier de la base")
         action.set_defaults(func=cmd_user)
+
+    restore = sub.add_parser("restore", help="restaurer une sauvegarde de `backup`")
+    restore.add_argument("--from", dest="source", required=True, help="dossier de la sauvegarde")
+    restore.add_argument("--data", default="data/app")
+    restore.add_argument(
+        "--replace", action="store_true", help="remplacer la base présente (mise de côté avant)"
+    )
+    restore.set_defaults(func=cmd_restore)
 
     backup = sub.add_parser("backup", help="sauvegarder la base et les fichiers déposés")
     backup.add_argument("--data", default="data/app")
