@@ -219,6 +219,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         secure_cookies=args.secure_cookies,
         model_available=client.is_available,
         metrics_token=os.environ.get("INVOICE_AI_METRICS_TOKEN") or None,
+        alert_webhook=os.environ.get("INVOICE_AI_ALERT_WEBHOOK") or None,
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")

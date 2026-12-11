@@ -124,8 +124,9 @@ Comptes, sauvegarde et supervision :
 .venv/Scripts/invoice-ai audit verify --data data/app          # journal chaîné : 0 si intègre, 1 si altéré
 .venv/Scripts/invoice-ai doctor --data data/app                # Tesseract, modèles OCR, Ollama, modèle, droits, disque, horloge ; 1 si un point bloque
 .venv/Scripts/invoice-ai export fec --out exports/fec-2026-12.txt --data data/app    # FEC des factures approuvées, jamais deux fois sans --again
-curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible
+curl http://localhost:8000/health                              # 200, ou 503 si base ou modèle indisponible ; réponse gardée 5 s
 curl -H "Authorization: Bearer $INVOICE_AI_METRICS_TOKEN" http://localhost:8000/metrics  # Prometheus ; 403 si le serveur a démarré sans INVOICE_AI_METRICS_TOKEN
+# INVOICE_AI_ALERT_WEBHOOK=https://... au démarrage de serve : alerte JSON (file > 50, modèle indisponible) une fois par incident, puis « retabli »
 ```
 
 La sauvegarde copie la base et les fichiers, pas la clé de session (`data/app/session.key`) :
