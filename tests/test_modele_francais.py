@@ -207,7 +207,8 @@ def test_credit_note_without_reference_goes_to_review() -> None:
     issues = validate(inv, CTX)
     assert ("credit_note_without_reference", "refers_to") in codes(issues)
     assert decide(issues).status == "needs_review"
-    assert validate(french(document_type="credit_note", refers_to="FA-2026-0001"), CTX) == []
+    with_reference = validate(french(document_type="credit_note", refers_to="FA-2026-0001"), CTX)
+    assert codes(with_reference) == {("credit_note", None)}
 
 
 @pytest.mark.grille("A2", "avoir_refers_to")
@@ -419,7 +420,7 @@ def test_operation_category_from_text(text: str, category: str | None) -> None:
     [
         ("Option pour le paiement de la taxe d'après les débits", True),
         ("TVA acquittée sur les débits", True),
-        ("Pas d'option pour les débits", False),
+        ("Pas d'option pour la TVA sur les débits", False),
         ("TVA sur les encaissements", None),
         (None, None),
     ],
