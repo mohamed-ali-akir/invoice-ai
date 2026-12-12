@@ -27,7 +27,6 @@ from pypdf.errors import PyPdfError
 from pypdf.generic import ArrayObject, DictionaryObject, StreamObject
 
 from invoice_ai.domain.models import (
-    DocumentType,
     Invoice,
     LineItem,
     Party,
@@ -37,6 +36,7 @@ from invoice_ai.domain.models import (
     RawVatLine,
     VatLine,
 )
+from invoice_ai.domain.structured import DOCUMENT_TYPES
 
 XML_MAX_BYTES = 2 * 1024 * 1024
 """Une facture EN 16931 de mille lignes tient dans moins de 2 Mo."""
@@ -229,6 +229,8 @@ def _str(value: Any) -> str | None:
     return text or None
 
 
+REVERSE_CHARGE_CATEGORIES = frozenset({"AE", "K"})
+"""Autoliquidation (AE) et livraison intracommunautaire (K) : l'acheteur déclare la TVA."""
 SIREN_SCHEME = "0002"
 SIRET_SCHEME = "0009"
 
@@ -291,6 +293,14 @@ def _raw(bt: dict[str, Any]) -> RawInvoice:
         charges=_str(bt.get("BT-108")),
         prepaid=_str(bt.get("BT-113")),
         amount_due=_str(bt.get("BT-115")),
+        reverse_charge=next(
+            (
+                f"catégorie de TVA {t.get('BT-118')}"
+                for t in taxes
+                if _str(t.get("BT-118")) in REVERSE_CHARGE_CATEGORIES
+            ),
+            None,
+        ),
         delivery_address=_address(
             (bt.get("BG-13") or {}).get("address", bt.get("BG-13"))
             if isinstance(bt.get("BG-13"), dict)
@@ -352,20 +362,6 @@ def _clean(party: RawParty) -> Party:
     )
 
 
-DOCUMENT_TYPES: dict[str, DocumentType] = {
-    "380": "invoice",
-    "384": "invoice",
-    "389": "invoice",
-    "751": "invoice",
-    "381": "credit_note",
-    "261": "credit_note",
-    "396": "credit_note",
-    "532": "credit_note",
-    "386": "prepayment",
-}
-"""UNTDID 1001 : facture, facture rectificative, autofacture ; avoir ; facture d'acompte."""
-
-
 def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
     return Invoice(
         invoice_number=raw.invoice_number,
@@ -379,7 +375,8 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
         tax_amount=_decimal(raw.tax_amount),
         total=_decimal(raw.total),
         purchase_order=raw.purchase_order,
-        document_type=DOCUMENT_TYPES.get(_str(bt.get("BT-3")) or "", "invoice"),
+        document_type=DOCUMENT_TYPES.get(_str(bt.get("BT-3")) or ""),
+        reverse_charge=True if raw.reverse_charge else None,
         refers_to=raw.refers_to,
         vat_breakdown=[
             VatLine(base=_decimal(v.base), rate=_decimal(v.rate), amount=_decimal(v.amount))

@@ -100,6 +100,9 @@ class RawInvoice(_Strict):
     vat_on_debits: str | None = Field(
         None, description="Mention of the option to pay VAT on debits, as written"
     )
+    reverse_charge: str | None = Field(
+        None, description="Reverse charge mention (autoliquidation, art. 283 CGI), as written"
+    )
 
 
 class Party(_Strict):
@@ -160,6 +163,8 @@ class Invoice(_Strict):
     delivery_address: str | None = None
     operation_category: OperationCategory | None = None
     vat_on_debits: bool | None = None
+    reverse_charge: bool | None = None
+    """Autoliquidation : la TVA est due par l'acheteur, pas facturée par le vendeur."""
 
     @property
     def is_credit_note(self) -> bool:

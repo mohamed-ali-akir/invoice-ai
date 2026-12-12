@@ -73,6 +73,7 @@ RULE_CODES = frozenset(
         "unusual_vat_rate",
         "amount_over_threshold",
         "vat_breakdown_mismatch",
+        "reverse_charge",
         "credit_note",
         "credit_note_without_reference",
         "amount_due_mismatch",
@@ -124,7 +125,7 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     """
     if inv.total is None:
         return []
-    tax = inv.tax_amount if inv.tax_amount is not None else Decimal(0)
+    tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or Decimal(0)
     base = inv.subtotal
     source = "HT"
     line_amounts = [line.amount for line in inv.line_items]
@@ -191,7 +192,11 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
 
 
 def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Un seul taux pour toute la facture : sur une facture à plusieurs taux, c'est la ventilation
+    qui est contrôlée, taux par taux."""
     if inv.tax_rate is None or inv.subtotal is None or inv.tax_amount is None:
+        return []
+    if len(inv.vat_breakdown) > 1:
         return []
     expected = (inv.subtotal * inv.tax_rate / 100).quantize(Decimal("0.01"))
     if close(expected, inv.tax_amount):
@@ -469,6 +474,30 @@ def vat_breakdown_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     return issues
 
 
+def breakdown_tax(inv: Invoice) -> Decimal | None:
+    """Somme des TVA par taux, quand la ventilation est complète : elle remplace une ligne
+    « Total TVA » absente."""
+    amounts = [line.amount for line in inv.vat_breakdown]
+    if not amounts or any(a is None for a in amounts):
+        return None
+    return sum((a for a in amounts if a is not None), Decimal(0))
+
+
+def reverse_charge_declared(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Autoliquidation : la TVA n'est pas sur la facture mais reste due ; l'écriture (4452 et
+    445662) et la déclaration se font à la main."""
+    if not inv.reverse_charge:
+        return []
+    return [
+        _issue(
+            "reverse_charge",
+            None,
+            "warning",
+            "autoliquidation : TVA due par l'acheteur, à déclarer (4452 et 445662)",
+        )
+    ]
+
+
 def credit_note_confirmed(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Un avoir inverse l'écriture (la dette devient une créance) : un humain confirme, qu'il soit
     lu dans un XML ou par OCR."""
@@ -659,6 +688,7 @@ RULES: tuple[Rule, ...] = (
     bank_details_known,
     not_near_duplicate,
     vat_breakdown_consistent,
+    reverse_charge_declared,
     credit_note_confirmed,
     credit_note_has_reference,
     amount_due_consistent,

@@ -40,6 +40,8 @@ Rules:
 - document_type = the document title as written (Facture, Avoir, Facture d'acompte, Invoice,
   Credit note). refers_to = the original invoice number a credit note refers to.
 - vat_breakdown: one entry per VAT rate when the invoice shows a VAT summary table.
+- reverse_charge = the reverse charge mention as written (Autoliquidation, art. 283-2 du CGI,
+  Reverse charge), if any.
 - subtotal = the amount before tax (Total HT / Subtotal). tax_amount = the tax amount
   (TVA / VAT / Sales tax). tax_rate = the rate as written (e.g. "20 %").
 - currency = the currency symbol or code as written (e.g. "€", "EUR", "£", "$").

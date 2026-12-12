@@ -7,13 +7,29 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from invoice_ai.domain.models import Invoice, Issue
+from invoice_ai.domain.models import DocumentType, Invoice, Issue
 from invoice_ai.domain.normalize import compact_id, parse_amount
 
 AMOUNT = re.compile(r"(?<![\d/.,])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/])")
 """Un montant écrit avec ses centimes. Une date (14/02/2026), un code postal ou un numéro n'en sont
 pas : sans cette exigence, « 75002 Paris » couvrait un total falsifié de 75 002,00."""
-CREDIT_NOTE_CODES = frozenset({"381", "396", "532"})
+DOCUMENT_TYPES: dict[str, DocumentType] = {
+    "380": "invoice",
+    "384": "invoice",
+    "389": "invoice",
+    "751": "invoice",
+    "381": "credit_note",
+    "261": "credit_note",
+    "262": "credit_note",
+    "396": "credit_note",
+    "502": "credit_note",
+    "503": "credit_note",
+    "532": "credit_note",
+    "386": "prepayment",
+    "500": "prepayment",
+}
+"""UNTDID 1001 et liste de la réforme française : facture, facture rectificative, autofacture ;
+avoir, avoir de remise globale, avoir d'acompte ; facture et autofacture d'acompte."""
 
 
 def visible_amounts(text: str) -> set[Decimal]:
@@ -96,14 +112,15 @@ def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
 
 
 def document_type_issues(type_code: str | None) -> list[Issue]:
-    """Un avoir lu comme une facture inverserait l'écriture : un humain confirme."""
-    if type_code in CREDIT_NOTE_CODES:
-        return [
-            Issue(
-                code="credit_note",
-                field=None,
-                severity="warning",
-                message=f"avoir (type {type_code}) : montant à déduire, à confirmer",
-            )
-        ]
-    return []
+    """Un code de type inconnu n'est pas traité en silence comme une facture : un humain dit ce
+    qu'est le document (pro forma, avoir d'un type rare…)."""
+    if type_code in DOCUMENT_TYPES:
+        return []
+    return [
+        Issue(
+            code="unknown_document_type",
+            field=None,
+            severity="warning",
+            message=f"type de document {type_code or 'absent'} inconnu : à préciser",
+        )
+    ]

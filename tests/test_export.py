@@ -102,7 +102,7 @@ def test_entries_balance_on_a_generated_batch() -> None:
     with pytest.raises(ExportError, match="déséquilibrée"):
         purchase_entries(1, invoice(total="121.00"), settings, 1, VALID)
     with pytest.raises(ExportError, match="montant manquant"):
-        purchase_entries(1, Invoice(invoice_number="F-9", total=Decimal(1)), settings, 1, VALID)
+        purchase_entries(1, Invoice(invoice_number="F-9", subtotal=Decimal(1)), settings, 1, VALID)
     with pytest.raises(ExportError, match="devise"):
         purchase_entries(1, invoice(currency="USD"), settings, 1, VALID)
 
