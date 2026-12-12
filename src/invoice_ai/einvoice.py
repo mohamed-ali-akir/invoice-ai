@@ -26,7 +26,17 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 from pypdf.generic import ArrayObject, DictionaryObject, StreamObject
 
-from invoice_ai.domain.models import Invoice, LineItem, Party, RawInvoice, RawLineItem, RawParty
+from invoice_ai.domain.models import (
+    DocumentType,
+    Invoice,
+    LineItem,
+    Party,
+    RawInvoice,
+    RawLineItem,
+    RawParty,
+    RawVatLine,
+    VatLine,
+)
 
 XML_MAX_BYTES = 2 * 1024 * 1024
 """Une facture EN 16931 de mille lignes tient dans moins de 2 Mo."""
@@ -219,16 +229,37 @@ def _str(value: Any) -> str | None:
     return text or None
 
 
-def _party(data: Any, iban: str | None = None) -> RawParty:
+SIREN_SCHEME = "0002"
+SIRET_SCHEME = "0009"
+
+
+def _address(data: Any) -> str | None:
     data = data if isinstance(data, dict) else {}
     lines = [data.get(k) for k in ("addr_l1", "addr_l2", "addr_l3")]
     town = " ".join(x for x in (_str(data.get("postcode")), _str(data.get("city"))) if x)
     address = ", ".join(x for x in [*(_str(v) for v in lines), town or None] if x)
+    return address or None
+
+
+def _party(data: Any, iban: str | None = None) -> RawParty:
+    data = data if isinstance(data, dict) else {}
+    legal = _str(data.get("legal_identifier"))
+    scheme = _str(data.get("legal_identifier_schemeid"))
+    digits = re.sub(r"\D", "", legal or "") or None
+    # La longueur prime sur le schéma : des factures réelles déclarent « 0002 » (SIREN) sur un SIRET.
+    siren = siret = None
+    french = scheme in (None, SIREN_SCHEME, SIRET_SCHEME)
+    if digits and french and len(digits) == 14:
+        siret = digits
+    elif digits and french and len(digits) == 9:
+        siren = digits
     return RawParty(
         name=_str(data.get("name")),
-        address=address or None,
+        address=_address(data),
         vat_id=_str(data.get("vat_identifier")),
         iban=iban,
+        siren=siren or (siret[:9] if siret else None),
+        siret=siret,
     )
 
 
@@ -247,16 +278,46 @@ def _raw(bt: dict[str, Any]) -> RawInvoice:
         tax_amount=_str(bt.get("BT-110")),
         total=_str(bt.get("BT-112")),
         purchase_order=_str(bt.get("BT-13")),
+        refers_to=next(
+            (_str(p.get("BT-25")) for p in bt.get("BG-3") or [] if isinstance(p, dict)), None
+        ),
+        vat_breakdown=[
+            RawVatLine(
+                base=_str(t.get("BT-116")), rate=_str(t.get("BT-119")), amount=_str(t.get("BT-117"))
+            )
+            for t in taxes
+        ],
+        discount=_str(bt.get("BT-107")),
+        charges=_str(bt.get("BT-108")),
+        prepaid=_str(bt.get("BT-113")),
+        amount_due=_str(bt.get("BT-115")),
+        delivery_address=_address(
+            (bt.get("BG-13") or {}).get("address", bt.get("BG-13"))
+            if isinstance(bt.get("BG-13"), dict)
+            else None
+        ),
         line_items=[
             RawLineItem(
                 description=_str(line.get("BT-153")),
                 quantity=_str(line.get("BT-129")),
-                unit_price=_str(line.get("BT-146")),
+                unit_price=_unit_price(line.get("BT-146"), line.get("BT-149")),
                 amount=_str(line.get("BT-131")),
             )
             for line in lines
         ],
     )
+
+
+def _unit_price(price: Any, base_quantity: Any) -> str | None:
+    """Prix net (BT-146) pour une quantité de base (BT-149) : ramené à l'unité."""
+    text, base = _str(price), _str(base_quantity)
+    if text is None or base is None:
+        return text
+    divisor = _decimal(base)
+    if divisor is None or divisor in (0, 1):
+        return text
+    value = _decimal(text)
+    return None if value is None else str(value / divisor)
 
 
 def _decimal(text: str | None) -> Decimal | None:
@@ -286,7 +347,23 @@ def _clean(party: RawParty) -> Party:
         address=party.address,
         vat_id=compact(party.vat_id),
         iban=compact(party.iban),
+        siren=party.siren,
+        siret=party.siret,
     )
+
+
+DOCUMENT_TYPES: dict[str, DocumentType] = {
+    "380": "invoice",
+    "384": "invoice",
+    "389": "invoice",
+    "751": "invoice",
+    "381": "credit_note",
+    "261": "credit_note",
+    "396": "credit_note",
+    "532": "credit_note",
+    "386": "prepayment",
+}
+"""UNTDID 1001 : facture, facture rectificative, autofacture ; avoir ; facture d'acompte."""
 
 
 def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
@@ -302,6 +379,17 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
         tax_amount=_decimal(raw.tax_amount),
         total=_decimal(raw.total),
         purchase_order=raw.purchase_order,
+        document_type=DOCUMENT_TYPES.get(_str(bt.get("BT-3")) or "", "invoice"),
+        refers_to=raw.refers_to,
+        vat_breakdown=[
+            VatLine(base=_decimal(v.base), rate=_decimal(v.rate), amount=_decimal(v.amount))
+            for v in raw.vat_breakdown
+        ],
+        discount=_decimal(raw.discount),
+        charges=_decimal(raw.charges),
+        prepaid=_decimal(raw.prepaid),
+        amount_due=_decimal(raw.amount_due),
+        delivery_address=raw.delivery_address,
         line_items=[
             LineItem(
                 description=line.description,

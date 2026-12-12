@@ -34,7 +34,12 @@ Rules:
 - vendor = the company that ISSUES the invoice (seller). customer = the company billed (buyer,
   often after "Bill to" / "Facturé à" / "Client").
 - invoice_number is the invoice identifier only, without its label (not "Invoice #", not "N°").
-- total = the final amount to pay, taxes included (Total TTC / Total due / Amount due).
+- total = the total amount taxes included (Total TTC / Total due / Amount due). If deposits
+  (acomptes) are deducted, total is the amount BEFORE that deduction, prepaid is the deposits
+  and amount_due is the "Net à payer" after it.
+- document_type = the document title as written (Facture, Avoir, Facture d'acompte, Invoice,
+  Credit note). refers_to = the original invoice number a credit note refers to.
+- vat_breakdown: one entry per VAT rate when the invoice shows a VAT summary table.
 - subtotal = the amount before tax (Total HT / Subtotal). tax_amount = the tax amount
   (TVA / VAT / Sales tax). tax_rate = the rate as written (e.g. "20 %").
 - currency = the currency symbol or code as written (e.g. "€", "EUR", "£", "$").

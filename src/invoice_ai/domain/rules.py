@@ -14,6 +14,8 @@ from decimal import Decimal
 from stdnum import iban as std_iban
 from stdnum import vatin
 from stdnum.exceptions import InvalidComponent, ValidationError
+from stdnum.fr import siren as fr_siren
+from stdnum.fr import siret as fr_siret
 
 from invoice_ai.domain.models import Invoice, Issue, Severity
 from invoice_ai.domain.normalize import ISO_CURRENCIES
@@ -70,6 +72,17 @@ RULE_CODES = frozenset(
         "possible_duplicate",
         "unusual_vat_rate",
         "amount_over_threshold",
+        "vat_breakdown_mismatch",
+        "credit_note_without_reference",
+        "amount_due_mismatch",
+        "invalid_siren",
+        "invalid_siret",
+        "siren_siret_mismatch",
+        "vat_siren_mismatch",
+        "missing_legal_mention",
+        "recovery_fee_not_40",
+        "missing_reform_mention",
+        "vat_on_debits_goods",
     }
 )
 """Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
@@ -159,13 +172,17 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     amounts = [line.amount for line in inv.line_items]
     if inv.subtotal is not None and amounts and all(a is not None for a in amounts):
         total_lines = sum((a for a in amounts if a is not None), Decimal(0))
-        if not close(total_lines, inv.subtotal):
+        discount = inv.discount or Decimal(0)
+        charges = inv.charges or Decimal(0)
+        if not close(total_lines - discount + charges, inv.subtotal):
+            after = f" − remise {inv.discount}" if inv.discount is not None else ""
+            after += f" + frais {inv.charges}" if inv.charges is not None else ""
             issues.append(
                 _issue(
                     "line_sum_mismatch",
                     "subtotal",
                     "error",
-                    f"somme des lignes {total_lines} ≠ total HT {inv.subtotal}",
+                    f"somme des lignes {total_lines}{after} ≠ total HT {inv.subtotal}",
                 )
             )
     return issues
@@ -197,15 +214,20 @@ def tax_rate_legal(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Un fournisseur français applique un taux légal français ; un autre taux trahit une erreur
     de lecture ou une facture fabriquée."""
     vat = (inv.vendor.vat_id or "").replace(" ", "").upper()
-    if inv.tax_rate is None or not vat.startswith("FR") or inv.tax_rate in FRENCH_VAT_RATES:
+    if not vat.startswith("FR"):
         return []
+    rates = [("tax_rate", inv.tax_rate)] + [
+        (f"vat_breakdown.{i}.rate", line.rate) for i, line in enumerate(inv.vat_breakdown)
+    ]
     return [
         _issue(
             "unusual_vat_rate",
-            "tax_rate",
+            path,
             "warning",
-            f"taux de {inv.tax_rate} % : ce n'est pas un taux de TVA français",
+            f"taux de {rate} % : ce n'est pas un taux de TVA français",
         )
+        for path, rate in rates
+        if rate is not None and rate not in FRENCH_VAT_RATES
     ]
 
 
@@ -312,7 +334,7 @@ def currency_known(inv: Invoice, _: RuleContext) -> list[Issue]:
 
 
 def total_positive(inv: Invoice, _: RuleContext) -> list[Issue]:
-    if inv.total is None or inv.total > 0:
+    if inv.total is None or inv.total > 0 or inv.is_credit_note:
         return []
     return [_issue("non_positive_total", "total", "warning", f"total {inv.total} ≤ 0 (avoir ?)")]
 
@@ -399,6 +421,216 @@ def not_near_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
     ]
 
 
+def vat_breakdown_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Ventilation par taux : chaque montant = base × taux ; somme des bases = HT ; somme des
+    montants = TVA. Une ligne fausse est une erreur sur cette ligne."""
+    issues: list[Issue] = []
+    lines = inv.vat_breakdown
+    for i, line in enumerate(lines):
+        if line.base is None or line.rate is None or line.amount is None:
+            continue
+        expected = (line.base * line.rate / 100).quantize(Decimal("0.01"))
+        if not close(expected, line.amount):
+            issues.append(
+                _issue(
+                    "vat_breakdown_mismatch",
+                    f"vat_breakdown.{i}.amount",
+                    "error",
+                    f"TVA à {line.rate} % : {line.rate} % de {line.base} = {expected}, "
+                    f"montant lu {line.amount}",
+                )
+            )
+    bases = [line.base for line in lines]
+    if lines and inv.subtotal is not None and all(b is not None for b in bases):
+        total = sum((b for b in bases if b is not None), Decimal(0))
+        if not close(total, inv.subtotal):
+            issues.append(
+                _issue(
+                    "vat_breakdown_mismatch",
+                    "subtotal",
+                    "error",
+                    f"somme des bases par taux {total} ≠ total HT {inv.subtotal}",
+                )
+            )
+    taxes = [line.amount for line in lines]
+    if lines and inv.tax_amount is not None and all(a is not None for a in taxes):
+        total = sum((a for a in taxes if a is not None), Decimal(0))
+        if not close(total, inv.tax_amount):
+            issues.append(
+                _issue(
+                    "vat_breakdown_mismatch",
+                    "tax_amount",
+                    "error",
+                    f"somme des TVA par taux {total} ≠ TVA totale {inv.tax_amount}",
+                )
+            )
+    return issues
+
+
+def credit_note_has_reference(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Un avoir doit citer la facture qu'il corrige (article 242 nonies A, annexe II du CGI)."""
+    if not inv.is_credit_note or inv.refers_to:
+        return []
+    return [
+        _issue(
+            "credit_note_without_reference",
+            "refers_to",
+            "warning",
+            "avoir sans référence à la facture d'origine",
+        )
+    ]
+
+
+def amount_due_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Net à payer = TTC − acomptes déjà versés."""
+    if inv.amount_due is None or inv.total is None:
+        return []
+    prepaid = inv.prepaid or Decimal(0)
+    expected = inv.total - prepaid
+    if close(expected, inv.amount_due):
+        return []
+    deposit = f" − acomptes {inv.prepaid}" if inv.prepaid is not None else ""
+    return [
+        _issue(
+            "amount_due_mismatch",
+            "amount_due",
+            "error",
+            f"TTC {inv.total}{deposit} = {expected}, mais le net à payer lu est {inv.amount_due}",
+        )
+    ]
+
+
+def company_ids_valid(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """SIREN (9 chiffres) et SIRET (14 chiffres) : clé de Luhn (cas particulier des établissements
+    de La Poste géré par `stdnum`) ; le SIRET commence par le SIREN ; le n° de TVA français
+    contient le SIREN."""
+    issues: list[Issue] = []
+    for role, party in (("vendor", inv.vendor), ("customer", inv.customer)):
+        siren, siret = party.siren, party.siret
+        if siren is not None and not fr_siren.is_valid(siren):
+            issues.append(
+                _issue(
+                    "invalid_siren",
+                    f"{role}.siren",
+                    "error",
+                    f"SIREN {siren} : clé ou longueur fausse",
+                )
+            )
+            siren = None
+        if siret is not None and not fr_siret.is_valid(siret):
+            issues.append(
+                _issue(
+                    "invalid_siret",
+                    f"{role}.siret",
+                    "error",
+                    f"SIRET {siret} : clé ou longueur fausse",
+                )
+            )
+            siret = None
+        if siren and siret and not siret.startswith(siren):
+            issues.append(
+                _issue(
+                    "siren_siret_mismatch",
+                    f"{role}.siret",
+                    "error",
+                    f"SIRET {siret} : ne commence pas par le SIREN {siren}",
+                )
+            )
+        known = siren or (siret[:9] if siret else None)
+        vat = (party.vat_id or "").upper()
+        french_vat = vat.startswith("FR") and len(vat) == 13 and vat[2:4].isdigit()
+        if known and french_vat and vat[4:] != known:
+            issues.append(
+                _issue(
+                    "vat_siren_mismatch",
+                    f"{role}.vat_id",
+                    "warning",
+                    f"n° de TVA {vat} : ne correspond pas au SIREN {known}",
+                )
+            )
+    return issues
+
+
+def _french_vendor(inv: Invoice) -> bool:
+    return (inv.vendor.vat_id or "").upper().startswith("FR") or bool(
+        inv.vendor.siren or inv.vendor.siret
+    )
+
+
+def legal_mentions(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Mentions obligatoires d'une facture française entre professionnels (C. com. L441-9) :
+    RCS, pénalités de retard, indemnité forfaitaire de 40 € (D441-5). Leur absence ne change pas
+    la somme due : simple remarque. Une indemnité autre que 40 € est une anomalie."""
+    if not _french_vendor(inv):
+        return []
+    issues: list[Issue] = []
+    missing = [
+        label
+        for label, value in (
+            ("RCS ou répertoire des métiers", inv.vendor.rcs),
+            ("pénalités de retard", inv.late_penalty),
+            ("indemnité forfaitaire pour frais de recouvrement", inv.recovery_fee),
+            ("conditions d'escompte", inv.early_payment_discount),
+        )
+        if value is None
+    ]
+    if missing:
+        issues.append(
+            _issue(
+                "missing_legal_mention",
+                None,
+                "info",
+                "mentions légales absentes : " + ", ".join(missing),
+            )
+        )
+    if inv.recovery_fee is not None and inv.recovery_fee != Decimal(40):
+        issues.append(
+            _issue(
+                "recovery_fee_not_40",
+                "recovery_fee",
+                "warning",
+                f"indemnité forfaitaire de {inv.recovery_fee} € : la loi la fixe à 40 €",
+            )
+        )
+    return issues
+
+
+def reform_mentions(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Mentions ajoutées par la réforme de la facturation électronique : SIREN du client, adresse
+    de livraison (si différente), catégorie d'opération, option pour la TVA sur les débits."""
+    if not _french_vendor(inv):
+        return []
+    issues: list[Issue] = []
+    french_customer = (inv.customer.vat_id or "").upper().startswith("FR")
+    missing = []
+    if french_customer and not (inv.customer.siren or inv.customer.siret):
+        missing.append("SIREN du client")
+    if inv.operation_category is None:
+        missing.append("catégorie d'opération (biens, services, mixte)")
+    if inv.operation_category in ("goods", "mixed") and inv.delivery_address is None:
+        missing.append("adresse de livraison")
+    if missing:
+        issues.append(
+            _issue(
+                "missing_reform_mention",
+                None,
+                "info",
+                "mentions de la réforme absentes : " + ", ".join(missing),
+            )
+        )
+    if inv.vat_on_debits and inv.operation_category == "goods":
+        issues.append(
+            _issue(
+                "vat_on_debits_goods",
+                "vat_on_debits",
+                "warning",
+                "option pour la TVA sur les débits sur une livraison de biens : elle ne vaut que "
+                "pour les prestations de services",
+            )
+        )
+    return issues
+
+
 RULES: tuple[Rule, ...] = (
     required_fields,
     totals_consistent,
@@ -415,6 +647,12 @@ RULES: tuple[Rule, ...] = (
     not_duplicate,
     bank_details_known,
     not_near_duplicate,
+    vat_breakdown_consistent,
+    credit_note_has_reference,
+    amount_due_consistent,
+    company_ids_valid,
+    legal_mentions,
+    reform_mentions,
 )
 
 
