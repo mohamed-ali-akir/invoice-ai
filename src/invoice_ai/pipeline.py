@@ -211,6 +211,7 @@ def _structured(
             hidden_text_issues(document)
             + text_layer_mismatch_issues(document)
             + xml_visible_issues(einvoice.invoice, document.text)
+            + currency_issues(einvoice.invoice.currency, document)
         )
     issues += validate(einvoice.invoice, context)
     decision = decide(issues)

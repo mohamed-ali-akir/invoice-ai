@@ -13,15 +13,18 @@ l'extérieur, donc il est traité comme hostile :
 from __future__ import annotations
 
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import pypdfium2 as pdfium
 from facturx import parse_ubl_cii_xml, xml_check_xsd
 from lxml import etree
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+from pypdf.generic import ArrayObject, DictionaryObject, StreamObject
 
 from invoice_ai.domain.models import Invoice, LineItem, Party, RawInvoice, RawLineItem, RawParty
 
@@ -63,6 +66,10 @@ def _parser() -> etree.XMLParser:
 def parse_xml(data: bytes) -> etree._Element:
     if len(data) > XML_MAX_BYTES:
         raise EInvoiceError(f"XML trop gros : {len(data)} octets (plafond {XML_MAX_BYTES})")
+    if b"\x00" in data:
+        # UTF-16 ou UTF-32 : un texte ASCII y est aussi de l'UTF-8 valide, et le filtre DOCTYPE
+        # sur les octets ne le verrait pas.
+        raise EInvoiceError("XML refusé : encodage autre que UTF-8")
     try:
         data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -79,24 +86,78 @@ def parse_xml(data: bytes) -> etree._Element:
 
 
 def embedded_xml(path: Path) -> bytes | None:
-    """XML Factur-X (ou ZUGFeRD, XRechnung) joint au PDF, s'il y en a un."""
+    """XML Factur-X (ou ZUGFeRD, XRechnung) joint au PDF, s'il y en a un.
+
+    La pièce jointe n'est décompressée que jusqu'au plafond : un flux FlateDecode de quelques
+    centaines de Ko peut se décompresser en dizaines de Go (bombe de décompression)."""
     try:
-        pdf = pdfium.PdfDocument(str(path))
-    except pdfium.PdfiumError:
-        return None  # PDF illisible : le chargeur ordinaire le dira
-    try:
-        for index in range(pdf.count_attachments()):
-            attachment = pdf.get_attachment(index)
-            if attachment.get_name().lower() in ATTACHMENT_NAMES:
-                data = bytes(attachment.get_data())
-                if len(data) > XML_MAX_BYTES:
-                    raise EInvoiceError(
-                        f"XML trop gros : {len(data)} octets (plafond {XML_MAX_BYTES})"
-                    )
-                return data
-    finally:
-        pdf.close()
+        reader = PdfReader(str(path))
+        names = _dict(reader.trailer["/Root"]).get("/Names")
+        tree = _dict(names).get("/EmbeddedFiles") if names is not None else None
+        if tree is None:
+            return None
+        for name, filespec in _name_tree(_dict(tree), depth=0):
+            if name.lower() in ATTACHMENT_NAMES:
+                stream = _dict(_dict(filespec["/EF"])["/F"])
+                if not isinstance(stream, StreamObject):
+                    return None
+                return _bounded(stream)
+    except EInvoiceError:
+        raise
+    except (PyPdfError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        return (
+            None  # PDF illisible ou arbre des pièces jointes faussé : le chargeur ordinaire tranche
+        )
     return None
+
+
+MAX_ATTACHMENTS = 64
+
+
+def _dict(obj: object) -> DictionaryObject:
+    """Objet PDF résolu, qui doit être un dictionnaire (sinon le PDF est faussé)."""
+    resolved = obj.get_object() if hasattr(obj, "get_object") else obj
+    if not isinstance(resolved, DictionaryObject):
+        raise TypeError("objet PDF inattendu")
+    return resolved
+
+
+def _name_tree(node: DictionaryObject, depth: int) -> list[tuple[str, DictionaryObject]]:
+    """Paires (nom, filespec) de l'arbre des noms, profondeur et nombre bornés."""
+    if depth > 8:
+        return []
+    found: list[tuple[str, DictionaryObject]] = []
+    names = node.get("/Names")
+    if isinstance(names, ArrayObject):
+        for index in range(0, min(len(names), 2 * MAX_ATTACHMENTS) - 1, 2):
+            found.append((str(names[index]), _dict(names[index + 1])))
+    kids = node.get("/Kids")
+    if isinstance(kids, ArrayObject):
+        for kid in kids[:MAX_ATTACHMENTS]:
+            found += _name_tree(_dict(kid), depth + 1)
+    return found[:MAX_ATTACHMENTS]
+
+
+def _bounded(stream: StreamObject) -> bytes:
+    raw: bytes = stream._data  # octets tels que stockés, sans décodage par pypdf
+    filters = stream.get("/Filter")
+    chain = [str(f) for f in filters] if isinstance(filters, ArrayObject) else [str(filters or "")]
+    chain = [f for f in chain if f]
+    if not chain:
+        data = raw
+    elif chain == ["/FlateDecode"] and stream.get("/DecodeParms") is None:
+        inflater = zlib.decompressobj()
+        try:
+            data = inflater.decompress(raw, XML_MAX_BYTES + 1)
+        except zlib.error as exc:
+            raise EInvoiceError("pièce jointe XML corrompue") from exc
+        if inflater.unconsumed_tail:
+            data += b"x"  # il reste à décompresser : au-delà du plafond
+    else:
+        raise EInvoiceError(f"pièce jointe XML : filtre non pris en charge ({', '.join(chain)})")
+    if len(data) > XML_MAX_BYTES:
+        raise EInvoiceError(f"XML trop gros : plus de {XML_MAX_BYTES} octets une fois décompressé")
+    return data
 
 
 def read_xml_file(path: Path) -> bytes:
@@ -129,8 +190,19 @@ def read_einvoice(data: bytes) -> EInvoice:
 
 def _first_line(exc: Exception) -> str:
     """Le message de validation XSD cite l'élément fautif, pas sa valeur ; on garde la 1re ligne."""
-    text = str(exc).strip().splitlines()
-    return text[0][:200] if text else type(exc).__name__
+    text = str(exc)
+    element = ELEMENT.search(text)
+    if element:
+        return f"élément {element.group(1)} refusé (valeur masquée)"
+    lines = text.strip().splitlines()
+    return QUOTED.sub("'…'", lines[0])[:200] if lines else type(exc).__name__
+
+
+ELEMENT = re.compile(r"Element '(?:\{[^}]*\})?([^']+)'")
+
+
+QUOTED = re.compile(r"'[^']*'")
+"""Valeurs citées par libxml2 (« 'FR76…' is not a valid value ») : jamais dans un message."""
 
 
 def _level(guideline: str) -> str:

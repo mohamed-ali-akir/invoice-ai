@@ -10,7 +10,9 @@ from decimal import Decimal
 from invoice_ai.domain.models import Invoice, Issue
 from invoice_ai.domain.normalize import compact_id, parse_amount
 
-AMOUNT = re.compile(r"\d[\d   .,']*\d|\d")
+AMOUNT = re.compile(r"(?<![\d/.,])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/])")
+"""Un montant écrit avec ses centimes. Une date (14/02/2026), un code postal ou un numéro n'en sont
+pas : sans cette exigence, « 75002 Paris » couvrait un total falsifié de 75 002,00."""
 CREDIT_NOTE_CODES = frozenset({"381", "396", "532"})
 
 
@@ -25,17 +27,23 @@ def visible_amounts(text: str) -> set[Decimal]:
 
 
 TOTAL_LABEL = re.compile(
-    r"\bTTC\b|[àa] payer|net [àa] payer|total due|amount due|grand total|balance due", re.I
+    r"\bTTC\b|[àa] payer|total due|amount due|grand total|balance due|\btotal\b", re.I
 )
+NOT_THE_TOTAL = re.compile(r"\bHT\b|hors tax|sous-total|subtotal|\bTVA\b|\bVAT\b|\btax\b", re.I)
 
 
-def _visible_totals(text: str) -> set[Decimal]:
-    """Montants des lignes qui annoncent le total à payer ; à défaut d'une telle ligne, tous les
-    montants de la page (un total HT égal par hasard ne doit pas couvrir un TTC modifié)."""
-    labelled = [line for line in text.splitlines() if TOTAL_LABEL.search(line)]
-    if not labelled:
-        return visible_amounts(text)
-    return set().union(*(visible_amounts(line) for line in labelled))
+def _visible_totals(text: str) -> set[Decimal] | None:
+    """Montants des lignes qui annoncent le total à payer (pas le HT ni la TVA). None : aucune
+    ligne de total sur la page, le total du XML ne peut pas être vérifié."""
+    lines = [
+        line
+        for line in text.splitlines()
+        if TOTAL_LABEL.search(line)
+        and not (NOT_THE_TOTAL.search(line) and not re.search(r"\bTTC\b", line, re.I))
+    ]
+    if not lines:
+        return None
+    return set().union(*(visible_amounts(line) for line in lines))
 
 
 def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
@@ -65,7 +73,17 @@ def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
                     message=f"{path} du XML absent du texte visible du PDF",
                 )
             )
-    if invoice.total is not None and invoice.total not in _visible_totals(visible_text):
+    totals = _visible_totals(visible_text)
+    if invoice.total is not None and totals is None:
+        issues.append(
+            Issue(
+                code="xml_visible_total_unlabelled",
+                field="total",
+                severity="warning",
+                message="aucune ligne « Total TTC » ou « à payer » lisible : total du XML non vérifié",
+            )
+        )
+    elif invoice.total is not None and totals is not None and invoice.total not in totals:
         issues.append(
             Issue(
                 code="xml_visible_mismatch",
