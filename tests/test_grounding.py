@@ -97,17 +97,30 @@ FULL = RawInvoice(
     invoice_number="FAC-1",
     invoice_date="01/02/2026",
     due_date="03/04/2026",
-    vendor=RawParty(name="Durand", vat_id="FR40303265045", iban="FR7630006000011234567890189"),
+    vendor=RawParty(
+        name="Durand",
+        vat_id="FR40303265045",
+        iban="FR7630006000011234567890189",
+        siren="303265045",
+        siret="30326504500011",
+    ),
     subtotal="100,00",
     tax_amount="20,00",
     total="120,00",
     purchase_order="PO-77",
-    customer=RawParty(name="Client SA"),
+    customer=RawParty(name="Client SA", siren="404833048"),
     currency="EUR",
+    refers_to="FAC-0",
+    discount="5,00",
+    prepaid="30,00",
+    amount_due="90,00",
+    recovery_fee="40",
+    charges="12,00",
 )
 FULL_TEXT = (
     "Durand\nFAC-1\n01/02/2026\n03/04/2026\nFR40303265045\nFR7630006000011234567890189\n"
-    "100,00\n20,00\n120,00\nPO-77\nClient SA\nEUR"
+    "100,00\n20,00\n120,00\nPO-77\nClient SA\nEUR\n303265045\n30326504500011\n404833048\n"
+    "FAC-0\n5,00\n30,00\n90,00\n40\n12,00"
 )
 
 

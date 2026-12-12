@@ -85,7 +85,24 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
         raise ExportError(f"facture {inv.invoice_number} : montant manquant (HT, TVA ou TTC)")
     if inv.subtotal + inv.tax_amount != inv.total:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
-    return inv.subtotal, inv.tax_amount, inv.total
+    sign = -1 if inv.is_credit_note and inv.total > 0 else 1
+    return sign * inv.subtotal, sign * inv.tax_amount, sign * inv.total
+
+
+def _vat_parts(inv: Invoice, tax: Decimal) -> list[tuple[Decimal | None, Decimal]]:
+    """(taux, montant) de TVA à passer : un par taux quand la ventilation est complète et tombe
+    juste, sinon une seule ligne au taux lu."""
+    lines = inv.vat_breakdown
+    sign = -1 if tax < 0 else 1
+    amounts = [line.amount for line in lines]
+    if len(lines) > 1 and all(a is not None for a in amounts):
+        parts = [(line.rate, sign * abs(line.amount or ZERO)) for line in lines]
+        if sum((amount for _, amount in parts), ZERO) == tax:
+            return [part for part in parts if part[1] != 0]
+    rate = (
+        inv.tax_rate if inv.tax_rate is not None else (lines[0].rate if len(lines) == 1 else None)
+    )
+    return [(rate, tax)]
 
 
 def _side(value: Decimal, debit_when_positive: bool) -> tuple[Decimal, Decimal]:
@@ -124,9 +141,10 @@ def purchase_entries(
     debit, credit = _side(subtotal, debit_when_positive=True)
     entries = [Entry(settings.expense_account, settings.expense_label, debit, credit, label)]
     if tax != 0:
-        debit, credit = _side(tax, debit_when_positive=True)
-        vat_label = f"{settings.vat_label} {_rate_text(inv.tax_rate)}"
-        entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
+        for rate, amount in _vat_parts(inv, tax):
+            debit, credit = _side(amount, debit_when_positive=True)
+            vat_label = f"{settings.vat_label} {_rate_text(rate)}"
+            entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
     debit, credit = _side(total, debit_when_positive=False)
     entries.append(
         Entry(

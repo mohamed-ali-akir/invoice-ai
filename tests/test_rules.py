@@ -19,8 +19,19 @@ def good_invoice(**changes: object) -> Invoice:
         invoice_date=date(2026, 6, 1),
         due_date=date(2026, 7, 1),
         currency="EUR",
-        vendor=Party(name="Durand SAS", vat_id="FR40303265045", iban="FR1420041010050500013M02606"),
+        vendor=Party(
+            name="Durand SAS",
+            vat_id="FR40303265045",
+            iban="FR1420041010050500013M02606",
+            siren="303265045",
+            siret="30326504500011",
+            rcs="RCS Lyon 303 265 045",
+        ),
         customer=Party(name="Client SA"),
+        late_penalty="taux BCE majoré de 10 points",
+        early_payment_discount="pas d'escompte pour paiement anticipé",
+        recovery_fee=Decimal(40),
+        operation_category="services",
         subtotal=Decimal("150.00"),
         tax_rate=Decimal(20),
         tax_amount=Decimal("30.00"),
@@ -135,7 +146,8 @@ def test_total_is_checked_against_lines_without_subtotal() -> None:
 
 @pytest.mark.parametrize("vat", ["CHE123456788TVA", "GB980780684", "FR40303265045"])
 def test_non_eu_vat_numbers_are_checked_by_country(vat: str) -> None:
-    assert validate(good_invoice(vendor=Party(name="X", vat_id=vat)), CTX) == []
+    vendor = good_invoice().vendor.model_copy(update={"name": "X", "vat_id": vat})
+    assert validate(good_invoice(vendor=vendor), CTX) == []
 
 
 def test_vat_from_country_without_checksum_is_only_noted() -> None:

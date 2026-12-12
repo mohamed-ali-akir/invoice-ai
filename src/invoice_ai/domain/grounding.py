@@ -19,6 +19,8 @@ from invoice_ai.domain.models import Issue, RawInvoice
 from invoice_ai.domain.normalize import SYMBOLS, WORDS
 
 FUZZY_FIELDS = {"vendor.name": 0.9}
+VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
+"""Bases et montants de la ventilation de TVA : des montants, ancrés comme les autres."""
 """Seuls les noms tolèrent une petite différence (accent, tiret, casse mal lus)."""
 OCR_THRESHOLD = 0.75
 """En dessous, l'OCR doute de sa lecture : un humain doit regarder l'image."""
@@ -34,6 +36,15 @@ GROUNDED_FIELDS = (
     "tax_amount",
     "total",
     "purchase_order",
+    "vendor.siren",
+    "vendor.siret",
+    "customer.siren",
+    "refers_to",
+    "discount",
+    "charges",
+    "prepaid",
+    "amount_due",
+    "recovery_fee",
 )
 """Champs dont on contrôle l'ancrage. Les identifiants, dates et montants doivent figurer
 exactement (un chiffre de différence = valeur non ancrée) ; les adresses et descriptions, longues
@@ -107,7 +118,19 @@ def raw_fields(raw: RawInvoice) -> dict[str, str]:
         "tax_amount": raw.tax_amount,
         "total": raw.total,
         "purchase_order": raw.purchase_order,
+        "vendor.siren": raw.vendor.siren,
+        "vendor.siret": raw.vendor.siret,
+        "customer.siren": raw.customer.siren,
+        "refers_to": raw.refers_to,
+        "discount": raw.discount,
+        "charges": raw.charges,
+        "prepaid": raw.prepaid,
+        "amount_due": raw.amount_due,
+        "recovery_fee": raw.recovery_fee,
     }
+    for i, vat in enumerate(raw.vat_breakdown):
+        values[f"vat_breakdown.{i}.base"] = vat.base
+        values[f"vat_breakdown.{i}.amount"] = vat.amount
     return {path: value for path, value in values.items() if value and value.strip()}
 
 
@@ -142,7 +165,7 @@ def _pick(
 def grounding_issues(evidence: dict[str, FieldEvidence]) -> list[Issue]:
     issues = []
     for path, ev in evidence.items():
-        if path not in GROUNDED_FIELDS:
+        if path not in GROUNDED_FIELDS and not VAT_LINE_FIELD.fullmatch(path):
             continue
         if ev.match < FUZZY_FIELDS.get(path, 1.0):
             issues.append(

@@ -13,13 +13,16 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from invoice_ai.domain.models import (
+    DocumentType,
     Invoice,
     Issue,
     Language,
     LineItem,
+    OperationCategory,
     Party,
     RawInvoice,
     RawParty,
+    VatLine,
 )
 
 # --- Devises -------------------------------------------------------------------------------
@@ -394,8 +397,91 @@ def normalize(raw: RawInvoice) -> Normalized:
         total=amount("total", raw.total),
         purchase_order=clean_text(raw.purchase_order),
         line_items=lines,
+        document_type=document_type(raw.document_type),
+        refers_to=clean_text(raw.refers_to),
+        vat_breakdown=[
+            VatLine(
+                base=amount(f"vat_breakdown.{i}.base", vat.base),
+                rate=_rate(issues, f"vat_breakdown.{i}.rate", vat.rate, language),
+                amount=amount(f"vat_breakdown.{i}.amount", vat.amount),
+            )
+            for i, vat in enumerate(raw.vat_breakdown)
+        ],
+        discount=amount("discount", raw.discount),
+        charges=amount("charges", raw.charges),
+        prepaid=amount("prepaid", raw.prepaid),
+        amount_due=amount("amount_due", raw.amount_due),
+        late_penalty=clean_text(raw.late_penalty),
+        early_payment_discount=clean_text(raw.early_payment_discount),
+        recovery_fee=amount("recovery_fee", raw.recovery_fee),
+        delivery_address=clean_text(raw.delivery_address),
+        operation_category=operation_category(raw.operation_category),
+        vat_on_debits=vat_on_debits(raw.vat_on_debits),
     )
     return Normalized(invoice, issues)
+
+
+def _rate(
+    issues: list[Issue], path: str, text: str | None, language: Language | None
+) -> Decimal | None:
+    parsed = parse_rate(text, language)
+    _report(issues, path, parsed, text, "rate")
+    return parsed.value
+
+
+CREDIT_NOTE = re.compile(r"\bavoirs?\b|credit\s*note|note\s+de\s+cr[ée]dit", re.I)
+PREPAYMENT = re.compile(r"acompte|deposit|down\s*payment|advance\s+payment|prepayment", re.I)
+INVOICE = re.compile(r"factur|invoice|\bbill\b|note\s+d['’ ]honoraires", re.I)
+
+
+def document_type(text: str | None) -> DocumentType | None:
+    """Titre du document → type. « Facture d'acompte » est un acompte ; « Facture d'avoir » un avoir.
+    Un titre inconnu donne None (traité comme une facture, sans deviner)."""
+    if not text:
+        return None
+    if CREDIT_NOTE.search(text):
+        return "credit_note"
+    if PREPAYMENT.search(text):
+        return "prepayment"
+    if INVOICE.search(text):
+        return "invoice"
+    return None
+
+
+GOODS = re.compile(r"\bbiens?\b|livraisons?\s+de\s+biens|marchandises?|\bgoods\b", re.I)
+SERVICES = re.compile(r"prestations?|services?", re.I)
+BOTH = re.compile(r"mixte|\bdouble\b|\bmixed\b|\bboth\b", re.I)
+
+
+def operation_category(text: str | None) -> OperationCategory | None:
+    if not text:
+        return None
+    goods, services = bool(GOODS.search(text)), bool(SERVICES.search(text))
+    if BOTH.search(text) or (goods and services):
+        return "mixed"
+    if goods:
+        return "goods"
+    if services:
+        return "services"
+    return None
+
+
+DEBITS = re.compile(r"d[ée]bits?|on\s+debits?|accrual", re.I)
+NEGATION = re.compile(r"\bpas\b|\bnon\b|\bno\b|\bnot\b|\bsans\b", re.I)
+
+
+def vat_on_debits(text: str | None) -> bool | None:
+    """Mention « Option pour le paiement de la TVA d'après les débits » : True ; absente : None."""
+    if not text or not DEBITS.search(text):
+        return None
+    return not NEGATION.search(text)
+
+
+def _digits(text: str | None) -> str | None:
+    if text is None:
+        return None
+    digits = re.sub(r"\D", "", text)
+    return digits or None
 
 
 def _party(raw: RawParty) -> Party:
@@ -404,6 +490,9 @@ def _party(raw: RawParty) -> Party:
         address=clean_text(raw.address),
         vat_id=compact_id(raw.vat_id),
         iban=compact_id(raw.iban),
+        siren=_digits(raw.siren),
+        siret=_digits(raw.siret),
+        rcs=clean_text(raw.rcs),
     )
 
 
