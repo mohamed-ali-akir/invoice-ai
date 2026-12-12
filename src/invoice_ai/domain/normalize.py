@@ -420,6 +420,7 @@ def normalize(raw: RawInvoice) -> Normalized:
         delivery_address=clean_text(raw.delivery_address),
         operation_category=operation_category(raw.operation_category),
         vat_on_debits=vat_on_debits(raw.vat_on_debits),
+        reverse_charge=reverse_charge(raw.reverse_charge, raw.tax_rate),
     )
     return Normalized(invoice, issues)
 
@@ -502,6 +503,18 @@ def vat_on_debits(text: str | None) -> bool | None:
     if not text or not DEBITS.search(text) or not TAX_MENTION.search(text):
         return None
     return not NEGATED_DEBITS.search(text)
+
+
+REVERSE_CHARGE = re.compile(
+    r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
+    r"|article\s+196\b",
+    re.I,
+)
+
+
+def reverse_charge(*texts: str | None) -> bool | None:
+    """Mention d'autoliquidation (dans sa propre zone ou à la place du taux) : True ; sinon None."""
+    return True if any(t and REVERSE_CHARGE.search(t) for t in texts) else None
 
 
 def _magnitude(value: Decimal | None) -> Decimal | None:

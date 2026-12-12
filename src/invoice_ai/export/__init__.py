@@ -7,14 +7,16 @@ une non approuvée, jamais deux fois sans le demander) est fait par le stockage 
 
 from __future__ import annotations
 
+import hashlib
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from invoice_ai.domain.models import Invoice
-from invoice_ai.domain.rules import TOLERANCE
+from invoice_ai.domain.models import Invoice, Party
+from invoice_ai.domain.rules import TOLERANCE, breakdown_tax
 
 FEC_COLUMNS = (
     "JournalCode",
@@ -87,12 +89,21 @@ class Entry:
 
 
 def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
-    if inv.subtotal is None or inv.tax_amount is None or inv.total is None:
-        raise ExportError(f"facture {inv.invoice_number} : montant manquant (HT, TVA ou TTC)")
-    if abs(inv.subtotal + inv.tax_amount - inv.total) > TOLERANCE:
+    """(HT, TVA, TTC) signés. Sans ligne de TVA (franchise en base, exonération), la TVA vaut
+    la somme de la ventilation, sinon 0 ; sans HT, HT = TTC − TVA."""
+    if inv.total is None:
+        raise ExportError(f"facture {inv.invoice_number} : montant manquant (TTC)")
+    if inv.reverse_charge:
+        raise ExportError(
+            f"facture {inv.invoice_number} : autoliquidation, TVA due (4452 et 445662) "
+            "à saisir à la main"
+        )
+    tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
+    subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax
+    if abs(subtotal + tax - inv.total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)
-    return sign * inv.subtotal, sign * inv.tax_amount, sign * inv.total
+    return sign * subtotal, sign * tax, sign * inv.total
 
 
 def _sign(inv: Invoice) -> int:
@@ -136,9 +147,24 @@ def _rate_text(rate: Decimal | None) -> str:
     return f"{rate.normalize():f}".replace(".", ",") + " %"
 
 
-def auxiliary_account(settings: ExportSettings, vendor: str | None) -> str:
-    key = "".join(ch for ch in (vendor or "").upper() if ch.isascii() and ch.isalnum())
-    return (settings.supplier_prefix + key)[:17]
+AUXILIARY_LENGTH = 17
+DIGEST_LENGTH = 5
+
+
+def auxiliary_account(settings: ExportSettings, party: Party) -> str:
+    """Compte auxiliaire du fournisseur : son SIREN s'il est connu, sinon son nom réduit (lettres
+    sans accents et chiffres). Un nom trop long garde son début et une empreinte du nom entier :
+    deux fournisseurs dont les noms commencent pareil ne partagent jamais un compte."""
+    prefix = settings.supplier_prefix
+    if party.siren:
+        return prefix + party.siren
+    plain = unicodedata.normalize("NFKD", party.name or "").encode("ascii", "ignore").decode()
+    key = "".join(ch for ch in plain.upper() if ch.isalnum())
+    room = AUXILIARY_LENGTH - len(prefix)
+    if len(key) <= room:
+        return prefix + key
+    digest = hashlib.sha256(key.encode()).hexdigest()[:DIGEST_LENGTH].upper()
+    return prefix + key[: room - DIGEST_LENGTH] + digest
 
 
 def purchase_entries(
@@ -163,7 +189,7 @@ def purchase_entries(
             Entry(settings.prepayment_account, settings.prepayment_label, debit, credit, label)
         ]
         debit, credit = _side(total, debit_when_positive=False)
-        entries.append(_supplier(settings, vendor, label, debit, credit))
+        entries.append(_supplier(settings, inv.vendor, label, debit, credit))
         return entries
     debit, credit = _side(subtotal, debit_when_positive=True)
     entries = [Entry(settings.expense_account, settings.expense_label, debit, credit, label)]
@@ -184,12 +210,12 @@ def purchase_entries(
             Entry(settings.prepayment_account, settings.prepayment_label, debit, credit, label)
         )
     debit, credit = _side(total - prepaid, debit_when_positive=False)
-    entries.append(_supplier(settings, vendor, label, debit, credit))
+    entries.append(_supplier(settings, inv.vendor, label, debit, credit))
     return entries
 
 
 def _supplier(
-    settings: ExportSettings, vendor: str, label: str, debit: Decimal, credit: Decimal
+    settings: ExportSettings, vendor: Party, label: str, debit: Decimal, credit: Decimal
 ) -> Entry:
     return Entry(
         settings.supplier_account,
@@ -198,7 +224,7 @@ def _supplier(
         credit,
         label,
         auxiliary_account(settings, vendor),
-        vendor,
+        vendor.name or "",
     )
 
 

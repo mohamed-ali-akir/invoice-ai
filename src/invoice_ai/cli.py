@@ -324,7 +324,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_export(args: argparse.Namespace) -> int:
     """Seules les factures approuvées sortent, et une seule fois sauf `--again`. Le texte est
     entièrement calculé avant de réserver les numéros : une facture fausse n'en consomme pas."""
-    from invoice_ai.export import ExportError, ExportSettings, csv_text, fec_text
+    from invoice_ai.export import (
+        ExportError,
+        ExportSettings,
+        csv_text,
+        fec_text,
+        purchase_entries,
+    )
     from invoice_ai.worker import local_today
 
     out = Path(args.out)
@@ -343,6 +349,16 @@ def cmd_export(args: argparse.Namespace) -> int:
                 supplier_account=args.supplier_account,
                 separator="|" if args.separator == "pipe" else "\t",
             )
+            kept = []
+            for doc_id, inv in rows:
+                try:
+                    purchase_entries(doc_id, inv, settings, 1, today)
+                except ExportError as exc:
+                    # Écartée, pas exportée : elle reste à exporter une fois corrigée.
+                    print(f"écartée : {exc}", file=sys.stderr)
+                else:
+                    kept.append((doc_id, inv))
+            rows = kept
             fec_text(rows, settings, first_number=1, valid_date=today)  # contrôle seul
             first = store.record_export([doc_id for doc_id, _ in rows], "fec") if rows else 1
             text = fec_text(rows, settings, first_number=first, valid_date=today)
