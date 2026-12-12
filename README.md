@@ -232,7 +232,7 @@ ou sur des factures **réelles** (aucune à ce jour).
 
 | Sujet | Affirmation | Preuve |
 |---|---|---|
-| Factur-X | Pas de lecture Factur-X, UBL ni CII : un fichier `.xml` déposé est refusé (415). | test `tests/test_readme_claims.py::test_factur_x_xml_is_refused_at_upload` |
+| Factur-X | Un PDF Factur-X (XML CII joint, profils MINIMUM à EXTENDED), un fichier CII ou UBL seul sont lus dans leur XML, sans OCR ni LLM, après contrôle du schéma XSD ; les mêmes règles s'appliquent (IBAN, doublons, quatre yeux). Un IBAN, un n° de TVA ou un total du XML absent du texte visible du PDF donne une erreur et une révision. XML refusé : DOCTYPE ou ENTITY (entité externe, « billion laughs »), plus de 2 Mo, autre encodage que UTF-8. Un avoir (type 381) passe en révision. | tests `tests/test_einvoice.py` (factures du générateur `tests/einvoice_samples.py`), `tests/test_readme_claims.py::test_factur_x_xml_is_accepted_at_upload_and_read_without_llm` ; pas encore d'exemple officiel public |
 | OCR | Un PDF numérique est lu par sa couche texte, un scan par Tesseract, mot par mot avec position et confiance ; un autre format est refusé. | test `tests/test_ocr.py` (`test_text_layer_is_read_from_the_pdf`, `test_scan_is_read_by_ocr`, `test_unsupported_format_is_rejected`) |
 | Extraction | Le LLM répond dans un schéma JSON imposé, validé par Pydantic ; un document trop long pour la fenêtre du modèle est refusé, pas tronqué. | test `tests/test_extraction.py` ; exactitude mesurée sur factures synthétiques (Résultats) |
 | Règles | HT + TVA = TTC, somme des lignes, clés du n° de TVA et de l'IBAN, dates, doublons ; une valeur absente du document (non ancrée) part en révision. | test `tests/test_rules.py`, `tests/test_grounding.py`, `tests/test_pipeline.py` |
@@ -245,8 +245,8 @@ ou sur des factures **réelles** (aucune à ce jour).
 
 ## Limites connues
 
-- Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : pas de lecture Factur-X /
-  UBL, un seul taux de TVA par facture, pas de type de document « avoir » (un avoir n'est reconnu qu'à ses montants négatifs), pas de paquet
+- Liste complète et feuille de route : [AUDIT.md](AUDIT.md). En bref : Factur-X, CII et UBL vérifiés sur les seuls fichiers du
+  générateur du dépôt, un seul taux de TVA par facture, pas de type de document « avoir » (un avoir n'est reconnu qu'à ses montants négatifs), pas de paquet
   d'installation.
 - Évalué sur des factures synthétiques seulement ; des factures réelles plus variées (tableaux
   complexes, écriture manuscrite) feraient baisser l'exactitude.

@@ -23,6 +23,8 @@ dependencies = [
   "python-multipart>=0.0.9",
   "rapidfuzz>=3.9",
   "python-stdnum>=1.20",
+  "factur-x>=3.1",
+  "lxml>=5.3",
 ]
 
 [project.optional-dependencies]
@@ -69,7 +71,10 @@ packages = ["invoice_ai"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["pytesseract.*", "pypdfium2.*", "reportlab.*", "stdnum.*", "faker.*", "cv2.*"]
+module = [
+  "pytesseract.*", "pypdfium2.*", "reportlab.*", "stdnum.*", "faker.*", "cv2.*",
+  "facturx.*", "lxml.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -92,7 +97,7 @@ layers = [
   "invoice_ai.api",
   "invoice_ai.worker | invoice_ai.evaluation | invoice_ai.doctor | invoice_ai.alerts | invoice_ai.retention",
   "invoice_ai.pipeline",
-  "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage | invoice_ai.export",
+  "invoice_ai.extraction | invoice_ai.ocr | invoice_ai.storage | invoice_ai.export | invoice_ai.einvoice",
   "invoice_ai.domain",
 ]
 exhaustive = false
@@ -116,4 +121,6 @@ forbidden_modules = ["invoice_ai.synth"]
 name = "Le domaine est pur : pas d'E/S, de réseau ni d'OCR"
 type = "forbidden"
 source_modules = ["invoice_ai.domain"]
-forbidden_modules = ["httpx", "pytesseract", "cv2", "pypdfium2", "sqlite3", "fastapi"]
+forbidden_modules = [
+  "httpx", "pytesseract", "cv2", "pypdfium2", "sqlite3", "fastapi", "lxml", "facturx",
+]

@@ -63,6 +63,7 @@ SIGNATURES: dict[str, tuple[bytes, ...]] = {
     ".jpeg": (b"\xff\xd8\xff",),
     ".tif": _TIFF,
     ".tiff": _TIFF,
+    ".xml": (b"<?xml", b"\xef\xbb\xbf<?xml", b"<"),
 }
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
