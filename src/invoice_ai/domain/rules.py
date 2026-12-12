@@ -73,6 +73,7 @@ RULE_CODES = frozenset(
         "unusual_vat_rate",
         "amount_over_threshold",
         "vat_breakdown_mismatch",
+        "credit_note",
         "credit_note_without_reference",
         "amount_due_mismatch",
         "invalid_siren",
@@ -172,8 +173,9 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     amounts = [line.amount for line in inv.line_items]
     if inv.subtotal is not None and amounts and all(a is not None for a in amounts):
         total_lines = sum((a for a in amounts if a is not None), Decimal(0))
-        discount = inv.discount or Decimal(0)
-        charges = inv.charges or Decimal(0)
+        sign = Decimal(-1) if inv.subtotal < 0 else Decimal(1)
+        discount = sign * (inv.discount or Decimal(0))
+        charges = sign * (inv.charges or Decimal(0))
         if not close(total_lines - discount + charges, inv.subtotal):
             after = f" − remise {inv.discount}" if inv.discount is not None else ""
             after += f" + frais {inv.charges}" if inv.charges is not None else ""
@@ -467,6 +469,14 @@ def vat_breakdown_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     return issues
 
 
+def credit_note_confirmed(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Un avoir inverse l'écriture (la dette devient une créance) : un humain confirme, qu'il soit
+    lu dans un XML ou par OCR."""
+    if not inv.is_credit_note:
+        return []
+    return [_issue("credit_note", None, "warning", "avoir : montant à déduire, à confirmer")]
+
+
 def credit_note_has_reference(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Un avoir doit citer la facture qu'il corrige (article 242 nonies A, annexe II du CGI)."""
     if not inv.is_credit_note or inv.refers_to:
@@ -485,7 +495,8 @@ def amount_due_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Net à payer = TTC − acomptes déjà versés."""
     if inv.amount_due is None or inv.total is None:
         return []
-    prepaid = inv.prepaid or Decimal(0)
+    sign = Decimal(-1) if inv.total < 0 else Decimal(1)
+    prepaid = sign * (inv.prepaid or Decimal(0))
     expected = inv.total - prepaid
     if close(expected, inv.amount_due):
         return []
@@ -648,6 +659,7 @@ RULES: tuple[Rule, ...] = (
     bank_details_known,
     not_near_duplicate,
     vat_breakdown_consistent,
+    credit_note_confirmed,
     credit_note_has_reference,
     amount_due_consistent,
     company_ids_valid,

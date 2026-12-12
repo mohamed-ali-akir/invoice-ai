@@ -18,7 +18,7 @@ from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.models import Issue, RawInvoice
 from invoice_ai.domain.normalize import SYMBOLS, WORDS
 
-FUZZY_FIELDS = {"vendor.name": 0.9}
+FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
 VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
 """Bases et montants de la ventilation de TVA : des montants, ancrés comme les autres."""
 """Seuls les noms tolèrent une petite différence (accent, tiret, casse mal lus)."""
@@ -36,6 +36,7 @@ GROUNDED_FIELDS = (
     "tax_amount",
     "total",
     "purchase_order",
+    "document_type",
     "vendor.siren",
     "vendor.siret",
     "customer.siren",
@@ -118,6 +119,7 @@ def raw_fields(raw: RawInvoice) -> dict[str, str]:
         "tax_amount": raw.tax_amount,
         "total": raw.total,
         "purchase_order": raw.purchase_order,
+        "document_type": raw.document_type,
         "vendor.siren": raw.vendor.siren,
         "vendor.siret": raw.vendor.siret,
         "customer.siren": raw.customer.siren,

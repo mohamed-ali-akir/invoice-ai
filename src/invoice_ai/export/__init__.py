@@ -14,6 +14,7 @@ from datetime import date
 from decimal import Decimal
 
 from invoice_ai.domain.models import Invoice
+from invoice_ai.domain.rules import TOLERANCE
 
 FEC_COLUMNS = (
     "JournalCode",
@@ -58,6 +59,11 @@ class ExportSettings:
     vat_label: str = "TVA déductible"
     supplier_account: str = "401000"
     supplier_label: str = "Fournisseurs"
+    prepayment_account: str = "409100"
+    prepayment_label: str = "Fournisseurs - avances et acomptes versés"
+    rounding_charge_account: str = "658000"
+    rounding_income_account: str = "758000"
+    rounding_label: str = "Écarts d'arrondi"
     supplier_prefix: str = "F"
     """Préfixe du compte auxiliaire fournisseur (`F` + nom réduit)."""
     separator: str = "|"
@@ -83,21 +89,32 @@ class Entry:
 def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
     if inv.subtotal is None or inv.tax_amount is None or inv.total is None:
         raise ExportError(f"facture {inv.invoice_number} : montant manquant (HT, TVA ou TTC)")
-    if inv.subtotal + inv.tax_amount != inv.total:
+    if abs(inv.subtotal + inv.tax_amount - inv.total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
-    sign = -1 if inv.is_credit_note and inv.total > 0 else 1
+    sign = _sign(inv)
     return sign * inv.subtotal, sign * inv.tax_amount, sign * inv.total
+
+
+def _sign(inv: Invoice) -> int:
+    """−1 pour un avoir écrit en montants positifs (cas normal d'un XML 381) : il se passe en
+    sens inverse d'une facture."""
+    return -1 if inv.is_credit_note and (inv.total or 0) > 0 else 1
 
 
 def _vat_parts(inv: Invoice, tax: Decimal) -> list[tuple[Decimal | None, Decimal]]:
     """(taux, montant) de TVA à passer : un par taux quand la ventilation est complète et tombe
-    juste, sinon une seule ligne au taux lu."""
+    juste à l'arrondi près (l'écart va sur la plus grosse ligne), sinon une seule ligne au taux
+    lu."""
     lines = inv.vat_breakdown
     sign = -1 if tax < 0 else 1
     amounts = [line.amount for line in lines]
     if len(lines) > 1 and all(a is not None for a in amounts):
         parts = [(line.rate, sign * abs(line.amount or ZERO)) for line in lines]
-        if sum((amount for _, amount in parts), ZERO) == tax:
+        gap = tax - sum((amount for _, amount in parts), ZERO)
+        if abs(gap) <= TOLERANCE:
+            largest = max(range(len(parts)), key=lambda i: abs(parts[i][1]))
+            rate, amount = parts[largest]
+            parts[largest] = (rate, amount + gap)
             return [part for part in parts if part[1] != 0]
     rate = (
         inv.tax_rate if inv.tax_rate is not None else (lines[0].rate if len(lines) == 1 else None)
@@ -138,6 +155,16 @@ def purchase_entries(
     subtotal, tax, total = _amounts(inv)
     vendor = inv.vendor.name or ""
     label = f"{vendor} {inv.invoice_number or ''}".strip()
+    if inv.document_type == "prepayment":
+        # Facture d'acompte : avance au fournisseur (TTC), la charge et la TVA viennent avec la
+        # facture de solde, qui solde ce compte.
+        debit, credit = _side(total, debit_when_positive=True)
+        entries = [
+            Entry(settings.prepayment_account, settings.prepayment_label, debit, credit, label)
+        ]
+        debit, credit = _side(total, debit_when_positive=False)
+        entries.append(_supplier(settings, vendor, label, debit, credit))
+        return entries
     debit, credit = _side(subtotal, debit_when_positive=True)
     entries = [Entry(settings.expense_account, settings.expense_label, debit, credit, label)]
     if tax != 0:
@@ -145,19 +172,34 @@ def purchase_entries(
             debit, credit = _side(amount, debit_when_positive=True)
             vat_label = f"{settings.vat_label} {_rate_text(rate)}"
             entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
-    debit, credit = _side(total, debit_when_positive=False)
-    entries.append(
-        Entry(
-            settings.supplier_account,
-            settings.supplier_label,
-            debit,
-            credit,
-            label,
-            auxiliary_account(settings, vendor),
-            vendor,
+    gap = total - subtotal - tax
+    if gap != 0:
+        account = settings.rounding_charge_account if gap > 0 else settings.rounding_income_account
+        debit, credit = _side(gap, debit_when_positive=True)
+        entries.append(Entry(account, settings.rounding_label, debit, credit, label))
+    prepaid = (inv.prepaid or ZERO) * (-1 if total < 0 else 1)  # même sens que le TTC
+    if prepaid:
+        debit, credit = _side(prepaid, debit_when_positive=False)
+        entries.append(
+            Entry(settings.prepayment_account, settings.prepayment_label, debit, credit, label)
         )
-    )
+    debit, credit = _side(total - prepaid, debit_when_positive=False)
+    entries.append(_supplier(settings, vendor, label, debit, credit))
     return entries
+
+
+def _supplier(
+    settings: ExportSettings, vendor: str, label: str, debit: Decimal, credit: Decimal
+) -> Entry:
+    return Entry(
+        settings.supplier_account,
+        settings.supplier_label,
+        debit,
+        credit,
+        label,
+        auxiliary_account(settings, vendor),
+        vendor,
+    )
 
 
 def _cell(value: str, separator: str) -> str:
@@ -226,12 +268,30 @@ def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
         "fournisseur": inv.vendor.name or "",
         "tva_fournisseur": inv.vendor.vat_id or "",
         "iban": inv.vendor.iban or "",
-        "ht": _csv_amount(inv.subtotal, decimal),
+        "ht": _csv_amount(_signed(inv, inv.subtotal), decimal),
         "taux": _csv_amount(inv.tax_rate, decimal),
-        "tva": _csv_amount(inv.tax_amount, decimal),
-        "ttc": _csv_amount(inv.total, decimal),
+        "tva": _csv_amount(_signed(inv, inv.tax_amount), decimal),
+        "ttc": _csv_amount(_signed(inv, inv.total), decimal),
         "devise": inv.currency or "",
+        "type": _csv_type(inv),
+        "facture_origine": inv.refers_to or "",
     }
+
+
+CSV_TYPES = {"invoice": "facture", "credit_note": "avoir", "prepayment": "acompte"}
+
+
+def _csv_type(inv: Invoice) -> str:
+    """Un total négatif sans titre lu est un avoir, comme dans l'écriture."""
+    if inv.document_type is None and inv.total is not None and inv.total < 0:
+        return CSV_TYPES["credit_note"]
+    return CSV_TYPES[inv.document_type or "invoice"]
+
+
+def _signed(inv: Invoice, value: Decimal | None) -> Decimal | None:
+    """Un avoir est négatif dans le CSV, comme dans l'écriture : un logiciel qui l'importe ne le
+    compte pas comme un achat."""
+    return None if value is None else _sign(inv) * value
 
 
 CSV_COLUMNS = tuple(_csv_values(0, Invoice(), ",").keys())

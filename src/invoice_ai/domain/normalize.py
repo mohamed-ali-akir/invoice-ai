@@ -129,6 +129,8 @@ class Parsed[T]:
 TYPOGRAPHY = str.maketrans({"−": "-", "–": "-", "—": "-", " ": " ", " ": " ", "’": "'"})
 """Signes moins Unicode → `-` ; espaces insécables → espace ; apostrophe typographique → `'`."""
 TAX_WORDS = frozenset({"TTC", "HT", "HTVA", "TVAC"})
+CURRENCY_NAMES = re.compile(r"\b(?:euros?|dollars?|pounds?)\b", re.I)
+"""« 40 euros » : la devise écrite en toutes lettres après le montant."""
 WORD = re.compile(r"\b[A-Za-z]{2,4}\b")
 THOUSANDS_ONLY = " '"
 
@@ -137,6 +139,7 @@ def _strip_decorations(text: str) -> str:
     """Retire symboles et codes de devise, et les mentions TTC/HT. Rien d'autre."""
     for symbol, _ in SYMBOLS:
         text = text.replace(symbol, " ")
+    text = CURRENCY_NAMES.sub(" ", text)
     return WORD.sub(
         lambda m: " " if m[0].upper() in ISO_CURRENCIES | TAX_WORDS else m[0], text
     ).strip()
@@ -407,9 +410,9 @@ def normalize(raw: RawInvoice) -> Normalized:
             )
             for i, vat in enumerate(raw.vat_breakdown)
         ],
-        discount=amount("discount", raw.discount),
-        charges=amount("charges", raw.charges),
-        prepaid=amount("prepaid", raw.prepaid),
+        discount=_magnitude(amount("discount", raw.discount)),
+        charges=_magnitude(amount("charges", raw.charges)),
+        prepaid=_magnitude(amount("prepaid", raw.prepaid)),
         amount_due=amount("amount_due", raw.amount_due),
         late_penalty=clean_text(raw.late_penalty),
         early_payment_discount=clean_text(raw.early_payment_discount),
@@ -429,33 +432,53 @@ def _rate(
     return parsed.value
 
 
-CREDIT_NOTE = re.compile(r"\bavoirs?\b|credit\s*note|note\s+de\s+cr[ée]dit", re.I)
-PREPAYMENT = re.compile(r"acompte|deposit|down\s*payment|advance\s+payment|prepayment", re.I)
-INVOICE = re.compile(r"factur|invoice|\bbill\b|note\s+d['’ ]honoraires", re.I)
+DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
+    (
+        re.compile(
+            r"facture\s+d['’ ]?\s*avoir|\bavoirs?\b|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
+            re.I,
+        ),
+        "credit_note",
+    ),
+    (
+        re.compile(
+            r"facture\s+d['’ ]?\s*acompte|\bacomptes?\b|\bdeposit\b|down\s*payment"
+            r"|advance\s+payment|prepayment",
+            re.I,
+        ),
+        "prepayment",
+    ),
+    (re.compile(r"factur\w*|invoice|\bbill\b|note\s+d['’ ]honoraires", re.I), "invoice"),
+)
 
 
 def document_type(text: str | None) -> DocumentType | None:
-    """Titre du document → type. « Facture d'acompte » est un acompte ; « Facture d'avoir » un avoir.
-    Un titre inconnu donne None (traité comme une facture, sans deviner)."""
+    """Titre du document → type, d'après le mot de tête : « Facture rectificative annulant l'avoir
+    AV-12 » est une facture, « Avoir sur facture FA-12 » un avoir, « Facture d'acompte » un
+    acompte. Un titre inconnu donne None (traité comme une facture, sans deviner)."""
     if not text:
         return None
-    if CREDIT_NOTE.search(text):
-        return "credit_note"
-    if PREPAYMENT.search(text):
-        return "prepayment"
-    if INVOICE.search(text):
-        return "invoice"
-    return None
+    found = [
+        (match.start(), -(match.end() - match.start()), kind)
+        for pattern, kind in DOCUMENT_TITLES
+        if (match := pattern.search(text))
+    ]
+    return min(found)[2] if found else None
 
 
 GOODS = re.compile(r"\bbiens?\b|livraisons?\s+de\s+biens|marchandises?|\bgoods\b", re.I)
-SERVICES = re.compile(r"prestations?|services?", re.I)
+SERVICES = re.compile(r"prestations?|\bservices?\b(?!\s+apr[èe]s)", re.I)
 BOTH = re.compile(r"mixte|\bdouble\b|\bmixed\b|\bboth\b", re.I)
+NEGATED = re.compile(
+    r"\b(?:hors|sans|sauf|except[ée]?|excluding|pas\s+de|non)\s+\w+(?:\s+de\s+\w+)?", re.I
+)
+"""« hors prestation de services », « sans livraison de biens » : le terme nié ne compte pas."""
 
 
 def operation_category(text: str | None) -> OperationCategory | None:
     if not text:
         return None
+    text = NEGATED.sub(" ", text)
     goods, services = bool(GOODS.search(text)), bool(SERVICES.search(text))
     if BOTH.search(text) or (goods and services):
         return "mixed"
@@ -466,15 +489,25 @@ def operation_category(text: str | None) -> OperationCategory | None:
     return None
 
 
-DEBITS = re.compile(r"d[ée]bits?|on\s+debits?|accrual", re.I)
-NEGATION = re.compile(r"\bpas\b|\bnon\b|\bno\b|\bnot\b|\bsans\b", re.I)
+DEBITS = re.compile(r"d[ée]bits?\b", re.I)
+TAX_MENTION = re.compile(r"\btva\b|\btaxe\b|\bvat\b|\btax\b", re.I)
+NEGATED_DEBITS = re.compile(r"\b(?:pas|non|sans|no|not)\b\W+(?:[\w']+\W+){0,8}?d[ée]bits?\b", re.I)
+"""La négation porte sur les débits seulement si elle les précède de près : « … d'après les
+débits - escompte non pratiqué » reste une option exercée."""
 
 
 def vat_on_debits(text: str | None) -> bool | None:
-    """Mention « Option pour le paiement de la TVA d'après les débits » : True ; absente : None."""
-    if not text or not DEBITS.search(text):
+    """Mention « Option pour le paiement de la TVA d'après les débits » : True ; absente : None.
+    Une mention de débit sans TVA (« Débit le 05/07 par prélèvement ») n'est pas l'option."""
+    if not text or not DEBITS.search(text) or not TAX_MENTION.search(text):
         return None
-    return not NEGATION.search(text)
+    return not NEGATED_DEBITS.search(text)
+
+
+def _magnitude(value: Decimal | None) -> Decimal | None:
+    """Remise, frais et acomptes sont des grandeurs : « Remise -33,33 » imprimé avec son signe
+    se lit 33,33. Le sens (facture ou avoir) vient du total."""
+    return None if value is None else abs(value)
 
 
 def _digits(text: str | None) -> str | None:

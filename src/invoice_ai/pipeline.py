@@ -25,7 +25,7 @@ from invoice_ai.domain.models import Invoice, Issue, RawInvoice, Status
 from invoice_ai.domain.normalize import normalize
 from invoice_ai.domain.patterns import fill_missing_ids
 from invoice_ai.domain.rules import RuleContext, validate
-from invoice_ai.domain.structured import document_type_issues, xml_visible_issues
+from invoice_ai.domain.structured import xml_visible_issues
 from invoice_ai.einvoice import EInvoiceError, embedded_xml, read_einvoice, read_xml_file
 from invoice_ai.extraction.extractor import ExtractionError, Extractor
 from invoice_ai.extraction.ollama import OllamaError
@@ -199,7 +199,7 @@ def _structured(
         einvoice = read_einvoice(xml)
     except EInvoiceError as exc:
         return Result(source, "failed", timings=timings, error=str(exc))
-    issues = document_type_issues(einvoice.type_code)
+    issues: list[Issue] = []
     if path.suffix.lower() == ".xml":
         document = OcrDocument(source=source, kind="xml", pages=())
     else:
