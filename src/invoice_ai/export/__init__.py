@@ -315,6 +315,9 @@ def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
         "devise": inv.currency or "",
         "type": _csv_type(inv),
         "facture_origine": inv.refers_to or "",
+        "acompte": _csv_amount(_signed(inv, inv.prepaid), decimal),
+        "retenue": _csv_amount(_signed(inv, inv.retention), decimal),
+        "net_a_payer": _csv_amount(_signed(inv, inv.amount_due), decimal),
     }
 
 

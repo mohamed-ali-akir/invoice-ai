@@ -53,6 +53,7 @@ class RawLineItem(_Strict):
     quantity: str | None = None
     unit_price: str | None = None
     discount: str | None = Field(None, description="Line discount as written (amount or %)")
+    charge: str | None = Field(None, description="Line charge as written (eco-participation)")
     amount: str | None = None
 
 
@@ -105,6 +106,9 @@ class RawInvoice(_Strict):
     disbursements: str | None = Field(
         None, description="Disbursements (débours) re-invoiced outside VAT, as written"
     )
+    retention: str | None = Field(
+        None, description="Retention / holdback (retenue de garantie) withheld, as written"
+    )
     reverse_charge: str | None = Field(
         None, description="Reverse charge mention (autoliquidation, art. 283 CGI), as written"
     )
@@ -133,7 +137,9 @@ class LineItem(_Strict):
     quantity: Decimal | None = None
     unit_price: Decimal | None = None
     discount: Decimal | None = None
-    """Remise de la ligne, en montant : quantité × prix − remise = montant."""
+    """Remise de la ligne, en montant : quantité × prix − remise + frais = montant."""
+    charge: Decimal | None = None
+    """Frais de la ligne (éco-participation, BG-28 en XML)."""
     amount: Decimal | None = None
 
 
@@ -174,6 +180,8 @@ class Invoice(_Strict):
     """Autoliquidation : la TVA est due par l'acheteur, pas facturée par le vendeur."""
     disbursements: Decimal | None = None
     """Débours refacturés hors TVA : HT + TVA + débours = TTC."""
+    retention: Decimal | None = None
+    """Retenue de garantie (BTP) : retranchée du net à payer, toujours due au fournisseur."""
 
     @property
     def is_credit_note(self) -> bool:

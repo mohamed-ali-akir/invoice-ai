@@ -161,9 +161,14 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     for i, line in enumerate(inv.line_items):
         if line.quantity is None or line.unit_price is None or line.amount is None:
             continue
-        expected = line.quantity * line.unit_price - (line.discount or Decimal(0))
+        expected = (
+            line.quantity * line.unit_price
+            - (line.discount or Decimal(0))
+            + (line.charge or Decimal(0))
+        )
         if not close(expected, line.amount):
             minus = f" − remise {line.discount}" if line.discount is not None else ""
+            minus += f" + frais {line.charge}" if line.charge is not None else ""
             issues.append(
                 _issue(
                     "line_amount_mismatch",
@@ -179,7 +184,12 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         sign = Decimal(-1) if inv.subtotal < 0 else Decimal(1)
         discount = sign * (inv.discount or Decimal(0))
         charges = sign * (inv.charges or Decimal(0))
-        if not close(total_lines - discount + charges, inv.subtotal):
+        disbursements = sign * (inv.disbursements or Decimal(0))
+        computed = total_lines - discount + charges
+        # Des débours listés parmi les lignes s'ajoutent à la somme sans faire partie du HT.
+        if not close(computed, inv.subtotal) and not (
+            disbursements and close(computed - disbursements, inv.subtotal)
+        ):
             after = f" − remise {inv.discount}" if inv.discount is not None else ""
             after += f" + frais {inv.charges}" if inv.charges is not None else ""
             issues.append(
@@ -525,7 +535,7 @@ def is_reverse_charge(inv: Invoice) -> bool:
     if inv.reverse_charge:
         return True
     prefix = (inv.vendor.vat_id or "").upper()[:2]
-    no_vat = inv.tax_amount == 0 or (inv.tax_amount is None and inv.tax_rate == 0)
+    no_vat = not (inv.tax_amount or breakdown_tax(inv)) and not inv.tax_rate
     return prefix in EU_VAT_PREFIXES and no_vat
 
 
@@ -581,15 +591,17 @@ def credit_note_has_reference(inv: Invoice, _: RuleContext) -> list[Issue]:
 
 
 def amount_due_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
-    """Net à payer = TTC − acomptes déjà versés."""
+    """Net à payer = TTC − acomptes déjà versés − retenue de garantie."""
     if inv.amount_due is None or inv.total is None:
         return []
     sign = Decimal(-1) if inv.total < 0 else Decimal(1)
     prepaid = sign * (inv.prepaid or Decimal(0))
-    expected = inv.total - prepaid
+    retention = sign * (inv.retention or Decimal(0))
+    expected = inv.total - prepaid - retention
     if close(expected, inv.amount_due):
         return []
     deposit = f" − acomptes {inv.prepaid}" if inv.prepaid is not None else ""
+    deposit += f" − retenue {inv.retention}" if inv.retention is not None else ""
     return [
         _issue(
             "amount_due_mismatch",
