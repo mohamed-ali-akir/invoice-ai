@@ -193,7 +193,7 @@ def test_illegal_rate_inside_breakdown_is_flagged() -> None:
         ("Credit note", "credit_note"),
         ("Facture d'acompte", "prepayment"),
         ("Deposit invoice", "prepayment"),
-        ("Bon de livraison", None),
+        ("Bon de livraison", "other"),
         (None, None),
     ],
 )

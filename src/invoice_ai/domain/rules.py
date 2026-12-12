@@ -73,6 +73,7 @@ RULE_CODES = frozenset(
         "unusual_vat_rate",
         "amount_over_threshold",
         "vat_breakdown_mismatch",
+        "not_an_invoice",
         "reverse_charge",
         "credit_note",
         "credit_note_without_reference",
@@ -141,7 +142,7 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
                 "ni total HT ni lignes complètes : le total ne peut pas être recoupé",
             )
         ]
-    expected = base + tax
+    expected = base + tax + (inv.disbursements or Decimal(0))
     if close(expected, inv.total):
         return []
     tax_text = f" + TVA {inv.tax_amount}" if inv.tax_amount is not None else " (pas de TVA lue)"
@@ -160,14 +161,15 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     for i, line in enumerate(inv.line_items):
         if line.quantity is None or line.unit_price is None or line.amount is None:
             continue
-        expected = line.quantity * line.unit_price
+        expected = line.quantity * line.unit_price - (line.discount or Decimal(0))
         if not close(expected, line.amount):
+            minus = f" − remise {line.discount}" if line.discount is not None else ""
             issues.append(
                 _issue(
                     "line_amount_mismatch",
                     f"line_items.{i}.amount",
                     "error",
-                    f"ligne {i + 1} : {line.quantity} × {line.unit_price} = {expected}, "
+                    f"ligne {i + 1} : {line.quantity} × {line.unit_price}{minus} = {expected}, "
                     f"montant lu {line.amount}",
                 )
             )
@@ -483,10 +485,68 @@ def breakdown_tax(inv: Invoice) -> Decimal | None:
     return sum((a for a in amounts if a is not None), Decimal(0))
 
 
+EU_VAT_PREFIXES = frozenset(
+    [
+        "AT",
+        "BE",
+        "BG",
+        "CY",
+        "CZ",
+        "DE",
+        "DK",
+        "EE",
+        "EL",
+        "ES",
+        "FI",
+        "HR",
+        "HU",
+        "IE",
+        "IT",
+        "LT",
+        "LU",
+        "LV",
+        "MT",
+        "NL",
+        "PL",
+        "PT",
+        "RO",
+        "SE",
+        "SI",
+        "SK",
+        "XI",
+    ]
+)
+"""Pays de l'UE hors France (et Irlande du Nord, XI) : un achat sans TVA y est autoliquidé."""
+
+
+def is_reverse_charge(inv: Invoice) -> bool:
+    """Mention d'autoliquidation, ou fournisseur d'un autre pays de l'UE qui ne facture pas de
+    TVA : l'acheteur français doit déclarer la TVA (achat intracommunautaire)."""
+    if inv.reverse_charge:
+        return True
+    prefix = (inv.vendor.vat_id or "").upper()[:2]
+    no_vat = inv.tax_amount == 0 or (inv.tax_amount is None and inv.tax_rate == 0)
+    return prefix in EU_VAT_PREFIXES and no_vat
+
+
+def not_an_invoice(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Pro forma, devis, bon de commande : rien à comptabiliser, un humain décide."""
+    if inv.document_type != "other":
+        return []
+    return [
+        _issue(
+            "not_an_invoice",
+            None,
+            "warning",
+            "pro forma, devis ou bon de commande : ce n'est pas une facture à comptabiliser",
+        )
+    ]
+
+
 def reverse_charge_declared(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Autoliquidation : la TVA n'est pas sur la facture mais reste due ; l'écriture (4452 et
     445662) et la déclaration se font à la main."""
-    if not inv.reverse_charge:
+    if not is_reverse_charge(inv):
         return []
     return [
         _issue(
@@ -688,6 +748,7 @@ RULES: tuple[Rule, ...] = (
     bank_details_known,
     not_near_duplicate,
     vat_breakdown_consistent,
+    not_an_invoice,
     reverse_charge_declared,
     credit_note_confirmed,
     credit_note_has_reference,

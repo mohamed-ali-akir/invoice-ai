@@ -16,7 +16,7 @@ from datetime import date
 from decimal import Decimal
 
 from invoice_ai.domain.models import Invoice, Party
-from invoice_ai.domain.rules import TOLERANCE, breakdown_tax
+from invoice_ai.domain.rules import TOLERANCE, breakdown_tax, is_reverse_charge
 
 FEC_COLUMNS = (
     "JournalCode",
@@ -66,6 +66,7 @@ class ExportSettings:
     rounding_charge_account: str = "658000"
     rounding_income_account: str = "758000"
     rounding_label: str = "Écarts d'arrondi"
+    disbursement_label: str = "Débours (hors TVA)"
     supplier_prefix: str = "F"
     """Préfixe du compte auxiliaire fournisseur (`F` + nom réduit)."""
     separator: str = "|"
@@ -93,17 +94,25 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
     la somme de la ventilation, sinon 0 ; sans HT, HT = TTC − TVA."""
     if inv.total is None:
         raise ExportError(f"facture {inv.invoice_number} : montant manquant (TTC)")
-    if inv.reverse_charge:
+    if inv.document_type == "other":
+        raise ExportError(f"document {inv.invoice_number} : pas une facture (pro forma, devis)")
+    if is_reverse_charge(inv):
         raise ExportError(
             f"facture {inv.invoice_number} : autoliquidation, TVA due (4452 et 445662) "
             "à saisir à la main"
         )
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
-    subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax
-    if abs(subtotal + tax - inv.total) > TOLERANCE:
+    extra = inv.disbursements or ZERO
+    subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax - extra
+    if abs(subtotal + tax + extra - inv.total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)
-    return sign * subtotal, sign * tax, sign * inv.total
+    # Arrondis au centime avant l'écart : un XML à 3 décimales donne une écriture équilibrée.
+    return (
+        (sign * subtotal).quantize(ZERO),
+        (sign * tax).quantize(ZERO),
+        (sign * inv.total).quantize(ZERO),
+    )
 
 
 def _sign(inv: Invoice) -> int:
@@ -152,12 +161,11 @@ DIGEST_LENGTH = 5
 
 
 def auxiliary_account(settings: ExportSettings, party: Party) -> str:
-    """Compte auxiliaire du fournisseur : son SIREN s'il est connu, sinon son nom réduit (lettres
-    sans accents et chiffres). Un nom trop long garde son début et une empreinte du nom entier :
-    deux fournisseurs dont les noms commencent pareil ne partagent jamais un compte."""
+    """Compte auxiliaire du fournisseur : son nom réduit (lettres sans accents et chiffres), pour
+    qu'un même fournisseur garde son compte que son SIREN ait été lu ou non. Un nom trop long
+    garde son début et une empreinte du nom entier : deux fournisseurs dont les noms commencent
+    pareil ne partagent jamais un compte."""
     prefix = settings.supplier_prefix
-    if party.siren:
-        return prefix + party.siren
     plain = unicodedata.normalize("NFKD", party.name or "").encode("ascii", "ignore").decode()
     key = "".join(ch for ch in plain.upper() if ch.isalnum())
     room = AUXILIARY_LENGTH - len(prefix)
@@ -181,7 +189,7 @@ def purchase_entries(
     subtotal, tax, total = _amounts(inv)
     vendor = inv.vendor.name or ""
     label = f"{vendor} {inv.invoice_number or ''}".strip()
-    if inv.document_type == "prepayment":
+    if inv.document_type in ("prepayment", "prepayment_credit"):
         # Facture d'acompte : avance au fournisseur (TTC), la charge et la TVA viennent avec la
         # facture de solde, qui solde ce compte.
         debit, credit = _side(total, debit_when_positive=True)
@@ -198,7 +206,13 @@ def purchase_entries(
             debit, credit = _side(amount, debit_when_positive=True)
             vat_label = f"{settings.vat_label} {_rate_text(rate)}"
             entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
-    gap = total - subtotal - tax
+    disbursements = (_sign(inv) * (inv.disbursements or ZERO)).quantize(ZERO)
+    if disbursements:
+        debit, credit = _side(disbursements, debit_when_positive=True)
+        entries.append(
+            Entry(settings.expense_account, settings.disbursement_label, debit, credit, label)
+        )
+    gap = total - subtotal - tax - disbursements
     if gap != 0:
         account = settings.rounding_charge_account if gap > 0 else settings.rounding_income_account
         debit, credit = _side(gap, debit_when_positive=True)
@@ -304,7 +318,13 @@ def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
     }
 
 
-CSV_TYPES = {"invoice": "facture", "credit_note": "avoir", "prepayment": "acompte"}
+CSV_TYPES = {
+    "invoice": "facture",
+    "credit_note": "avoir",
+    "prepayment": "acompte",
+    "prepayment_credit": "avoir d'acompte",
+    "other": "autre",
+}
 
 
 def _csv_type(inv: Invoice) -> str:

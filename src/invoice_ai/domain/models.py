@@ -19,8 +19,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 Language = Literal["fr", "en"]
-DocumentType = Literal["invoice", "credit_note", "prepayment"]
-"""Facture, avoir (montants à déduire), facture d'acompte."""
+DocumentType = Literal["invoice", "credit_note", "prepayment", "prepayment_credit", "other"]
+"""Facture, avoir (montants à déduire), facture d'acompte, avoir d'acompte, autre document
+(pro forma, devis, bon de commande) qui n'est pas une facture."""
 OperationCategory = Literal["goods", "services", "mixed"]
 """Catégorie de l'opération (mention de la réforme de la facturation électronique)."""
 
@@ -51,6 +52,7 @@ class RawLineItem(_Strict):
     description: str | None = None
     quantity: str | None = None
     unit_price: str | None = None
+    discount: str | None = Field(None, description="Line discount as written (amount or %)")
     amount: str | None = None
 
 
@@ -100,6 +102,9 @@ class RawInvoice(_Strict):
     vat_on_debits: str | None = Field(
         None, description="Mention of the option to pay VAT on debits, as written"
     )
+    disbursements: str | None = Field(
+        None, description="Disbursements (débours) re-invoiced outside VAT, as written"
+    )
     reverse_charge: str | None = Field(
         None, description="Reverse charge mention (autoliquidation, art. 283 CGI), as written"
     )
@@ -127,6 +132,8 @@ class LineItem(_Strict):
     description: str | None = None
     quantity: Decimal | None = None
     unit_price: Decimal | None = None
+    discount: Decimal | None = None
+    """Remise de la ligne, en montant : quantité × prix − remise = montant."""
     amount: Decimal | None = None
 
 
@@ -165,10 +172,12 @@ class Invoice(_Strict):
     vat_on_debits: bool | None = None
     reverse_charge: bool | None = None
     """Autoliquidation : la TVA est due par l'acheteur, pas facturée par le vendeur."""
+    disbursements: Decimal | None = None
+    """Débours refacturés hors TVA : HT + TVA + débours = TTC."""
 
     @property
     def is_credit_note(self) -> bool:
-        return self.document_type == "credit_note"
+        return self.document_type in ("credit_note", "prepayment_credit")
 
 
 Severity = Literal["error", "warning", "info"]

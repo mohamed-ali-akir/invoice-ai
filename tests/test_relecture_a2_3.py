@@ -35,7 +35,12 @@ VALID = date(2026, 6, 15)
 
 @pytest.mark.parametrize(
     ("code", "expected"),
-    [("262", "credit_note"), ("502", "credit_note"), ("503", "credit_note"), ("500", "prepayment")],
+    [
+        ("262", "credit_note"),
+        ("502", "credit_note"),
+        ("503", "prepayment_credit"),
+        ("500", "prepayment"),
+    ],
 )
 def test_french_type_codes_are_known(code: str, expected: str) -> None:
     assert read_einvoice(cii_xml(Sample(type_code=code))).invoice.document_type == expected
@@ -137,9 +142,10 @@ def test_distinct_suppliers_never_share_an_auxiliary_account() -> None:
     )
 
 
-def test_siren_is_the_auxiliary_account_when_known() -> None:
+def test_siren_does_not_split_a_supplier_account() -> None:
     party = Party(name="Etablissements Martin Frères", siren="303265045")
-    assert auxiliary_account(ExportSettings(), party) == "F303265045"
+    same = Party(name="Etablissements Martin Frères")
+    assert auxiliary_account(ExportSettings(), party) == auxiliary_account(ExportSettings(), same)
 
 
 def test_same_reduced_name_is_one_supplier_in_a_batch() -> None:
