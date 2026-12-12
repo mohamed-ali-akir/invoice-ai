@@ -379,8 +379,8 @@ def normalize(raw: RawInvoice) -> Normalized:
 
     lines = []
     for i, item in enumerate(raw.line_items):
-        quantity = amount(f"line_items.{i}.quantity", item.quantity)
-        unit_price = amount(f"line_items.{i}.unit_price", item.unit_price)
+        quantity = amount(f"line_items.{i}.quantity", _without_unit(item.quantity))
+        unit_price = amount(f"line_items.{i}.unit_price", _without_unit(item.unit_price))
         lines.append(
             LineItem(
                 description=clean_text(item.description),
@@ -583,6 +583,22 @@ def _line_discount(
     parsed = parse_amount(text, language)
     _report(issues, path, parsed, text, "amount")
     return _magnitude(parsed.value)
+
+
+NUMBER_WITH_UNIT = re.compile(
+    r"^\s*([-+]?\d[\d\s  .,]*?)\s*(?:€|eur(?:os?)?\b)?\s*(?:ht\b|ttc\b)?\s*"
+    r"(?:/\s*[^\d\s]+|[^\d\s]+)?\s*$",
+    re.I,
+)
+
+
+def _without_unit(text: str | None) -> str | None:
+    """« 3 h », « 2 jours », « 450,00 €/jour » : l'unité écrite après une quantité ou un prix
+    unitaire n'est pas un montant illisible."""
+    if not text or not re.search(r"[^\W\d_]", text):
+        return text
+    found = NUMBER_WITH_UNIT.match(text)
+    return found.group(1).strip() if found else text
 
 
 PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")

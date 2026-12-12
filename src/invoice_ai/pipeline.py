@@ -20,6 +20,7 @@ from invoice_ai.domain.grounding import (
     ground,
     grounding_issues,
     label_issues,
+    title_issues,
 )
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice, Status
 from invoice_ai.domain.normalize import normalize
@@ -169,6 +170,7 @@ def process_document(
         + validate(normalized.invoice, context)
         + grounding_issues(evidence)
         + label_issues(evidence, document)
+        + title_issues(normalized.invoice.document_type, document)
         + currency_issues(normalized.invoice.currency, document)
     )
     decision = decide(issues)
