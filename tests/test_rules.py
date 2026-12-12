@@ -27,7 +27,7 @@ def good_invoice(**changes: object) -> Invoice:
             siret="30326504500011",
             rcs="RCS Lyon 303 265 045",
         ),
-        customer=Party(name="Client SA"),
+        customer=Party(name="Client SA", siren="404833048"),
         late_penalty="taux BCE majoré de 10 points",
         early_payment_discount="pas d'escompte pour paiement anticipé",
         recovery_fee=Decimal(40),
@@ -147,12 +147,17 @@ def test_total_is_checked_against_lines_without_subtotal() -> None:
 @pytest.mark.parametrize("vat", ["CHE123456788TVA", "GB980780684", "FR40303265045"])
 def test_non_eu_vat_numbers_are_checked_by_country(vat: str) -> None:
     vendor = good_invoice().vendor.model_copy(update={"name": "X", "vat_id": vat})
-    assert validate(good_invoice(vendor=vendor), CTX) == []
+    issues = validate(good_invoice(vendor=vendor), CTX)
+    # Un fournisseur étranger qui facture de la TVA reçoit en plus la remarque « TVA étrangère ».
+    assert [i for i in issues if i.code != "foreign_vat"] == []
 
 
 def test_vat_from_country_without_checksum_is_only_noted() -> None:
     issues = validate(good_invoice(vendor=Party(name="X", vat_id="US123456789")), CTX)
-    assert [(i.code, i.severity) for i in issues] == [("unverifiable_vat", "info")]
+    assert [(i.code, i.severity) for i in issues] == [
+        ("unverifiable_vat", "info"),
+        ("foreign_vat", "info"),
+    ]
     assert decide(issues).status == "approved"
 
 

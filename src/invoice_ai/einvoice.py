@@ -360,6 +360,23 @@ def _date(text: str | None) -> date | None:
         raise EInvoiceError("XML : date illisible") from exc
 
 
+def _note(bt: dict[str, Any], subject: str) -> str | None:
+    """Note du document (BG-1) au code de sujet donné (BT-21, UNTDID 4451) : PMD pénalités de
+    retard, PMT indemnité forfaitaire, AAB escompte, ABL mentions légales (RCS)."""
+    texts = [
+        _str(n.get("BT-22"))
+        for n in bt.get("BG-1") or []
+        if isinstance(n, dict) and _str(n.get("BT-21")) == subject
+    ]
+    found = [t for t in texts if t]
+    return " ".join(found) if found else None
+
+
+def _fee(text: str | None) -> Decimal | None:
+    found = re.search(r"\d+(?:[.,]\d{1,2})?", text or "")
+    return Decimal(found.group(0).replace(",", ".")) if found else None
+
+
 def _clean(party: RawParty) -> Party:
     def compact(text: str | None) -> str | None:
         return re.sub(r"\s", "", text).upper() if text else None
@@ -380,7 +397,7 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
         invoice_date=_date(raw.invoice_date),
         due_date=_date(raw.due_date),
         currency=raw.currency.upper() if raw.currency else None,
-        vendor=_clean(raw.vendor),
+        vendor=_clean(raw.vendor).model_copy(update={"rcs": _note(bt, "ABL")}),
         customer=_clean(raw.customer),
         subtotal=_decimal(raw.subtotal),
         tax_rate=_decimal(raw.tax_rate),
@@ -398,6 +415,9 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
         charges=_decimal(raw.charges),
         prepaid=_decimal(raw.prepaid),
         amount_due=_decimal(raw.amount_due),
+        late_penalty=_note(bt, "PMD"),
+        early_payment_discount=_note(bt, "AAB"),
+        recovery_fee=_fee(_note(bt, "PMT")),
         delivery_address=raw.delivery_address,
         line_items=[
             LineItem(

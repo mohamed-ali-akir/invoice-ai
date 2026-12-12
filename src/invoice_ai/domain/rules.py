@@ -74,6 +74,7 @@ RULE_CODES = frozenset(
         "amount_over_threshold",
         "vat_breakdown_mismatch",
         "not_an_invoice",
+        "foreign_vat",
         "reverse_charge",
         "credit_note",
         "credit_note_without_reference",
@@ -539,6 +540,28 @@ def is_reverse_charge(inv: Invoice) -> bool:
     return prefix in EU_VAT_PREFIXES and no_vat
 
 
+def has_foreign_vat(inv: Invoice) -> bool:
+    """Fournisseur identifié dans un autre pays (n° de TVA non français) qui facture de la TVA :
+    cette TVA n'est pas déductible sur la déclaration française."""
+    prefix = (inv.vendor.vat_id or "").upper()[:2]
+    tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv)
+    return len(prefix) == 2 and prefix.isalpha() and prefix != "FR" and bool(tax)
+
+
+def foreign_vat(inv: Invoice, _: RuleContext) -> list[Issue]:
+    if not has_foreign_vat(inv):
+        return []
+    return [
+        _issue(
+            "foreign_vat",
+            "tax_amount",
+            "info",
+            f"TVA étrangère ({(inv.vendor.vat_id or '')[:2].upper()}) : non déductible en France, "
+            "passée en charge à l'export ; elle se récupère, le cas échéant, auprès de ce pays",
+        )
+    ]
+
+
 def not_an_invoice(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Pro forma, devis, bon de commande : rien à comptabiliser, un humain décide."""
     if inv.document_type != "other":
@@ -713,7 +736,8 @@ def reform_mentions(inv: Invoice, _: RuleContext) -> list[Issue]:
     if not _french_vendor(inv):
         return []
     issues: list[Issue] = []
-    french_customer = (inv.customer.vat_id or "").upper().startswith("FR")
+    customer_vat = (inv.customer.vat_id or "").upper()
+    french_customer = not customer_vat or customer_vat.startswith("FR")
     missing = []
     if french_customer and not (inv.customer.siren or inv.customer.siret):
         missing.append("SIREN du client")
@@ -761,6 +785,7 @@ RULES: tuple[Rule, ...] = (
     not_near_duplicate,
     vat_breakdown_consistent,
     not_an_invoice,
+    foreign_vat,
     reverse_charge_declared,
     credit_note_confirmed,
     credit_note_has_reference,

@@ -16,7 +16,7 @@ from datetime import date
 from decimal import Decimal
 
 from invoice_ai.domain.models import Invoice, Party
-from invoice_ai.domain.rules import TOLERANCE, breakdown_tax, is_reverse_charge
+from invoice_ai.domain.rules import TOLERANCE, breakdown_tax, has_foreign_vat, is_reverse_charge
 
 FEC_COLUMNS = (
     "JournalCode",
@@ -199,6 +199,10 @@ def purchase_entries(
         debit, credit = _side(total, debit_when_positive=False)
         entries.append(_supplier(settings, inv.vendor, label, debit, credit))
         return entries
+    if has_foreign_vat(inv):
+        # TVA d'un autre pays : non déductible sur la déclaration française, elle fait partie
+        # de la charge (elle se récupère, le cas échéant, auprès de ce pays).
+        subtotal, tax = subtotal + tax, ZERO
     debit, credit = _side(subtotal, debit_when_positive=True)
     entries = [Entry(settings.expense_account, settings.expense_label, debit, credit, label)]
     if tax != 0:
@@ -218,13 +222,17 @@ def purchase_entries(
         debit, credit = _side(gap, debit_when_positive=True)
         entries.append(Entry(account, settings.rounding_label, debit, credit, label))
     prepaid = (inv.prepaid or ZERO) * (-1 if total < 0 else 1)  # même sens que le TTC
+    if abs(prepaid) >= abs(total):
+        # Déjà payée (carte, prélèvement) : la dette reste au 401, le règlement la soldera.
+        prepaid = ZERO
     if prepaid:
         debit, credit = _side(prepaid, debit_when_positive=False)
         entries.append(
             Entry(settings.prepayment_account, settings.prepayment_label, debit, credit, label)
         )
-    debit, credit = _side(total - prepaid, debit_when_positive=False)
-    entries.append(_supplier(settings, inv.vendor, label, debit, credit))
+    if total - prepaid:
+        debit, credit = _side(total - prepaid, debit_when_positive=False)
+        entries.append(_supplier(settings, inv.vendor, label, debit, credit))
     return entries
 
 

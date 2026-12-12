@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
-from invoice_ai.domain.models import Issue, RawInvoice
-from invoice_ai.domain.normalize import SYMBOLS, WORDS
+from invoice_ai.domain.models import DocumentType, Issue, RawInvoice
+from invoice_ai.domain.normalize import SYMBOLS, WORDS, document_type
 
 FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
 VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
@@ -205,14 +205,41 @@ def grounding_issues(evidence: dict[str, FieldEvidence]) -> list[Issue]:
 LABELS: tuple[tuple[str, str], ...] = (
     (r"n[°o*º]\s*(de\s+)?facture|facture\s*n[°o*º]|invoice\s*(#|no\b\.?|number|n[°o])", "invoice_number"),
     (r"date\s+(de\s+(la\s+)?facture|d['’][ée]mission)|invoice\s+date|\bdate\b", "invoice_date"),
-    (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)", "due_date"),
+    (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
+     r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)", "due_date"),
     (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b", "purchase_order"),
-    (r"total\s+ht|sub\s*-?\s*total|sous[\s-]total", "subtotal"),
-    (r"\btva\b|\bvat\b|sales\s+tax|\btax\b", "tax_amount"),
-    (r"total\s+ttc|total\s+due|amount\s+due|net\s+[àa]\s+payer|\btotal\b", "total"),
+    (r"(total|montant)(\s+net)?\s+(h\.?\s*t\b\.?|hors\s+tax\w*)|sub\s*-?\s*total|sous[\s-]total", "subtotal"),
+    (r"\bt\.?\s*v\.?\s*a\b\.?|\bvat\b|sales\s+tax|\btax\b", "tax_amount"),
+    (r"total\s+t\.?\s*t\.?\s*c\b\.?|total\s+due|amount\s+due|net\s+[àa]\s+payer|\btotal\b", "total"),
 )  # fmt: skip
 LABELLED_FIELDS = frozenset(field for _, field in LABELS)
 CUSTOMER_LABEL = re.compile(r"factur[ée]\s+[àa]|bill(ed)?\s+to|\bclient\b|\bcustomer\b", re.I)
+
+
+TITLE_LINES = 6
+"""Le titre d'une facture est dans ses premières lignes ; plus bas, « acompte versé » ou « avoir »
+sont des montants, pas le type du document."""
+
+
+def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue]:
+    """Le type lu par le modèle est recoupé avec le haut de la première page : un « FACTURE
+    D'ACOMPTE » ou un « AVOIR » lu comme simple facture (titre tronqué ou omis) part en révision,
+    sinon l'acompte passerait en charge et l'avoir en achat."""
+    if kind not in (None, "invoice") or not document.pages:
+        return []
+    lines = document.pages[0].lines()[:TITLE_LINES]
+    found = document_type("\n".join(" ".join(w.text for w in line) for line in lines))
+    if found in (None, "invoice", "other"):
+        return []
+    return [
+        Issue(
+            code="document_type_unconfirmed",
+            field="document_type",
+            severity="warning",
+            message=f"le haut de la page annonce un document de type « {found} », "
+            f"lu comme « {kind or 'inconnu'} » : à vérifier",
+        )
+    ]
 
 
 def nearest_label(text: str) -> str | None:
