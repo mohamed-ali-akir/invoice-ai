@@ -150,3 +150,45 @@ def facturx_pdf(path: Path, xml_from: Sample = DEFAULT, shown: Sample | None = N
     pdf = generate_from_binary(visible_pdf(shown or xml_from), cii_xml(xml_from), check_xsd=True)
     path.write_bytes(pdf)
     return path
+
+
+def text_pdf(path: Path, lines: list[str], xml_from: Sample = DEFAULT) -> Path:
+    """PDF Factur-X dont la page montre exactement `lines` (cas construits par la relecture)."""
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf)
+    for i, line in enumerate(lines):
+        c.drawString(72, 760 - 22 * i, line)
+    c.save()
+    path.write_bytes(generate_from_binary(buf.getvalue(), cii_xml(xml_from), check_xsd=True))
+    return path
+
+
+def flate_bomb_pdf(path: Path, size: int) -> Path:
+    """PDF dont la pièce jointe `factur-x.xml` est un flux FlateDecode qui se décompresse en `size`
+    octets de zéros (bombe de décompression : environ 1000 fois sa taille compressée)."""
+    import zlib
+
+    packer = zlib.compressobj(9)
+    chunk = b"\0" * (1 << 20)
+    comp = b"".join(packer.compress(chunk) for _ in range(size >> 20)) + packer.flush()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(factur-x.xml) 4 0 R] >> >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /EF << /F 5 0 R >> >>",
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    offsets.append(len(out))
+    out += b"5 0 obj\n<< /Type /EmbeddedFile /Filter /FlateDecode /Length %d >>\nstream\n" % len(
+        comp
+    )
+    out += comp + b"\nendstream\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
+    path.write_bytes(bytes(out))
+    return path
