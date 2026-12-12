@@ -116,12 +116,14 @@ FULL = RawInvoice(
     amount_due="90,00",
     recovery_fee="40",
     charges="12,00",
+    disbursements="8,00",
+    retention="6,00",
     document_type="Facture",
 )
 FULL_TEXT = (
     "Durand\nFAC-1\n01/02/2026\n03/04/2026\nFR40303265045\nFR7630006000011234567890189\n"
     "100,00\n20,00\n120,00\nPO-77\nClient SA\nEUR\n303265045\n30326504500011\n404833048\n"
-    "FAC-0\n5,00\n30,00\n90,00\n40\n12,00\nFacture"
+    "FAC-0\n5,00\n30,00\n90,00\n40\n12,00\n8,00\n6,00\nFacture"
 )
 
 

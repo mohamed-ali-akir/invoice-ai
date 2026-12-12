@@ -46,6 +46,8 @@ GROUNDED_FIELDS = (
     "prepaid",
     "amount_due",
     "recovery_fee",
+    "disbursements",
+    "retention",
 )
 """Champs dont on contrôle l'ancrage. Les identifiants, dates et montants doivent figurer
 exactement (un chiffre de différence = valeur non ancrée) ; les adresses et descriptions, longues
@@ -129,6 +131,8 @@ def raw_fields(raw: RawInvoice) -> dict[str, str]:
         "prepaid": raw.prepaid,
         "amount_due": raw.amount_due,
         "recovery_fee": raw.recovery_fee,
+        "disbursements": raw.disbursements,
+        "retention": raw.retention,
     }
     for i, vat in enumerate(raw.vat_breakdown):
         values[f"vat_breakdown.{i}.base"] = vat.base

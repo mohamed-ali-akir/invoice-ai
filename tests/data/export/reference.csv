@@ -1,4 +1,4 @@
-id;numero;date;echeance;fournisseur;tva_fournisseur;iban;ht;taux;tva;ttc;devise;type;facture_origine
-1;F-1;2026-06-01;2026-07-01;Durand SAS;FR40303265045;FR1420041010050500013M02606;100,00;20,00;20,00;120,00;EUR;facture;
-2;AV-2;2026-06-01;2026-07-01;Martin et fils;FR40303265045;FR1420041010050500013M02606;-50,00;20,00;-10,00;-60,00;EUR;avoir;
-3;F-3;2026-06-02;;"'=Cmd ""x""; suite";;;10,00;;0,55;10,55;EUR;facture;
+id;numero;date;echeance;fournisseur;tva_fournisseur;iban;ht;taux;tva;ttc;devise;type;facture_origine;acompte;retenue;net_a_payer
+1;F-1;2026-06-01;2026-07-01;Durand SAS;FR40303265045;FR1420041010050500013M02606;100,00;20,00;20,00;120,00;EUR;facture;;;;
+2;AV-2;2026-06-01;2026-07-01;Martin et fils;FR40303265045;FR1420041010050500013M02606;-50,00;20,00;-10,00;-60,00;EUR;avoir;;;;
+3;F-3;2026-06-02;;"'=Cmd ""x""; suite";;;10,00;;0,55;10,55;EUR;facture;;;;

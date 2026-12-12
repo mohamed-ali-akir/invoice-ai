@@ -40,8 +40,10 @@ Rules:
 - document_type = the document title as written (Facture, Avoir, Facture d'acompte, Invoice,
   Credit note). refers_to = the original invoice number a credit note refers to.
 - vat_breakdown: one entry per VAT rate when the invoice shows a VAT summary table.
-- line_items[].discount = the line discount as written (amount or "10 %"), if the line has one.
+- line_items[].discount = the line discount as written (amount or "10 %"), if the line has one;
+  line_items[].charge = a line charge (éco-participation) as written, if any.
 - disbursements = disbursements (débours) re-invoiced outside VAT, if any.
+- retention = the retention / holdback (retenue de garantie) withheld from the amount due, if any.
 - reverse_charge = the reverse charge mention as written (Autoliquidation, art. 283-2 du CGI,
   Reverse charge), if any.
 - subtotal = the amount before tax (Total HT / Subtotal). tax_amount = the tax amount

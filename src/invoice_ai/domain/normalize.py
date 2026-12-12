@@ -387,6 +387,7 @@ def normalize(raw: RawInvoice) -> Normalized:
                 quantity=quantity,
                 unit_price=unit_price,
                 discount=_line_discount(issues, i, item.discount, quantity, unit_price, language),
+                charge=_magnitude(amount(f"line_items.{i}.charge", item.charge)),
                 amount=amount(f"line_items.{i}.amount", item.amount),
             )
         )
@@ -414,10 +415,15 @@ def normalize(raw: RawInvoice) -> Normalized:
             )
             for i, vat in enumerate(raw.vat_breakdown)
         ],
-        discount=_magnitude(amount("discount", raw.discount)),
+        discount=(
+            _percent_discount(issues, raw.discount, lines, language)
+            if raw.discount and "%" in raw.discount
+            else _magnitude(amount("discount", raw.discount))
+        ),
         charges=_magnitude(amount("charges", raw.charges)),
         prepaid=_magnitude(amount("prepaid", raw.prepaid)),
         disbursements=_magnitude(amount("disbursements", raw.disbursements)),
+        retention=_magnitude(amount("retention", raw.retention)),
         amount_due=amount("amount_due", raw.amount_due),
         late_penalty=clean_text(raw.late_penalty),
         early_payment_discount=clean_text(raw.early_payment_discount),
@@ -577,6 +583,24 @@ def _line_discount(
     parsed = parse_amount(text, language)
     _report(issues, path, parsed, text, "amount")
     return _magnitude(parsed.value)
+
+
+PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+
+def _percent_discount(
+    issues: list[Issue], text: str, lines: list[LineItem], language: Language | None
+) -> Decimal | None:
+    """Remise globale écrite en pourcentage (« Remise 5 % ») : ramenée en montant sur la somme
+    des lignes. Sans lignes complètes, elle reste inconnue et la somme des lignes n'est pas
+    recoupée contre elle."""
+    found = PERCENT.search(text)
+    rate = _rate(issues, "discount", found.group(0) if found else text, language)
+    amounts = [line.amount for line in lines]
+    if rate is None or not amounts or any(a is None for a in amounts):
+        return None
+    base = sum((a for a in amounts if a is not None), Decimal(0))
+    return (abs(base) * abs(rate) / 100).quantize(Decimal("0.01"))
 
 
 def _magnitude(value: Decimal | None) -> Decimal | None:
