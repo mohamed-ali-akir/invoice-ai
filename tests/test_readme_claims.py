@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from invoice_ai.cli import build_parser
 from invoice_ai.worker import Worker
+from tests.einvoice_samples import cii_xml
 from tests.test_api import app_parts, invoice  # noqa: F401  (fixtures pytest)
 
 SUBJECTS = {
@@ -25,13 +26,17 @@ SUBJECTS = {
 }
 
 
-def test_factur_x_xml_is_refused_at_upload(
+def test_factur_x_xml_is_accepted_at_upload_and_read_without_llm(
     app_parts: tuple[TestClient, Worker],  # noqa: F811
 ) -> None:
-    client, _ = app_parts
-    xml = b'<?xml version="1.0"?><rsm:CrossIndustryInvoice/>'
-    response = client.post("/api/documents", files=[("files", ("facture.xml", xml))])
-    assert response.status_code == 415
+    client, worker = app_parts
+    response = client.post("/api/documents", files=[("files", ("facture.xml", cii_xml()))])
+    assert response.status_code in (200, 201, 202), response.text
+    assert worker.process_one()
+    detail = client.get(f"/api/documents/{response.json()[0]['id']}").json()
+    assert detail["status"] != "failed", detail
+    not_xml = client.post("/api/documents", files=[("files", ("facture.xml", b"%PDF-1.7"))])
+    assert not_xml.status_code == 415
 
 
 def test_there_is_no_mailbox_command() -> None:

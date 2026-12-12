@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-SourceKind = Literal["text_layer", "ocr"]
+SourceKind = Literal["text_layer", "ocr", "xml"]
 
 
 @dataclass(frozen=True)

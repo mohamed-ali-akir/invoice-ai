@@ -56,6 +56,25 @@ jobs:
           grep -q "modèle absent" health.json
       - name: Message clair au démarrage dans les journaux
         run: docker compose logs app | tee app.log && grep -qE "attention.*(ollama|modele)" app.log
+      - name: Facture Factur-X traitée de bout en bout (sans LLM)
+        run: |
+          python -m pip install --quiet factur-x reportlab
+          PYTHONPATH=. python -c "from pathlib import Path; from tests.einvoice_samples import facturx_pdf; facturx_pdf(Path('fx.pdf'))"
+          printf 'ci-mot-de-passe-long-42\n' | docker compose exec -T app invoice-ai user add ci --role approver --password-stdin --data /data
+          curl -sf -c jar -o /dev/null -d 'username=ci&password=ci-mot-de-passe-long-42' http://127.0.0.1:8000/login
+          id=$(curl -sf -b jar -F 'files=@fx.pdf;type=application/pdf' http://127.0.0.1:8000/api/documents | python -c "import json,sys; print(json.load(sys.stdin)[0]['id'])")
+          for i in $(seq 1 60); do
+            curl -sf -b jar "http://127.0.0.1:8000/api/documents/$id" -o doc.json
+            python -c "import json,sys; sys.exit(json.load(open('doc.json'))['status'] in ('queued','processing'))" && break
+            sleep 2
+          done
+          python - <<'PY'
+          import json
+          doc = json.load(open("doc.json"))
+          print({k: doc.get(k) for k in ("status", "model", "error")})
+          assert doc["status"] != "failed", doc.get("error")
+          assert str(doc.get("model", "")).startswith("xml:factur-x"), doc.get("model")
+          PY
       - name: Journaux en cas d'échec
         if: failure()
         run: docker compose logs

@@ -70,7 +70,7 @@ class Worker:
                 status = "failed"
             else:
                 assert result.document is not None
-                for number, image in enumerate(loaded[0].images, start=1):
+                for number, image in enumerate(loaded[0].images if loaded else (), start=1):
                     target = page_image_path(Path(row.path).parent, document_id, number)
                     image.convert("RGB").save(target, quality=85)
                 status = self.store.save_result(
@@ -83,7 +83,7 @@ class Worker:
                     confidence=result.field_confidence(),
                     document=result.document,
                     timings=result.timings,
-                    model=self.model,
+                    model=result.structured or self.model,
                 )
         except Exception as exc:  # un bug ne doit pas tuer le travailleur ni bloquer la file
             # Journal : type et pile d'appels seulement ; le message d'une exception peut

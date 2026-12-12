@@ -25,6 +25,8 @@ from invoice_ai.domain.models import Invoice, Issue, RawInvoice, Status
 from invoice_ai.domain.normalize import normalize
 from invoice_ai.domain.patterns import fill_missing_ids
 from invoice_ai.domain.rules import RuleContext, validate
+from invoice_ai.domain.structured import document_type_issues, xml_visible_issues
+from invoice_ai.einvoice import EInvoiceError, embedded_xml, read_einvoice, read_xml_file
 from invoice_ai.extraction.extractor import ExtractionError, Extractor
 from invoice_ai.extraction.ollama import OllamaError
 
@@ -44,16 +46,35 @@ class Result:
     error: str | None = None
     retryable: bool = False
     """Échec passager (serveur du modèle injoignable) : le document peut repartir en file."""
+    structured: str | None = None
+    """Facture lue dans son XML (`xml:factur-x/en16931`, `xml:ubl/en16931`) : aucun LLM."""
 
     def field_confidence(self) -> dict[str, float]:
         """Confiance par champ (0..1) : ancrage × confiance OCR, ramenée à 0 si une règle le met
-        en erreur."""
+        en erreur. Une valeur lue dans le XML vaut 1."""
         confidence = {path: ev.confidence for path, ev in self.evidence.items()}
+        if self.structured and self.invoice is not None:
+            confidence = {path: 1.0 for path in STRUCTURED_FIELDS}
         for issue in self.issues:
             if issue.field and issue.severity == "error":
                 confidence[issue.field] = 0.0
         return confidence
 
+
+STRUCTURED_FIELDS = (
+    "invoice_number",
+    "invoice_date",
+    "due_date",
+    "currency",
+    "vendor.name",
+    "vendor.vat_id",
+    "vendor.iban",
+    "customer.name",
+    "subtotal",
+    "tax_rate",
+    "tax_amount",
+    "total",
+)
 
 HIDDEN_SAMPLE_CHARS = 40
 """Longueur de l'extrait de texte invisible cité dans le message."""
@@ -103,6 +124,19 @@ def process_document(
             timings[step] = time.perf_counter() - start
 
     source = str(path)
+    suffix = path.suffix.lower()
+    xml: bytes | None = None
+    try:
+        if suffix == ".xml":
+            xml = timed("xml", lambda: read_xml_file(path))
+        elif suffix == ".pdf":
+            xml = embedded_xml(path)
+    except EInvoiceError as exc:
+        return Result(source, "failed", timings=timings, error=str(exc))
+    except (OSError, ValueError, RuntimeError) as exc:
+        return Result(source, "failed", timings=timings, error=f"lecture impossible : {exc}")
+    if xml is not None:
+        return _structured(source, path, xml, loader=loader, context=context, timings=timings)
     try:
         document = timed("ocr", lambda: loader(path))
     except (OSError, ValueError, RuntimeError) as exc:
@@ -147,4 +181,46 @@ def process_document(
         evidence=evidence,
         document=document,
         timings=timings,
+    )
+
+
+def _structured(
+    source: str,
+    path: Path,
+    xml: bytes,
+    *,
+    loader: Loader,
+    context: RuleContext,
+    timings: dict[str, float],
+) -> Result:
+    """Facture électronique : le XML fait foi, aucun appel au LLM. Pour un PDF Factur-X, le texte
+    visible est lu aussi (couche texte ou OCR) et comparé au XML."""
+    try:
+        einvoice = read_einvoice(xml)
+    except EInvoiceError as exc:
+        return Result(source, "failed", timings=timings, error=str(exc))
+    issues = document_type_issues(einvoice.type_code)
+    if path.suffix.lower() == ".xml":
+        document = OcrDocument(source=source, kind="xml", pages=())
+    else:
+        try:
+            document = loader(path)
+        except (OSError, ValueError, RuntimeError):
+            document = OcrDocument(source=source, kind="xml", pages=())
+        issues += (
+            hidden_text_issues(document)
+            + text_layer_mismatch_issues(document)
+            + xml_visible_issues(einvoice.invoice, document.text)
+        )
+    issues += validate(einvoice.invoice, context)
+    decision = decide(issues)
+    return Result(
+        source=source,
+        status=decision.status,
+        raw=einvoice.raw,
+        invoice=einvoice.invoice,
+        issues=issues,
+        document=document,
+        timings=timings,
+        structured=f"xml:{einvoice.flavor}/{einvoice.level}",
     )
