@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from PIL import Image
 
 from invoice_ai.domain.document import BBox, OcrPage, OcrWord
@@ -86,6 +87,18 @@ def read_pages(path: Path) -> list[PdfPage]:
             pdf.close()
 
 
+def _chars(textpage: pdfium.PdfTextPage, count: int) -> str:
+    """Un caractère par indice, aligné sur `get_charbox(i)`. `get_text_range` peut rendre un texte
+    plus court que le nombre de caractères (caractères générés par pdfium omis) : sur un vrai PDF
+    Factur-X de la FNFE, le texte et les boîtes se décalaient. Une moitié de paire UTF-16 isolée
+    devient U+FFFD."""
+    out = []
+    for index in range(count):
+        code = pdfium_c.FPDFText_GetUnicode(textpage.raw, index)
+        out.append("\ufffd" if 0xD800 <= code <= 0xDFFF else chr(code))
+    return "".join(out)
+
+
 def _words_from_chars(text: str, boxes: list[CharBox]) -> list[tuple[str, CharBox]]:
     """Coupe la suite de caractères en mots sur les blancs ; boîte d'un mot = union des caractères."""
     words: list[tuple[str, CharBox]] = []
@@ -115,7 +128,7 @@ def text_layer_page(page: pdfium.PdfPage, number: int, dpi: int = RENDER_DPI) ->
     page_width, page_height = page.get_size()
     textpage = page.get_textpage()
     count = textpage.count_chars()
-    text = textpage.get_text_range(0, count)
+    text = _chars(textpage, count)
     boxes = [textpage.get_charbox(i) for i in range(count)]
     raw = _words_from_chars(text, boxes)
 
