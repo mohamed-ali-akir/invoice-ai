@@ -377,15 +377,19 @@ def normalize(raw: RawInvoice) -> Normalized:
     rate = parse_rate(raw.tax_rate, language)
     _report(issues, "tax_rate", rate, raw.tax_rate, "rate")
 
-    lines = [
-        LineItem(
-            description=clean_text(item.description),
-            quantity=amount(f"line_items.{i}.quantity", item.quantity),
-            unit_price=amount(f"line_items.{i}.unit_price", item.unit_price),
-            amount=amount(f"line_items.{i}.amount", item.amount),
+    lines = []
+    for i, item in enumerate(raw.line_items):
+        quantity = amount(f"line_items.{i}.quantity", item.quantity)
+        unit_price = amount(f"line_items.{i}.unit_price", item.unit_price)
+        lines.append(
+            LineItem(
+                description=clean_text(item.description),
+                quantity=quantity,
+                unit_price=unit_price,
+                discount=_line_discount(issues, i, item.discount, quantity, unit_price, language),
+                amount=amount(f"line_items.{i}.amount", item.amount),
+            )
         )
-        for i, item in enumerate(raw.line_items)
-    ]
     invoice = Invoice(
         language=language,
         invoice_number=clean_text(raw.invoice_number),
@@ -400,7 +404,7 @@ def normalize(raw: RawInvoice) -> Normalized:
         total=amount("total", raw.total),
         purchase_order=clean_text(raw.purchase_order),
         line_items=lines,
-        document_type=document_type(raw.document_type),
+        document_type=_document_type(issues, raw.document_type),
         refers_to=clean_text(raw.refers_to),
         vat_breakdown=[
             VatLine(
@@ -413,6 +417,7 @@ def normalize(raw: RawInvoice) -> Normalized:
         discount=_magnitude(amount("discount", raw.discount)),
         charges=_magnitude(amount("charges", raw.charges)),
         prepaid=_magnitude(amount("prepaid", raw.prepaid)),
+        disbursements=_magnitude(amount("disbursements", raw.disbursements)),
         amount_due=amount("amount_due", raw.amount_due),
         late_penalty=clean_text(raw.late_penalty),
         early_payment_discount=clean_text(raw.early_payment_discount),
@@ -433,7 +438,25 @@ def _rate(
     return parsed.value
 
 
+PRO_FORMA = re.compile(r"pro\s*-?\s*forma", re.I)
+"""« Facture pro forma » n'est pas une facture, où que la mention se trouve dans le titre."""
 DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
+    (
+        re.compile(
+            r"avoirs?\s+(?:d['’ ]?\s*|sur\s+(?:facture\s+d['’ ]?\s*)?)acompte"
+            r"|credit\s+note\s+(?:on|for)\s+(?:a\s+)?(?:deposit|down\s*payment)",
+            re.I,
+        ),
+        "prepayment_credit",
+    ),
+    (
+        re.compile(
+            r"\bdevis\b|\bquote\b|quotation|bon\s+de\s+commande|purchase\s+order"
+            r"|bon\s+de\s+livraison|delivery\s+note",
+            re.I,
+        ),
+        "other",
+    ),
     (
         re.compile(
             r"facture\s+d['’ ]?\s*avoir|\bavoirs?\b|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
@@ -459,6 +482,8 @@ def document_type(text: str | None) -> DocumentType | None:
     acompte. Un titre inconnu donne None (traité comme une facture, sans deviner)."""
     if not text:
         return None
+    if PRO_FORMA.search(text):
+        return "other"
     found = [
         (match.start(), -(match.end() - match.start()), kind)
         for pattern, kind in DOCUMENT_TITLES
@@ -507,7 +532,8 @@ def vat_on_debits(text: str | None) -> bool | None:
 
 REVERSE_CHARGE = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
-    r"|article\s+196\b",
+    r"|article\s+196\b|intra[-\s]?communautaire|intra[-\s]?community|\b262\s*ter\b"
+    r"|art(?:icle|\.)?\s*138\b",
     re.I,
 )
 
@@ -515,6 +541,42 @@ REVERSE_CHARGE = re.compile(
 def reverse_charge(*texts: str | None) -> bool | None:
     """Mention d'autoliquidation (dans sa propre zone ou à la place du taux) : True ; sinon None."""
     return True if any(t and REVERSE_CHARGE.search(t) for t in texts) else None
+
+
+def _document_type(issues: list[Issue], text: str | None) -> DocumentType | None:
+    kind = document_type(text)
+    if kind is None and text and text.strip():
+        issues.append(
+            Issue(
+                code="unknown_document_type",
+                field="document_type",
+                severity="warning",
+                message=f"titre « {clean_text(text)} » : type de document inconnu, à préciser",
+            )
+        )
+    return kind
+
+
+def _line_discount(
+    issues: list[Issue],
+    i: int,
+    text: str | None,
+    quantity: Decimal | None,
+    unit_price: Decimal | None,
+    language: Language | None,
+) -> Decimal | None:
+    """Remise de ligne en montant ; « 10 % » est ramené en montant sur quantité × prix."""
+    if not text or not text.strip():
+        return None
+    path = f"line_items.{i}.discount"
+    if "%" in text:
+        rate = _rate(issues, path, text, language)
+        if rate is None or quantity is None or unit_price is None:
+            return None
+        return (quantity * unit_price * abs(rate) / 100).quantize(Decimal("0.01"))
+    parsed = parse_amount(text, language)
+    _report(issues, path, parsed, text, "amount")
+    return _magnitude(parsed.value)
 
 
 def _magnitude(value: Decimal | None) -> Decimal | None:

@@ -23,7 +23,7 @@ DOCUMENT_TYPES: dict[str, DocumentType] = {
     "262": "credit_note",
     "396": "credit_note",
     "502": "credit_note",
-    "503": "credit_note",
+    "503": "prepayment_credit",
     "532": "credit_note",
     "386": "prepayment",
     "500": "prepayment",

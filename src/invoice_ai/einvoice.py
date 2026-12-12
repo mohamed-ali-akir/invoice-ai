@@ -311,11 +311,21 @@ def _raw(bt: dict[str, Any]) -> RawInvoice:
                 description=_str(line.get("BT-153")),
                 quantity=_str(line.get("BT-129")),
                 unit_price=_unit_price(line.get("BT-146"), line.get("BT-149")),
+                discount=_line_allowances(line),
                 amount=_str(line.get("BT-131")),
             )
             for line in lines
         ],
     )
+
+
+def _line_allowances(line: dict[str, Any]) -> str | None:
+    """Somme des remises de la ligne (BG-27 ; montant BT-136, clé « amount » du parseur)."""
+    amounts = [
+        _decimal(_str(a.get("amount"))) for a in line.get("BG-27") or [] if isinstance(a, dict)
+    ]
+    found = [a for a in amounts if a is not None]
+    return str(sum(found, Decimal(0))) if found else None
 
 
 def _unit_price(price: Any, base_quantity: Any) -> str | None:
@@ -392,6 +402,7 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
                 description=line.description,
                 quantity=_decimal(line.quantity),
                 unit_price=_decimal(line.unit_price),
+                discount=_decimal(line.discount),
                 amount=_decimal(line.amount),
             )
             for line in raw.line_items
