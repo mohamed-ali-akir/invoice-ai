@@ -34,6 +34,8 @@ Rules:
 - vendor = the company that ISSUES the invoice (seller). customer = the company billed (buyer,
   often after "Bill to" / "Facturé à" / "Client").
 - invoice_number is the invoice identifier only, without its label (not "Invoice #", not "N°").
+- An invoice without VAT ("TVA non applicable, art. 293 B du CGI", exempt) may show only a
+  "Total HT": copy that amount as both subtotal and total.
 - total = the total amount taxes included (Total TTC / Total due / Amount due). If deposits
   (acomptes) are deducted, total is the amount BEFORE that deduction, prepaid is the deposits
   and amount_due is the "Net à payer" after it.

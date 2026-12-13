@@ -240,9 +240,11 @@ LABELS: tuple[tuple[str, str], ...] = (
     (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
      r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)", "due_date"),
     (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b", "purchase_order"),
-    (r"(total|montant)(\s+net)?\s+(h\.?\s*t\b\.?|hors\s+tax\w*)|sub\s*-?\s*total|sous[\s-]total", "subtotal"),
+    (r"(total|montant)(\s+net)?\s+(h\.?\s*t\b\.?|hors\s+tax\w*)|sub\s*-?\s*total|sous[\s-]total"
+     r"|hors\s+t\.?\s*v\.?\s*a\b\.?|excl\w*\.?\s+(of\s+)?(vat|tax)", "subtotal"),
     (r"\bt\.?\s*v\.?\s*a\b\.?|\bvat\b|sales\s+tax|\btax\b", "tax_amount"),
-    (r"total\s+t\.?\s*t\.?\s*c\b\.?|total\s+due|amount\s+due|net\s+[àa]\s+payer|\btotal\b", "total"),
+    (r"total\s+t\.?\s*t\.?\s*c\b\.?|total\s+due|amount\s+due|net\s+[àa]\s+payer|\btotal\b"
+     r"|t\.?\s*v\.?\s*a\.?\s+(incluse|comprise)|incl\w*\.?\s+(of\s+)?(vat|tax)", "total"),
 )  # fmt: skip
 LABELLED_FIELDS = frozenset(field for _, field in LABELS)
 CUSTOMER_LABEL = re.compile(r"factur[ée]\s+[àa]|bill(ed)?\s+to|\bclient\b|\bcustomer\b", re.I)
@@ -316,7 +318,13 @@ AMOUNT_DUE_TEXT = re.compile(
 différent du TTC lu trahit un acompte non lu."""
 
 
-DEPOSIT_AMOUNT = re.compile(r"[^\n]*?" + CENTS_AMOUNT)
+DEPOSIT_AMOUNT = re.compile(
+    r"(?:(?!indemnit|recouvrement|p[ée]nalit|escompte|total|net\b|frais)[^\n]){0,40}?"
+    + CENTS_AMOUNT,
+    re.I,
+)
+"""Le montant suit l'acompte de près, sans autre étiquette entre eux : dans « Acompte versé non
+remboursable. Indemnité forfaitaire : 40,00 € », 40,00 est l'indemnité."""
 
 
 def _deposit_mentioned(text: str) -> bool:
@@ -344,9 +352,12 @@ def _amount_due_differs(
         return False
     extra, kept = disbursements or Decimal(0), retention or Decimal(0)
     expected = {abs(total), abs(total) + extra, abs(total) - kept, abs(total) + extra - kept}
+    previous = ""
     for line in text.splitlines():
-        if EARLY_PAYMENT.search(line):
+        if EARLY_PAYMENT.search(line) or EARLY_PAYMENT.search(previous):
+            previous = line
             continue
+        previous = line
         for found in AMOUNT_DUE_TEXT.finditer(line):
             value = parse_amount(found.group(1).strip(), "fr").value
             if value and all(abs(abs(value) - e) > Decimal("0.02") for e in expected):
@@ -465,7 +476,9 @@ def label_issues(evidence: dict[str, FieldEvidence], document: OcrDocument) -> l
         before, previous = _context(ev.words[0], lines)
         if path in LABELLED_FIELDS:
             label = nearest_label(before)
-            if label is not None and label != path:
+            # Facture sans TVA (franchise, art. 293 B) : seul un « Total HT », qui est le total.
+            vat_free = path == "total" and label == "subtotal" and "tax_amount" not in evidence
+            if label is not None and label != path and not vat_free:
                 issues.append(
                     Issue(
                         code="label_mismatch",

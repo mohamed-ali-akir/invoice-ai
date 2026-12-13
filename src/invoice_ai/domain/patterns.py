@@ -85,7 +85,13 @@ def _compact(value: str | None) -> str:
     return re.sub(r"[\s.-]", "", value or "").upper()
 
 
-DIRECT_DEBIT = re.compile(r"pr[ée]lev|votre\s+compte|d[ée]bit[ée]|your\s+account", re.I)
+DIRECT_DEBIT = re.compile(
+    r"pr[ée]l[èe]v|votre\s+compte|d[ée]bit[ée]|your\s+account|vos\s+coordonn[ée]es\s+bancaires"
+    r"|mandat\s+sepa|sur\s+le\s+compte",
+    re.I,
+)
+MASKED = re.compile(r"X{4}|\*{3}")
+"""IBAN masqué (« FR76 3000 4XXX XXXX … ») : celui du client, jamais une valeur à reprendre."""
 """« Montant prélevé sur votre compte IBAN … » : l'IBAN du client, pas celui du fournisseur."""
 
 
@@ -94,8 +100,14 @@ def _iban(text: str) -> str | None:
     clé de contrôle est juste. Sans préfixe valide, la valeur brute part aux règles (IBAN invalide)."""
     value = None
     for match in IBAN.finditer(text):
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        if DIRECT_DEBIT.search(text[line_start : match.start()]):
+        context_start = match.start()
+        for _ in range(3):  # sa ligne et les deux précédentes
+            context_start = text.rfind("\n", 0, max(context_start - 1, 0)) + 1
+            if context_start == 0:
+                break
+        if DIRECT_DEBIT.search(text[context_start : match.start()]):
+            continue
+        if MASKED.search(text[match.start() : match.end() + 12]):
             continue
         candidate = re.sub(r"[\s.-]", "", match.group(1)).upper()
         if any(ch.isdigit() for ch in candidate):
