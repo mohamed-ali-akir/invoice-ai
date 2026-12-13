@@ -1043,6 +1043,21 @@ class Store:
             rows = db.execute(query + " ORDER BY d.id", params).fetchall()
         return [(row["id"], Invoice.model_validate_json(row["invoice_json"])) for row in rows]
 
+    def issue_codes(self, document_ids: list[int]) -> dict[int, set[str]]:
+        """Codes des contrôles enregistrés de chaque document."""
+        if not document_ids:
+            return {}
+        marks = ",".join("?" * len(document_ids))
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT document_id, issues_json FROM extractions WHERE document_id IN ({marks})",
+                document_ids,
+            ).fetchall()
+        return {
+            row["document_id"]: {issue["code"] for issue in json.loads(row["issues_json"])}
+            for row in rows
+        }
+
     # --- Rétention (RGPD) ------------------------------------------------------------------
 
     def work_purge_candidates(self, cutoff: str) -> list[int]:

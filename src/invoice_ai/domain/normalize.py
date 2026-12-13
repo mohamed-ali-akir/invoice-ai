@@ -455,8 +455,13 @@ def normalize(raw: RawInvoice) -> Normalized:
             quantity is not None
             and unit_price is not None
             and line.amount is not None
-            and not line.discount
-            and abs(quantity * unit_price - abs(line.amount)) <= Decimal("0.02")
+            and abs(
+                quantity * unit_price
+                - (line.discount or Decimal(0))
+                + (line.charge or Decimal(0))
+                - abs(line.amount)
+            )
+            <= Decimal("0.02")
         ):
             # « 12,500 m² × 32,00 = 400,00 » : le montant de la ligne lève l'ambiguïté.
             confirmed = {f"line_items.{i}.quantity", f"line_items.{i}.unit_price"}

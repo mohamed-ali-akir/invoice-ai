@@ -353,7 +353,9 @@ def cmd_export(args: argparse.Namespace) -> int:
             settings = ExportSettings()
         # Écartées, pas exportées : elles restent à exporter une fois corrigées. Le CSV écarte
         # les mêmes factures que le FEC.
-        rows, rejected = exportable(rows, settings, today)
+        rows, rejected = exportable(
+            rows, settings, today, store.issue_codes([doc_id for doc_id, _ in rows])
+        )
         for reason in rejected:
             print(f"écartée : {reason}", file=sys.stderr)
         if args.export_format == "fec":

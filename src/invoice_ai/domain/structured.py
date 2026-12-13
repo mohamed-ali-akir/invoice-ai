@@ -18,6 +18,11 @@ DOCUMENT_TYPES: dict[str, DocumentType] = {
     "384": "invoice",
     "389": "invoice",
     "751": "invoice",
+    "393": "invoice",
+    "501": "invoice",
+    "471": "invoice",
+    "472": "invoice",
+    "473": "invoice",
     "381": "credit_note",
     "261": "credit_note",
     "262": "credit_note",
@@ -28,8 +33,12 @@ DOCUMENT_TYPES: dict[str, DocumentType] = {
     "386": "prepayment",
     "500": "prepayment",
 }
-"""UNTDID 1001 et liste de la réforme française : facture, facture rectificative, autofacture ;
-avoir, avoir de remise globale, avoir d'acompte ; facture et autofacture d'acompte."""
+"""UNTDID 1001 et liste de la réforme française : facture, facture rectificative, autofacture,
+facture affacturée (393, 501) et rectificative affacturée (471 à 473) ; avoir, avoir de remise
+globale, avoir d'acompte ; facture et autofacture d'acompte."""
+
+CORRECTIVE_TYPES = frozenset({"384", "471", "472", "473"})
+"""Facture rectificative : sans la facture d'origine (BT-25), la charge serait comptée deux fois."""
 
 
 def visible_amounts(text: str) -> set[Decimal]:
@@ -130,9 +139,20 @@ def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
     return issues
 
 
-def document_type_issues(type_code: str | None) -> list[Issue]:
+def document_type_issues(type_code: str | None, invoice: Invoice | None = None) -> list[Issue]:
     """Un code de type inconnu n'est pas traité en silence comme une facture : un humain dit ce
-    qu'est le document (pro forma, avoir d'un type rare…)."""
+    qu'est le document (pro forma, avoir d'un type rare…). Une rectificative sans facture
+    d'origine part en révision ; avec elle, la règle des références s'en charge."""
+    if type_code in CORRECTIVE_TYPES and not (invoice and invoice.refers_to):
+        return [
+            Issue(
+                code="correction_unread",
+                field="refers_to",
+                severity="warning",
+                message=f"facture rectificative (type {type_code}) sans facture d'origine : "
+                "la charge risque d'être comptée deux fois",
+            )
+        ]
     if type_code in DOCUMENT_TYPES:
         return []
     return [

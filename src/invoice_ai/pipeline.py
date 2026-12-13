@@ -16,6 +16,7 @@ from invoice_ai.domain.decision import decide
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.grounding import (
     FieldEvidence,
+    correction_mentions,
     currency_issues,
     ground,
     grounding_issues,
@@ -205,7 +206,7 @@ def _structured(
         einvoice = read_einvoice(xml)
     except EInvoiceError as exc:
         return Result(source, "failed", timings=timings, error=str(exc))
-    issues = document_type_issues(einvoice.type_code)
+    issues = document_type_issues(einvoice.type_code, einvoice.invoice)
     if path.suffix.lower() == ".xml":
         document = OcrDocument(source=source, kind="xml", pages=())
     else:
@@ -217,6 +218,11 @@ def _structured(
             hidden_text_issues(document)
             + text_layer_mismatch_issues(document)
             + xml_visible_issues(einvoice.invoice, document.text)
+            + (
+                correction_mentions(einvoice.invoice, document)
+                if not any(i.code == "correction_unread" for i in issues)
+                else []
+            )
             + currency_issues(einvoice.invoice.currency, document)
         )
     issues += validate(einvoice.invoice, context)
