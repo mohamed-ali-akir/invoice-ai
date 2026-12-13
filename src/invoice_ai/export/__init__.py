@@ -401,6 +401,7 @@ MANUAL_ENTRY = {
     "reverse_charge_unread": "autoliquidation sur la page non lue",
     "reverse_charge_possible": "autoliquidation probable",
     "correction_unread": "facture rectificative sans facture d'origine",
+    "credit_note_as_deposit": "avoir déduit lu comme acompte",
 }
 """Contrôles dont l'écriture automatique serait fausse même approuvée : le réviseur ne peut
 corriger ni le type, ni l'acompte, ni le net à payer ; l'écriture est à saisir à la main."""

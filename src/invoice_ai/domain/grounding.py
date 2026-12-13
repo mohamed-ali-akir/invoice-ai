@@ -376,10 +376,16 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
     ]
 
 
-CORRECTION_TEXT = re.compile(r"factures?\s+rectificati\w*|annule\s+et\s+remplace", re.I)
+CORRECTION_TEXT = re.compile(
+    r"factures?\s+rectificati\w*|annule\s+et\s+remplace|remplace\s+(?:la\s+)?facture"
+    r"|rectificati\w*\s+de\s+(?:la\s+)?facture|en\s+remplacement\s+de\s+(?:la\s+)?facture",
+    re.I,
+)
 DEPOSIT_TEXT = re.compile(
     r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?|re[çc]us?"
-    r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte",
+    r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte"
+    # « Acompte : 180,00 », « Acompte -180,00 », « Acompte du 15/11 » ; pas « Acompte de 30 % ».
+    r"|\bacomptes?\b(?!\s*(?:de\s+)?\d+(?:[,.]\d+)?\s*%)(?![^\n]*[àa]\s+la\s+commande)",
     re.I,
 )
 """Sans « déjà réglé » : une facture payée par carte ou acquittée l'écrit aussi."""
@@ -387,7 +393,8 @@ NO_DEPOSIT = re.compile(r"\s*:?\s*(?:n[ée]ant|aucun|0[,.]00\b|-\s*$|$)", re.I)
 """« Acomptes versés : néant » ou « : 0,00 € » : pas d'acompte."""
 CENTS_AMOUNT = r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])"
 AMOUNT_DUE_TEXT = re.compile(
-    r"(?:(?:net|reste|solde|total)\s+[àa]\s+(?:payer|r[ée]gler)|(?:reste|solde|montant)\s+d[ûu]\b)"
+    r"(?:(?:net|reste|solde|total|montant)\s+[àa]\s+(?:payer|r[ée]gler)|^\s*[àa]\s+payer"
+    r"|(?:reste|solde|montant)\s+d[ûu]\b)"
     r"[^\n]*?" + CENTS_AMOUNT,
     re.I,
 )
@@ -442,7 +449,63 @@ def _amount_due_differs(
     return False
 
 
-TAX_TEXT = re.compile(r"\b(?:t\.?v\.?a\.?|vat)\b[^\n%]{0,25}?\d+(?:[.,]\d+)?\s*%", re.I)
+TAX_TEXT = re.compile(
+    r"\b(?:t\.?v\.?a\.?|vat)\b[^\n%]{0,60}?\d+(?:[.,]\d+)?\s*%"
+    r"|\bdont\s+(?:t\.?v\.?a\.?|vat)\b[^\n]{0,20}?"
+    + CENTS_AMOUNT
+    + r"|^[^\n]*\btaux\b[^\n]*\b(?:tva|vat)\b[^\n]*\n[^\n]*\d\s*%",
+    re.I | re.M,
+)
+"""TVA écrite : « TVA 20 % », « dont TVA : 100,00 », tableau « Taux … TVA » en colonnes."""
+
+
+DEPOSIT_WORD = re.compile(r"\bacomptes?\b", re.I)
+CREDIT_WORD = re.compile(r"\bavoirs?\b", re.I)
+
+
+def _labelled(text: str, word: re.Pattern[str], value: Decimal) -> bool:
+    """Une ligne porte le mot et le montant (au signe près)."""
+    for line in text.splitlines():
+        if not word.search(line):
+            continue
+        for found in re.finditer(CENTS_AMOUNT, line):
+            amount = parse_amount(found.group(1), "fr").value
+            if amount is not None and abs(abs(amount) - abs(value)) <= Decimal("0.02"):
+                return True
+    return False
+
+
+def _deduction_labels(inv: Invoice, text: str) -> list[Issue]:
+    """Montant déduit lu sous le mauvais nom : un acompte rangé en remise (« Acompte HT -300,00 »
+    lu comme remise globale) perd la charge et la TVA de l'acompte ; un avoir rangé en acompte
+    crédite un 409 jamais débité."""
+    issues = []
+    reason_says_deposit = bool(inv.discount_reason and DEPOSIT_WORD.search(inv.discount_reason))
+    if inv.discount and not reason_says_deposit and _labelled(text, DEPOSIT_WORD, inv.discount):
+        issues.append(
+            Issue(
+                code="deposit_deducted_in_lines",
+                field="discount",
+                severity="warning",
+                message=f"remise {inv.discount} écrite comme acompte sur la page : l'acompte est "
+                "au 409, l'écriture du solde est à faire à la main",
+            )
+        )
+    if (
+        inv.prepaid
+        and _labelled(text, CREDIT_WORD, inv.prepaid)
+        and not _labelled(text, DEPOSIT_WORD, inv.prepaid)
+    ):
+        issues.append(
+            Issue(
+                code="credit_note_as_deposit",
+                field="prepaid",
+                severity="warning",
+                message=f"acompte {inv.prepaid} écrit comme avoir sur la page : un avoir déduit "
+                "n'est pas un acompte (409)",
+            )
+        )
+    return issues
 
 
 def correction_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
@@ -489,6 +552,7 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
                 "la dette fournisseur serait le TTC entier",
             )
         )
+    issues += _deduction_labels(inv, text)
     # Un taux seul ne suffit pas : sans montant, la TVA d'un ticket en TTC finirait en charge.
     tax_read = (
         inv.tax_amount is not None

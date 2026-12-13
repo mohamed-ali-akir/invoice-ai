@@ -658,7 +658,7 @@ REVERSE_CHARGE_TEXT = re.compile(
     r"|\barticle\s+196\b|\b262\s*ter[,\s]+(?:I\b|du\s+CGI|CGI)"
     r"|\bart(?:icle|\.)?\s*138\b(?=[^\n]{0,40}(?:directive|2006/112|\bCE\b|\bUE\b|\bCGI\b))"
     r"|livraisons?\s+intra[-\s]?communautaires?|intra[-\s]?community\s+(?:supply|delivery)"
-    r"|innergemeinschaftlich\w*|steuerschuldnerschaft",
+    r"|innergemeinschaftlich\w*|steuerschuldnerschaft|due\s+par\s+le\s+preneur",
     re.I,
 )
 """Mention d'autoliquidation cherchée dans le texte entier : sans « intracommunautaire » seul,
@@ -667,7 +667,8 @@ qui figure sur toute facture française (« N° TVA intracommunautaire »), ni �
 REVERSE_CHARGE = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
     r"|article\s+196\b|intra[-\s]?communautaire|intra[-\s]?community|\b262\s*ter\b"
-    r"|art(?:icle|\.)?\s*138\b|innergemeinschaftlich\w*|steuerschuldnerschaft",
+    r"|art(?:icle|\.)?\s*138\b|innergemeinschaftlich\w*|steuerschuldnerschaft"
+    r"|due\s+par\s+le\s+preneur",
     re.I,
 )
 

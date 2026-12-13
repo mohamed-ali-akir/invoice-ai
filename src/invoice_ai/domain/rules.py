@@ -57,6 +57,7 @@ RULE_CODES = frozenset(
         "line_amount_mismatch",
         "line_sum_mismatch",
         "tax_rate_mismatch",
+        "tax_amount_missing",
         "invalid_vat",
         "unverifiable_vat",
         "invalid_iban",
@@ -195,6 +196,17 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
+def _line_incl_vat(inv: Invoice, expected: Decimal, amount: Decimal) -> bool:
+    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne
+    est quantité × PU × (1 + taux légal), et la somme des lignes vaut le TTC."""
+    amounts = [line.amount for line in inv.line_items]
+    if inv.total is None or any(a is None for a in amounts):
+        return False
+    if not close(sum((a for a in amounts if a is not None), Decimal(0)), inv.total):
+        return False
+    return any(close(expected * (1 + rate / 100), amount) for rate in FRENCH_VAT_RATES if rate)
+
+
 def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     issues = []
     for i, line in enumerate(inv.line_items):
@@ -208,6 +220,8 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
             # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
             expected = -expected
+        if not close(expected, line.amount) and _line_incl_vat(inv, expected, line.amount):
+            continue
         if not close(expected, line.amount):
             minus = f" − remise {line.discount}" if line.discount is not None else ""
             minus += f" + frais {line.charge}" if line.charge is not None else ""
@@ -237,6 +251,8 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
             or bool(late and close(computed - late, inv.subtotal))
             # Lignes écrites en TTC (restaurant, hôtel, commerce) : leur somme est le TTC.
             or (inv.total is not None and close(total_lines, inv.total - disbursements))
+            # Lignes en TTC qui comprennent la ligne de débours (taxe de séjour d'un hôtel).
+            or bool(disbursements and inv.total is not None and close(total_lines, inv.total))
         )
         if not accepted:
             after = f" − remise {inv.discount}" if inv.discount is not None else ""
@@ -250,6 +266,25 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
                 )
             )
     return issues
+
+
+def tax_amount_missing(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Taux de TVA non nul lu sans montant de TVA : l'écriture passerait la TVA en charge."""
+    if (
+        not inv.tax_rate
+        or inv.tax_amount is not None
+        or any(line.amount is not None for line in inv.vat_breakdown)
+        or inv.reverse_charge
+    ):
+        return []
+    return [
+        _issue(
+            "tax_amount_missing",
+            "tax_amount",
+            "warning",
+            f"TVA à {inv.tax_rate} % sans montant lu : la TVA déductible serait perdue",
+        )
+    ]
 
 
 def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
@@ -1003,6 +1038,7 @@ RULES: tuple[Rule, ...] = (
     totals_consistent,
     lines_consistent,
     tax_rate_consistent,
+    tax_amount_missing,
     tax_rate_legal,
     amount_under_threshold,
     vat_id_valid,
