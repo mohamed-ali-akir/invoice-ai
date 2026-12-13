@@ -536,6 +536,14 @@ def vat_on_debits(text: str | None) -> bool | None:
     return not NEGATED_DEBITS.search(text)
 
 
+REVERSE_CHARGE_TEXT = re.compile(
+    r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
+    r"|article\s+196\b|\b262\s*ter\b|art(?:icle|\.)?\s*138\b"
+    r"|livraisons?\s+intra[-\s]?communautaires?\s+exon[ée]r[ée]e?s?",
+    re.I,
+)
+"""Mention d'autoliquidation cherchée dans le texte entier : sans « intracommunautaire » seul,
+qui figure sur toute facture française (« N° TVA intracommunautaire »)."""
 REVERSE_CHARGE = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
     r"|article\s+196\b|intra[-\s]?communautaire|intra[-\s]?community|\b262\s*ter\b"

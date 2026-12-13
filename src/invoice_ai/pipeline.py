@@ -20,6 +20,7 @@ from invoice_ai.domain.grounding import (
     ground,
     grounding_issues,
     label_issues,
+    reverse_charge_text_issues,
     title_issues,
 )
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice, Status
@@ -171,6 +172,7 @@ def process_document(
         + grounding_issues(evidence)
         + label_issues(evidence, document)
         + title_issues(normalized.invoice.document_type, document)
+        + reverse_charge_text_issues(normalized.invoice.reverse_charge, document)
         + currency_issues(normalized.invoice.currency, document)
     )
     decision = decide(issues)

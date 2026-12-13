@@ -373,8 +373,9 @@ def _note(bt: dict[str, Any], subject: str) -> str | None:
 
 
 def _fee(text: str | None) -> Decimal | None:
-    found = re.search(r"\d+(?:[.,]\d{1,2})?", text or "")
-    return Decimal(found.group(0).replace(",", ".")) if found else None
+    """Montant suivi de €, EUR ou euros : « (art. D. 441-5) : 40 € » donne 40, pas 441."""
+    found = re.search(r"(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur(?:os?)?\b)", text or "", re.I)
+    return Decimal(found.group(1).replace(",", ".")) if found else None
 
 
 def _clean(party: RawParty) -> Party:

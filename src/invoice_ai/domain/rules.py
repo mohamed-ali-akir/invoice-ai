@@ -496,48 +496,16 @@ def breakdown_tax(inv: Invoice) -> Decimal | None:
     return sum((a for a in amounts if a is not None), Decimal(0))
 
 
-EU_VAT_PREFIXES = frozenset(
-    [
-        "AT",
-        "BE",
-        "BG",
-        "CY",
-        "CZ",
-        "DE",
-        "DK",
-        "EE",
-        "EL",
-        "ES",
-        "FI",
-        "HR",
-        "HU",
-        "IE",
-        "IT",
-        "LT",
-        "LU",
-        "LV",
-        "MT",
-        "NL",
-        "PL",
-        "PT",
-        "RO",
-        "SE",
-        "SI",
-        "SK",
-        "XI",
-    ]
-)
-"""Pays de l'UE hors France (et Irlande du Nord, XI) : un achat sans TVA y est autoliquidé."""
-
-
 def is_reverse_charge(inv: Invoice) -> bool:
-    """Mention d'autoliquidation, ou fournisseur d'un autre pays de l'UE qui ne facture pas de
-    TVA : l'acheteur français doit déclarer la TVA (achat intracommunautaire)."""
+    """Mention d'autoliquidation, ou fournisseur d'un autre pays (UE : achat intracommunautaire ;
+    hors UE : prestation de services, art. 283-2 du CGI) qui ne facture pas de TVA : l'acheteur
+    français doit déclarer la TVA."""
     if inv.reverse_charge:
         return True
     prefix = (inv.vendor.vat_id or "").upper()[:2]
     no_vat = not (inv.tax_amount or breakdown_tax(inv)) and not inv.tax_rate
-    return prefix in EU_VAT_PREFIXES and no_vat
+    foreign = len(prefix) == 2 and prefix.isalpha() and prefix != "FR"
+    return foreign and no_vat
 
 
 def has_foreign_vat(inv: Invoice) -> bool:
