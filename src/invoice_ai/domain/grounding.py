@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
-from invoice_ai.domain.models import DocumentType, Issue, RawInvoice
+from invoice_ai.domain.models import DocumentType, Invoice, Issue, RawInvoice
 from invoice_ai.domain.normalize import REVERSE_CHARGE_TEXT, SYMBOLS, WORDS, document_type
 
 FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
@@ -253,6 +253,58 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
             f"lu comme « {kind or 'inconnu'} » : à vérifier",
         )
     ]
+
+
+CORRECTION_TEXT = re.compile(r"factures?\s+rectificati\w*|annule\s+et\s+remplace", re.I)
+DEPOSIT_TEXT = re.compile(
+    r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?)"
+    r"|reste\s+[àa]\s+payer|d[ée]duction\s+(?:de\s+l['’])?acompte",
+    re.I,
+)
+TAX_TEXT = re.compile(r"\b(?:t\.?v\.?a\.?|vat)\b[^\n%]{0,25}?\d+(?:[.,]\d+)?\s*%", re.I)
+
+
+def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
+    """Filets sur le texte de la page pour ce que le modèle peut oublier sans que l'ancrage le
+    voie (une valeur absente n'est pas « non ancrée ») : facture rectificative sans la facture
+    d'origine, acompte déduit sans acompte ni net à payer lus, TVA écrite sans TVA lue."""
+    text = document.text
+    issues: list[Issue] = []
+    if not inv.refers_to and CORRECTION_TEXT.search(text):
+        issues.append(
+            Issue(
+                code="correction_unread",
+                field="refers_to",
+                severity="warning",
+                message="facture rectificative sur la page, facture d'origine non lue : "
+                "la charge risque d'être comptée deux fois",
+            )
+        )
+    if inv.prepaid is None and inv.amount_due is None and DEPOSIT_TEXT.search(text):
+        issues.append(
+            Issue(
+                code="deposit_unread",
+                field="prepaid",
+                severity="warning",
+                message="acompte déduit sur la page, ni acompte ni net à payer lus : "
+                "la dette fournisseur serait le TTC entier",
+            )
+        )
+    tax_read = (
+        inv.tax_amount is not None
+        or inv.tax_rate is not None
+        or any(line.amount is not None for line in inv.vat_breakdown)
+    )
+    if not tax_read and TAX_TEXT.search(text):
+        issues.append(
+            Issue(
+                code="tax_unread",
+                field="tax_amount",
+                severity="warning",
+                message="TVA écrite sur la page, aucune TVA lue : elle serait perdue en charge",
+            )
+        )
+    return issues
 
 
 def reverse_charge_text_issues(flag: bool | None, document: OcrDocument) -> list[Issue]:

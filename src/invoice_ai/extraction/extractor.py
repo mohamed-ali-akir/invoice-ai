@@ -38,7 +38,8 @@ Rules:
   (acomptes) are deducted, total is the amount BEFORE that deduction, prepaid is the deposits
   and amount_due is the "Net à payer" after it.
 - document_type = the document title as written (Facture, Avoir, Facture d'acompte, Invoice,
-  Credit note). refers_to = the original invoice number a credit note refers to.
+  Credit note). refers_to = the original invoice number a credit note, a corrected invoice
+  (facture rectificative, « annule et remplace ») or a final invoice refers to.
 - vat_breakdown: one entry per VAT rate when the invoice shows a VAT summary table.
 - line_items[].discount = the line discount as written (amount or "10 %"), if the line has one;
   line_items[].charge = a line charge (éco-participation) as written, if any.

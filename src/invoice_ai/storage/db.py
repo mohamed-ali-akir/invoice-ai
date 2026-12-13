@@ -1107,7 +1107,10 @@ class Store:
         approuvée (statut relu sous verrou d'écriture)."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            first = db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM exports").fetchone()[0]
+            # Numérotation continue par format : un CSV ne prend pas de numéro au FEC (A47 A-1).
+            first = db.execute(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM exports WHERE format = ?", (fmt,)
+            ).fetchone()[0]
             stamp = now()
             for offset, document_id in enumerate(document_ids):
                 status = db.execute(

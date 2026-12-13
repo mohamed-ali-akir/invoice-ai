@@ -427,7 +427,7 @@ def normalize(raw: RawInvoice) -> Normalized:
         amount_due=amount("amount_due", raw.amount_due),
         late_penalty=clean_text(raw.late_penalty),
         early_payment_discount=clean_text(raw.early_payment_discount),
-        recovery_fee=amount("recovery_fee", raw.recovery_fee),
+        recovery_fee=_recovery_fee(issues, raw.recovery_fee, language),
         delivery_address=clean_text(raw.delivery_address),
         operation_category=operation_category(raw.operation_category),
         vat_on_debits=vat_on_debits(raw.vat_on_debits),
@@ -545,13 +545,14 @@ def vat_on_debits(text: str | None) -> bool | None:
 
 
 REVERSE_CHARGE_TEXT = re.compile(
-    r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
-    r"|article\s+196\b|\b262\s*ter\b|art(?:icle|\.)?\s*138\b"
+    r"auto[-\s]?liquidation|reverse[-\s]+charge|\bart(?:icle|\.)?\s*283\b"
+    r"|\barticle\s+196\b|\b262\s*ter\b|\bart(?:icle|\.)?\s*138\b"
     r"|livraisons?\s+intra[-\s]?communautaires?\s+exon[ée]r[ée]e?s?",
     re.I,
 )
 """Mention d'autoliquidation cherchée dans le texte entier : sans « intracommunautaire » seul,
-qui figure sur toute facture française (« N° TVA intracommunautaire »)."""
+qui figure sur toute facture française (« N° TVA intracommunautaire »), ni « 283-2 » sans
+« article », qu'un code postal (28320) ou un montant (2832,00) contient."""
 REVERSE_CHARGE = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
     r"|article\s+196\b|intra[-\s]?communautaire|intra[-\s]?community|\b262\s*ter\b"
@@ -615,6 +616,35 @@ def _without_unit(text: str | None) -> str | None:
         return text
     found = NUMBER_WITH_UNIT.match(text)
     return found.group(1).strip() if found else text
+
+
+FEE_IN_EUROS = re.compile(r"(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur(?:os?)?\b)", re.I)
+
+
+def _recovery_fee(
+    issues: list[Issue], text: str | None, language: Language | None
+) -> Decimal | None:
+    """Indemnité forfaitaire : une mention, souvent recopiée avec son texte (« 40 € (art. D.
+    441-5) », « quarante euros »). Illisible, c'est une remarque, pas une erreur de montant."""
+    if not text or not text.strip():
+        return None
+    parsed = parse_amount(text, language)
+    if parsed.value is not None:
+        _report(issues, "recovery_fee", parsed, text, "amount")
+        return parsed.value
+    if found := FEE_IN_EUROS.search(text):
+        return Decimal(found.group(1).replace(",", "."))
+    if re.search(r"\bquarante\b", text, re.I):
+        return Decimal(40)
+    issues.append(
+        Issue(
+            code="unreadable_mention",
+            field="recovery_fee",
+            severity="info",
+            message=f"indemnité forfaitaire « {clean_text(text)} » : montant non lu",
+        )
+    )
+    return None
 
 
 PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
