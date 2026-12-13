@@ -687,9 +687,12 @@ class Store:
         return frozenset(by_name or by_vat) or None
 
     def similar_invoice(
-        self, document_id: int, invoice: Invoice, window_days: int = 45
+        self, document_id: int, invoice: Invoice, window_days: int = 20
     ) -> str | None:
-        """Autre facture du même fournisseur, même total, à moins de `window_days` jours."""
+        """Autre facture du même fournisseur, même total, à moins de `window_days` jours.
+
+        Moins d'un mois : un loyer ou un abonnement mensuel au même montant n'est pas un doublon.
+        """
         vendor_key = match_key(invoice.vendor.name)
         if vendor_key is None or invoice.total is None or invoice.invoice_date is None:
             return None

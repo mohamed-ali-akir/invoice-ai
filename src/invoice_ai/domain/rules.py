@@ -629,7 +629,8 @@ def after_subtotal(inv: Invoice) -> Decimal:
     return Decimal(0)
 
 
-DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|\bavance\b", re.I)
+DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|(?<![dD]['’])\bavance\b", re.I)
+"""Ligne d'acompte ; « payable d'avance », « facturé d'avance » n'en sont pas."""
 
 
 def deposit_invoice_probable(inv: Invoice, _: RuleContext) -> list[Issue]:
@@ -693,7 +694,10 @@ def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
                 "l'acompte est au 409, l'écriture du solde est à faire à la main",
             )
         )
-    if inv.refers_to and not inv.prepaid and not issues:
+    # Facture qui renvoie à une autre et se dit déjà réglée en entier (« Annule et remplace
+    # FA-42 », « Déjà réglé 1 200,00 ») : rectificative, pas un solde d'acompte.
+    paid_in_full = bool(inv.prepaid and inv.total and abs(inv.prepaid) >= abs(inv.total))
+    if inv.refers_to and (not inv.prepaid or paid_in_full) and not issues:
         issues.append(
             _issue(
                 "invoice_with_reference",
@@ -709,9 +713,16 @@ def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
 def has_foreign_vat(inv: Invoice) -> bool:
     """Fournisseur identifié dans un autre pays (n° de TVA non français) qui facture de la TVA :
     cette TVA n'est pas déductible sur la déclaration française."""
-    prefix = (inv.vendor.vat_id or "").upper()[:2]
+    vat = (inv.vendor.vat_id or "").upper()
+    prefix = vat[:2]
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv)
+    if FRENCH_VAT.search(vat):
+        # Étiquette restée collée au numéro (« NUMRODETVAFR40… ») : le n° est français.
+        return False
     return len(prefix) == 2 and prefix.isalpha() and prefix != "FR" and bool(tax)
+
+
+FRENCH_VAT = re.compile(r"FR[0-9A-Z]{2}\d{9}$")
 
 
 def foreign_vat(inv: Invoice, _: RuleContext) -> list[Issue]:
