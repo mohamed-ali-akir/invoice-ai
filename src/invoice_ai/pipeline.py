@@ -22,6 +22,7 @@ from invoice_ai.domain.grounding import (
     grounding_issues,
     label_issues,
     reverse_charge_text_issues,
+    sign_issues,
     title_issues,
     unread_mentions,
 )
@@ -172,6 +173,7 @@ def process_document(
         + normalized.issues
         + validate(normalized.invoice, context)
         + grounding_issues(evidence)
+        + sign_issues(evidence, normalized.invoice.document_type)
         + label_issues(evidence, document)
         + title_issues(normalized.invoice.document_type, document)
         + reverse_charge_text_issues(normalized.invoice.reverse_charge, document)
@@ -218,6 +220,7 @@ def _structured(
             hidden_text_issues(document)
             + text_layer_mismatch_issues(document)
             + xml_visible_issues(einvoice.invoice, document.text)
+            + title_issues(einvoice.invoice.document_type, document)
             + (
                 correction_mentions(einvoice.invoice, document)
                 if not any(i.code == "correction_unread" for i in issues)

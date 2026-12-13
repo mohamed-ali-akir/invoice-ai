@@ -327,6 +327,9 @@ def _csv_amounts(inv: Invoice) -> tuple[Decimal | None, Decimal | None, Decimal 
     """HT, TVA, TTC signés du CSV : ceux de l'écriture (HT hors débours, TTC = dette avec les
     débours écrits après le TTC, TVA étrangère dans la charge) ; ceux de la facture quand
     l'écriture est impossible."""
+    if inv.document_type in ("prepayment", "prepayment_credit"):
+        # Écriture d'acompte : 409 contre 401, ni charge ni TVA.
+        return None, None, _signed(inv, inv.total)
     try:
         subtotal, tax, total = _amounts(inv)
     except ExportError:
@@ -393,6 +396,11 @@ MANUAL_ENTRY = {
     "deposit_deducted_in_lines": "acompte déduit avant TVA",
     "document_type_unconfirmed": "type du titre différent du type lu",
     "deposit_unread": "acompte sur la page non lu",
+    "deposit_invoice_probable": "facture d'acompte probable",
+    "prepayment_with_deduction": "facture de solde probable lue comme acompte",
+    "reverse_charge_unread": "autoliquidation sur la page non lue",
+    "reverse_charge_possible": "autoliquidation probable",
+    "correction_unread": "facture rectificative sans facture d'origine",
 }
 """Contrôles dont l'écriture automatique serait fausse même approuvée : le réviseur ne peut
 corriger ni le type, ni l'acompte, ni le net à payer ; l'écriture est à saisir à la main."""
