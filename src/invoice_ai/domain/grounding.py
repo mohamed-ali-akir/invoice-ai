@@ -296,33 +296,45 @@ DEPOSIT_TEXT = re.compile(
 """Sans « déjà réglé » : une facture payée par carte ou acquittée l'écrit aussi."""
 NO_DEPOSIT = re.compile(r"\s*:?\s*(?:n[ée]ant|aucun|0[,.]00\b|-\s*$|$)", re.I)
 """« Acomptes versés : néant » ou « : 0,00 € » : pas d'acompte."""
+CENTS_AMOUNT = r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])"
 AMOUNT_DUE_TEXT = re.compile(
-    r"(?:net|reste|solde)\s+[àa]\s+payer[^\n]*?"
-    r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])",
+    r"(?:(?:net|reste|solde)\s+[àa]\s+payer|total\s+[àa]\s+r[ée]gler)[^\n]*?" + CENTS_AMOUNT,
     re.I,
 )
 """« Net à payer 8 400,00 » : un montant dû (avec centimes, donc ni un délai ni une date)
 différent du TTC lu trahit un acompte non lu."""
 
 
+DEPOSIT_AMOUNT = re.compile(r"[^\n]*?" + CENTS_AMOUNT)
+
+
 def _deposit_mentioned(text: str) -> bool:
-    return any(not NO_DEPOSIT.match(text, m.end()) for m in DEPOSIT_TEXT.finditer(text))
+    """« Acompte versé … 300,00 » : un montant non nul suit sur la ligne ; « les acomptes versés
+    restent acquis » (clause des CGV) ou « Acompte versé : néant » n'en ont pas."""
+    for found in DEPOSIT_TEXT.finditer(text):
+        amount = DEPOSIT_AMOUNT.match(text, found.end())
+        if amount and parse_amount(amount.group(1), "fr").value:
+            return True
+    return False
 
 
 EARLY_PAYMENT = re.compile(r"escompte|paiement\s+anticip[ée]", re.I)
 
 
-def _amount_due_differs(total: Decimal | None, text: str) -> bool:
+def _amount_due_differs(
+    total: Decimal | None, text: str, disbursements: Decimal | None = None
+) -> bool:
     """Un solde nul (facture payée par carte, acquittée) ou un net après escompte n'est pas le
     signe d'un acompte."""
     if total is None:
         return False
+    expected = {abs(total), abs(total) + (disbursements or Decimal(0))}
     for line in text.splitlines():
         if EARLY_PAYMENT.search(line):
             continue
         for found in AMOUNT_DUE_TEXT.finditer(line):
             value = parse_amount(found.group(1).strip(), "fr").value
-            if value and abs(abs(value) - abs(total)) > Decimal("0.02"):
+            if value and all(abs(abs(value) - e) > Decimal("0.02") for e in expected):
                 return True
     return False
 
@@ -350,7 +362,7 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
         inv.prepaid is None
         and inv.amount_due is None
         and inv.document_type in (None, "invoice")
-        and (_deposit_mentioned(text) or _amount_due_differs(inv.total, text))
+        and (_deposit_mentioned(text) or _amount_due_differs(inv.total, text, inv.disbursements))
     ):
         issues.append(
             Issue(

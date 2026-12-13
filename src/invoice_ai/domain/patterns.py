@@ -43,10 +43,38 @@ def _first(pattern: re.Pattern[str], text: str) -> str | None:
     return None
 
 
-def _vat(text: str, exclude: tuple[str, ...]) -> str | None:
-    """Premier n° de TVA bien formé ; ceux qui contiennent un identifiant exclu (le n° de TVA ou
-    le SIREN du client) sont écartés."""
+CUSTOMER_BLOCK = re.compile(
+    r"^[ \t]*(?:bill(?:ed)?[ \t]+to|sold[ \t]+to|customer|client|factur[ée]e?[ \t]+[àa]"
+    r"|adresse[ \t]+de[ \t]+facturation|destinataire)\b",
+    re.I | re.M,
+)
+CUSTOMER_BLOCK_LINES = 4
+
+
+def _customer_spans(text: str, vendor_name: str | None) -> list[tuple[int, int]]:
+    """Bloc client (« Bill to: », « Facturé à : ») : sa ligne et les suivantes, jusqu'à une ligne
+    vide ou au nom du fournisseur ; un n° de TVA lu là est celui du client."""
+    spans = []
+    name = (vendor_name or "").strip().lower()
+    for found in CUSTOMER_BLOCK.finditer(text):
+        start = end = found.start()
+        for n, line in enumerate(text[start:].split("\n")):
+            if n and (not line.strip() or (name and name in line.lower())):
+                break
+            if n > CUSTOMER_BLOCK_LINES:
+                break
+            end += len(line) + 1
+        spans.append((start, end))
+    return spans
+
+
+def _vat(text: str, exclude: tuple[str, ...], vendor_name: str | None = None) -> str | None:
+    """Premier n° de TVA bien formé hors du bloc client ; ceux qui contiennent un identifiant
+    exclu (le n° de TVA ou le SIREN du client) sont écartés."""
+    spans = _customer_spans(text, vendor_name)
     for match in VAT.finditer(text):
+        if any(a <= match.start() < b for a, b in spans):
+            continue
         value = re.sub(r"[\s.-]", "", match.group(1)).upper()
         if VAT_SHAPE.fullmatch(value) and not any(x and x in value for x in exclude):
             return value
@@ -76,7 +104,7 @@ def fill_missing_ids(raw: RawInvoice, text: str) -> tuple[RawInvoice, list[Issue
     if not vendor.iban and (iban := _iban(text)):
         updates["iban"] = iban
     customer = (_compact(raw.customer.vat_id), _compact(raw.customer.siren))
-    if not vendor.vat_id and (vat := _vat(text, customer)):
+    if not vendor.vat_id and (vat := _vat(text, customer, vendor.name)):
         updates["vat_id"] = vat
     for name, value in updates.items():
         issues.append(

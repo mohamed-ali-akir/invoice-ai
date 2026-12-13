@@ -20,6 +20,7 @@ from invoice_ai.domain.rules import (
     TOLERANCE,
     after_subtotal,
     breakdown_tax,
+    disbursements_outside_total,
     has_foreign_vat,
     is_reverse_charge,
 )
@@ -109,20 +110,20 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
         )
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
     extra = (-1 if inv.total < 0 else 1) * (inv.disbursements or ZERO)  # du signe du TTC
-    subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax - extra
+    # Débours écrits après le Total TTC : dus en plus du TTC lu.
+    total = inv.total + extra if disbursements_outside_total(inv) else inv.total
+    subtotal = inv.subtotal if inv.subtotal is not None else total - tax - extra
     subtotal += after_subtotal(inv)  # port ou remise appliqués après le « Sous-total HT »
-    if extra and abs(subtotal + tax + extra - inv.total) > TOLERANCE >= abs(
-        subtotal + tax - inv.total
-    ):
+    if extra and abs(subtotal + tax + extra - total) > TOLERANCE >= abs(subtotal + tax - total):
         subtotal -= extra  # débours compris dans le « Total HT » : passés à part
-    if abs(subtotal + tax + extra - inv.total) > TOLERANCE:
+    if abs(subtotal + tax + extra - total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)
     # Arrondis au centime avant l'écart : un XML à 3 décimales donne une écriture équilibrée.
     return (
         (sign * subtotal).quantize(ZERO),
         (sign * tax).quantize(ZERO),
-        (sign * inv.total).quantize(ZERO),
+        (sign * total).quantize(ZERO),
     )
 
 
