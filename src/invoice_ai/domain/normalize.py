@@ -528,6 +528,9 @@ TITLE_GLUE = r"(?:\s*n[°o]\s*[\w-]+)?\s*[-/:|–—]?\s*"
 """Ce qui peut séparer « Facture » de « Avoir » ou « Acompte » dans un même titre (« FACTURE
 AVOIR », « Facture n° 12 - Acompte ») : le match est alors plus long que « Facture » seul et
 l'emporte. « Facture de solde (acompte déduit) » reste une facture."""
+
+NOT_DEDUCTED = r"(?!\s*(?:vers[ée]|d[ée]dui|r[ée]gl))"
+"""« Facture n° 12 - Acompte déduit » : une facture de solde, pas une facture d'acompte."""
 PRO_FORMA = re.compile(r"pro\s*-?\s*forma", re.I)
 """« Facture pro forma » n'est pas une facture, où que la mention se trouve dans le titre."""
 DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
@@ -560,9 +563,10 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     ),
     (
         re.compile(
-            rf"facture\s+d['’ ]?\s*acompte|factur\w*{TITLE_GLUE}acomptes?\b"
+            rf"facture\s+d['’ ]?\s*acompte|factur\w*{TITLE_GLUE}acomptes?\b{NOT_DEDUCTED}"
             r"|\bacomptes?\b(?!\s*(?:de\s+)?\d+(?:[,.]\d+)?\s*%|[^\n]*?[àa]\s+la\s+commande)"
-            r"|\bdeposit\b|down\s*payment"
+            + NOT_DEDUCTED
+            + r"|\bdeposit\b|down\s*payment"
             r"|advance\s+payment|prepayment",
             re.I,
         ),

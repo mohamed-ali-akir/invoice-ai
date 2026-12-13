@@ -98,4 +98,5 @@ def test_csv_shows_disbursements() -> None:
     inv = plain(disbursements=Decimal(50), amount_due=Decimal(1250))
     assert "debours" in CSV_COLUMNS
     text = csv_text([(1, inv)], ("ttc", "debours"))
-    assert text.splitlines()[1] == "1200,00;50,00"
+    # TTC du CSV = dette fournisseur (401), débours compris, comme le FEC (relecture 22).
+    assert text.splitlines()[1] == "1250,00;50,00"

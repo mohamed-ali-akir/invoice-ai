@@ -80,6 +80,7 @@ RULE_CODES = frozenset(
         "invoice_with_reference",
         "prepaid_unverified",
         "deposit_invoice_probable",
+        "prepayment_with_deduction",
         "reverse_charge",
         "reverse_charge_possible",
         "credit_note",
@@ -654,6 +655,29 @@ def deposit_invoice_probable(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
+def prepayment_with_deduction(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Facture d'acompte qui déduit elle-même un acompte, ou dont le net à payer diffère du TTC :
+    sans doute une facture de solde mal typée (charge et TVA perdues au 409)."""
+    if inv.document_type != "prepayment":
+        return []
+    due_differs = (
+        inv.amount_due is not None
+        and inv.total is not None
+        and not close(abs(inv.amount_due), abs(inv.total))
+    )
+    if not inv.prepaid and not due_differs:
+        return []
+    return [
+        _issue(
+            "prepayment_with_deduction",
+            "document_type",
+            "warning",
+            "facture d'acompte qui déduit un acompte ou dont le net à payer diffère du TTC : "
+            "facture de solde probable",
+        )
+    ]
+
+
 def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Facture qui renvoie à une autre sans acompte déduit dans les totaux : facture rectificative
     (la charge serait comptée deux fois) ou solde qui déduit l'acompte en HT, ligne négative
@@ -995,6 +1019,7 @@ RULES: tuple[Rule, ...] = (
     foreign_vat,
     references_checked,
     deposit_invoice_probable,
+    prepayment_with_deduction,
     reverse_charge_declared,
     reverse_charge_possible,
     credit_note_confirmed,

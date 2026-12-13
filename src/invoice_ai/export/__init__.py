@@ -323,7 +323,25 @@ def _csv_amount(value: Decimal | None, decimal: str) -> str:
     return f"{value.quantize(ZERO):f}".replace(".", decimal)
 
 
+def _csv_amounts(inv: Invoice) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """HT, TVA, TTC signés du CSV : ceux de l'écriture (HT hors débours, TTC = dette avec les
+    débours écrits après le TTC, TVA étrangère dans la charge) ; ceux de la facture quand
+    l'écriture est impossible."""
+    try:
+        subtotal, tax, total = _amounts(inv)
+    except ExportError:
+        return (
+            _signed(inv, _csv_subtotal(inv)),
+            _signed(inv, _csv_tax(inv)),
+            _signed(inv, inv.total),
+        )
+    if has_foreign_vat(inv):
+        subtotal, tax = subtotal + tax, ZERO
+    return subtotal, tax, total
+
+
 def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
+    subtotal, tax, total = _csv_amounts(inv)
     return {
         "id": str(document_id),
         "numero": inv.invoice_number or "",
@@ -332,10 +350,10 @@ def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
         "fournisseur": inv.vendor.name or "",
         "tva_fournisseur": inv.vendor.vat_id or "",
         "iban": inv.vendor.iban or "",
-        "ht": _csv_amount(_signed(inv, _csv_subtotal(inv)), decimal),
+        "ht": _csv_amount(subtotal, decimal),
         "taux": _csv_amount(inv.tax_rate, decimal),
-        "tva": _csv_amount(_signed(inv, _csv_tax(inv)), decimal),
-        "ttc": _csv_amount(_signed(inv, inv.total), decimal),
+        "tva": _csv_amount(tax, decimal),
+        "ttc": _csv_amount(total, decimal),
         "devise": inv.currency or "",
         "type": _csv_type(inv),
         "facture_origine": inv.refers_to or "",

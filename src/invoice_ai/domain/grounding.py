@@ -187,8 +187,30 @@ def ground(raw: RawInvoice, document: OcrDocument) -> dict[str, FieldEvidence]:
         score, windows = locate_all(value, words, ID_SPREAD if path in ID_FIELDS else 0)
         found = _pick(path, windows, index)
         conf = sum(w.confidence for w in found) / len(found) if found else 0.0
+        if path.endswith(".siren") and score < 1.0:
+            score, found, conf = _siren_inside(value, words, score, found, conf)
         evidence[path] = FieldEvidence(path, value, score, conf, found)
     return evidence
+
+
+def _siren_inside(
+    value: str, words: list[OcrWord], score: float, found: tuple[OcrWord, ...], conf: float
+) -> tuple[float, tuple[OcrWord, ...], float]:
+    """SIREN que la page n'imprime que dans le SIRET (ses 9 premiers chiffres) ou dans le n° de
+    TVA français (ses 9 derniers) : ancré sur ce numéro."""
+    siren = re.sub(r"\D", "", value)
+    if len(siren) != 9:
+        return score, found, conf
+    shape = re.compile(rf"{siren}\d{{5}}|FR[0-9A-Z]{{2}}{siren}")
+    for start in range(len(words)):
+        for size in range(1, ID_SPREAD + 1):
+            window = tuple(words[start : start + size])
+            compact = re.sub(r"[^0-9A-Z]", "", " ".join(w.text for w in window).upper())
+            if shape.fullmatch(compact):
+                return 1.0, window, sum(w.confidence for w in window) / len(window)
+            if len(compact) > 17:
+                break
+    return score, found, conf
 
 
 def _pick(
