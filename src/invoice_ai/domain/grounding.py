@@ -250,7 +250,8 @@ LABELS: tuple[tuple[str, str], ...] = (
     (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
      r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)"
      r"|[àa]\s+(payer|r[ée]gler)\s+(avant\s+)?le|date\s+limite|exigibilit[ée]", "due_date"),
-    (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b", "purchase_order"),
+    (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b"
+     r"|(votre|vos|your)\s+r[ée]f[ée]rences?", "purchase_order"),
     (r"(total|montant)(\s+net)?\s+(h\.?\s*t\b\.?|hors\s+tax\w*)|sub\s*-?\s*total|sous[\s-]total"
      r"|hors\s+t\.?\s*v\.?\s*a\b\.?|excl\w*\.?\s+(of\s+)?(vat|tax)", "subtotal"),
     (r"\bt\.?\s*v\.?\s*a\b\.?|\bvat\b|sales\s+tax|\btax\b", "tax_amount"),
@@ -333,7 +334,8 @@ NO_DEPOSIT = re.compile(r"\s*:?\s*(?:n[ée]ant|aucun|0[,.]00\b|-\s*$|$)", re.I)
 """« Acomptes versés : néant » ou « : 0,00 € » : pas d'acompte."""
 CENTS_AMOUNT = r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])"
 AMOUNT_DUE_TEXT = re.compile(
-    r"(?:(?:net|reste|solde)\s+[àa]\s+payer|total\s+[àa]\s+r[ée]gler)[^\n]*?" + CENTS_AMOUNT,
+    r"(?:(?:net|reste|solde|total)\s+[àa]\s+(?:payer|r[ée]gler)|(?:reste|solde|montant)\s+d[ûu]\b)"
+    r"[^\n]*?" + CENTS_AMOUNT,
     re.I,
 )
 """« Net à payer 8 400,00 » : un montant dû (avec centimes, donc ni un délai ni une date)
@@ -390,25 +392,35 @@ def _amount_due_differs(
 TAX_TEXT = re.compile(r"\b(?:t\.?v\.?a\.?|vat)\b[^\n%]{0,25}?\d+(?:[.,]\d+)?\s*%", re.I)
 
 
+def correction_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
+    """« Facture rectificative », « Annule et remplace » sur la page sans facture d'origine lue :
+    la charge risque d'être comptée deux fois. Vaut aussi pour la page visible d'un Factur-X."""
+    if inv.refers_to or not CORRECTION_TEXT.search(document.text):
+        return []
+    return [
+        Issue(
+            code="correction_unread",
+            field="refers_to",
+            severity="warning",
+            message="facture rectificative sur la page, facture d'origine non lue : "
+            "la charge risque d'être comptée deux fois",
+        )
+    ]
+
+
 def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
     """Filets sur le texte de la page pour ce que le modèle peut oublier sans que l'ancrage le
     voie (une valeur absente n'est pas « non ancrée ») : facture rectificative sans la facture
     d'origine, acompte déduit sans acompte ni net à payer lus, TVA écrite sans TVA lue."""
     text = document.text
-    issues: list[Issue] = []
-    if not inv.refers_to and CORRECTION_TEXT.search(text):
-        issues.append(
-            Issue(
-                code="correction_unread",
-                field="refers_to",
-                severity="warning",
-                message="facture rectificative sur la page, facture d'origine non lue : "
-                "la charge risque d'être comptée deux fois",
-            )
-        )
+    issues = correction_mentions(inv, document)
+    # Le TTC recopié comme net à payer ne lit pas plus l'acompte qu'un net absent.
+    due_unread = inv.amount_due is None or (
+        inv.total is not None and abs(inv.amount_due) == abs(inv.total)
+    )
     if (
         inv.prepaid is None
-        and inv.amount_due is None
+        and due_unread
         and inv.document_type in (None, "invoice")
         and (
             _deposit_mentioned(text)

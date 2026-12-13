@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -371,14 +371,37 @@ def _csv_subtotal(inv: Invoice) -> Decimal | None:
     return None if tax is None else inv.total - tax - (inv.disbursements or ZERO)
 
 
+MANUAL_ENTRY = {
+    "deposit_deducted_in_lines": "acompte déduit avant TVA",
+    "document_type_unconfirmed": "type du titre différent du type lu",
+    "deposit_unread": "acompte sur la page non lu",
+}
+"""Contrôles dont l'écriture automatique serait fausse même approuvée : le réviseur ne peut
+corriger ni le type, ni l'acompte, ni le net à payer ; l'écriture est à saisir à la main."""
+
+
 def exportable(
-    rows: Iterable[tuple[int, Invoice]], settings: ExportSettings, valid_date: date
+    rows: Iterable[tuple[int, Invoice]],
+    settings: ExportSettings,
+    valid_date: date,
+    issue_codes: Mapping[int, set[str]] | None = None,
 ) -> tuple[list[tuple[int, Invoice]], list[str]]:
     """Factures que l'écriture d'achat accepte, et motifs des autres : le FEC et le CSV écartent
-    les mêmes (autoliquidation, devise, pro forma, montants incohérents)."""
+    les mêmes (autoliquidation, devise, pro forma, montants incohérents, écriture à saisir à la
+    main d'après les contrôles de la facture, `issue_codes`)."""
     kept: list[tuple[int, Invoice]] = []
     rejected: list[str] = []
     for document_id, inv in rows:
+        manual = sorted(
+            MANUAL_ENTRY[c]
+            for c in (issue_codes or {}).get(document_id, set())
+            if c in MANUAL_ENTRY
+        )
+        if manual:
+            rejected.append(
+                f"facture {inv.invoice_number} : {', '.join(manual)} ; écriture à saisir à la main"
+            )
+            continue
         try:
             purchase_entries(document_id, inv, settings, 1, valid_date)
         except ExportError as exc:
