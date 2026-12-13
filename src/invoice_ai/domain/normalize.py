@@ -421,6 +421,7 @@ def normalize(raw: RawInvoice) -> Normalized:
             else _magnitude(amount("discount", raw.discount))
         ),
         charges=_magnitude(amount("charges", raw.charges)),
+        discount_reason=clean_text(raw.discount_reason),
         prepaid=_magnitude(amount("prepaid", raw.prepaid)),
         disbursements=_magnitude(amount("disbursements", raw.disbursements)),
         retention=_magnitude(amount("retention", raw.retention)),
