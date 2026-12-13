@@ -444,6 +444,10 @@ def _rate(
     return parsed.value
 
 
+TITLE_GLUE = r"(?:\s*n[°o]\s*[\w-]+)?\s*[-/:|–—]?\s*"
+"""Ce qui peut séparer « Facture » de « Avoir » ou « Acompte » dans un même titre (« FACTURE
+AVOIR », « Facture n° 12 - Acompte ») : le match est alors plus long que « Facture » seul et
+l'emporte. « Facture de solde (acompte déduit) » reste une facture."""
 PRO_FORMA = re.compile(r"pro\s*-?\s*forma", re.I)
 """« Facture pro forma » n'est pas une facture, où que la mention se trouve dans le titre."""
 DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
@@ -458,21 +462,25 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     (
         re.compile(
             r"\bdevis\b|\bquote\b|quotation|bon\s+de\s+commande|purchase\s+order"
-            r"|bon\s+de\s+livraison|delivery\s+note",
+            r"|bon\s+de\s+livraison|delivery\s+note"
+            r"|relev[ée]s?\s+(?:mensuel\s+)?de\s+factur\w*|r[ée]capitulatif|\brelance\b"
+            r"|rappel\s+de\s+paiement|statement\s+of\s+account",
             re.I,
         ),
         "other",
     ),
     (
         re.compile(
-            r"facture\s+d['’ ]?\s*avoir|\bavoirs?\b|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
+            rf"facture\s+d['’ ]?\s*avoir|factur\w*{TITLE_GLUE}avoirs?\b"
+            r"|\bavoirs?\b|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
             re.I,
         ),
         "credit_note",
     ),
     (
         re.compile(
-            r"facture\s+d['’ ]?\s*acompte|\bacomptes?\b|\bdeposit\b|down\s*payment"
+            rf"facture\s+d['’ ]?\s*acompte|factur\w*{TITLE_GLUE}acomptes?\b"
+            r"|\bacomptes?\b|\bdeposit\b|down\s*payment"
             r"|advance\s+payment|prepayment",
             re.I,
         ),
