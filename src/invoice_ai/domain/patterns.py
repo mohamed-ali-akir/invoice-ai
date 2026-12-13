@@ -27,12 +27,28 @@ VAT = re.compile(
 MIN_IBAN = 15
 
 
-def _first(pattern: re.Pattern[str], text: str, exclude: tuple[str, ...] = ()) -> str | None:
-    """Première valeur du motif ; celles qui contiennent un identifiant exclu (le n° de TVA ou le
-    SIREN du client) sont écartées."""
+VAT_SHAPE = re.compile(
+    r"(?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|GB|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK"
+    r"|XI|CH|NO)(?=(?:[A-Z]*\d){6})[0-9A-Z]{8,14}"
+)
+"""Un n° de TVA commence par un code pays et compte au moins six chiffres : « TVA EUR 1 234.56 »
+ou « TVA art 293 B du CGI » n'en sont pas."""
+
+
+def _first(pattern: re.Pattern[str], text: str) -> str | None:
     for match in pattern.finditer(text):
         value = re.sub(r"[\s.-]", "", match.group(1)).upper()
-        if any(ch.isdigit() for ch in value) and not any(x and x in value for x in exclude):
+        if any(ch.isdigit() for ch in value):
+            return value
+    return None
+
+
+def _vat(text: str, exclude: tuple[str, ...]) -> str | None:
+    """Premier n° de TVA bien formé ; ceux qui contiennent un identifiant exclu (le n° de TVA ou
+    le SIREN du client) sont écartés."""
+    for match in VAT.finditer(text):
+        value = re.sub(r"[\s.-]", "", match.group(1)).upper()
+        if VAT_SHAPE.fullmatch(value) and not any(x and x in value for x in exclude):
             return value
     return None
 
@@ -60,7 +76,7 @@ def fill_missing_ids(raw: RawInvoice, text: str) -> tuple[RawInvoice, list[Issue
     if not vendor.iban and (iban := _iban(text)):
         updates["iban"] = iban
     customer = (_compact(raw.customer.vat_id), _compact(raw.customer.siren))
-    if not vendor.vat_id and (vat := _first(VAT, text, customer)):
+    if not vendor.vat_id and (vat := _vat(text, customer)):
         updates["vat_id"] = vat
     for name, value in updates.items():
         issues.append(

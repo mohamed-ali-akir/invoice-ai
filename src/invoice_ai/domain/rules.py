@@ -704,6 +704,8 @@ def amount_due_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Net à payer = TTC − acomptes déjà versés − retenue de garantie."""
     if inv.amount_due is None or inv.total is None:
         return []
+    if inv.amount_due == 0 and inv.prepaid is None:
+        return []  # facture payée (carte, en ligne, acquittée) : solde nul, laissée au 401
     sign = Decimal(-1) if inv.total < 0 else Decimal(1)
     prepaid = sign * (inv.prepaid or Decimal(0))
     retention = sign * (inv.retention or Decimal(0))
