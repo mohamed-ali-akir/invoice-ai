@@ -55,7 +55,7 @@ Rules:
 - currency = the currency symbol or code as written (e.g. "€", "EUR", "£", "$").
 - vendor.vat_id and vendor.iban are often in the footer at the bottom of the page: look there
   too. Copy only the number itself, without its label (not "VAT No", not "IBAN :").
-- language = "fr" if the invoice is written in French, "en" if in English.
+- language = the language the invoice is written in: "fr", "en", "de", "es", "it" or "nl".
 - line_items: one entry per invoice line, values copied as written."""
 
 
