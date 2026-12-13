@@ -6,6 +6,7 @@ d'exception sur une donnée manquante : elle ne s'applique pas, ou elle signale 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -75,6 +76,8 @@ RULE_CODES = frozenset(
         "vat_breakdown_mismatch",
         "not_an_invoice",
         "foreign_vat",
+        "deposit_deducted_in_lines",
+        "invoice_with_reference",
         "reverse_charge",
         "credit_note",
         "credit_note_without_reference",
@@ -144,7 +147,7 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
             )
         ]
     expected = base + tax + (inv.disbursements or Decimal(0))
-    if close(expected, inv.total):
+    if close(expected, inv.total) or charges_after_subtotal(inv):
         return []
     tax_text = f" + TVA {inv.tax_amount}" if inv.tax_amount is not None else " (pas de TVA lue)"
     return [
@@ -187,10 +190,17 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         charges = sign * (inv.charges or Decimal(0))
         disbursements = sign * (inv.disbursements or Decimal(0))
         computed = total_lines - discount + charges
-        # Des débours listés parmi les lignes s'ajoutent à la somme sans faire partie du HT.
-        if not close(computed, inv.subtotal) and not (
-            disbursements and close(computed - disbursements, inv.subtotal)
-        ):
+        late_charges = charges_after_subtotal(inv)
+        accepted = (
+            close(computed, inv.subtotal)
+            # Débours listés parmi les lignes : ils s'ajoutent à la somme sans faire partie du HT.
+            or bool(disbursements and close(computed - disbursements, inv.subtotal))
+            # Frais de port ajoutés après le « Sous-total HT ».
+            or bool(late_charges and close(computed - late_charges, inv.subtotal))
+            # Lignes écrites en TTC (restaurant, hôtel, commerce) : leur somme est le TTC.
+            or (inv.total is not None and close(total_lines, inv.total - disbursements))
+        )
+        if not accepted:
             after = f" − remise {inv.discount}" if inv.discount is not None else ""
             after += f" + frais {inv.charges}" if inv.charges is not None else ""
             issues.append(
@@ -211,7 +221,8 @@ def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         return []
     if len(inv.vat_breakdown) > 1:
         return []
-    expected = (inv.subtotal * inv.tax_rate / 100).quantize(Decimal("0.01"))
+    base = inv.subtotal + charges_after_subtotal(inv)
+    expected = (base * inv.tax_rate / 100).quantize(Decimal("0.01"))
     if close(expected, inv.tax_amount):
         return []
     return [
@@ -508,6 +519,55 @@ def is_reverse_charge(inv: Invoice) -> bool:
     return foreign and no_vat
 
 
+def charges_after_subtotal(inv: Invoice) -> Decimal:
+    """Frais (port, emballage) ajoutés après le « Sous-total HT » sans second total HT : HT lu +
+    frais + TVA = TTC. Renvoie ces frais, du signe du TTC, ou 0 si le HT lu les comprend déjà."""
+    if not inv.charges or inv.subtotal is None or inv.total is None:
+        return Decimal(0)
+    sign = Decimal(-1) if inv.total < 0 else Decimal(1)
+    tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or Decimal(0)
+    reached = inv.subtotal + tax + sign * (inv.disbursements or Decimal(0))
+    if close(reached, inv.total):
+        return Decimal(0)
+    charges = sign * inv.charges
+    return charges if close(reached + charges, inv.total) else Decimal(0)
+
+
+DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|\bavance\b", re.I)
+
+
+def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Facture qui renvoie à une autre sans acompte déduit dans les totaux : facture rectificative
+    (la charge serait comptée deux fois) ou solde qui déduit l'acompte en HT, ligne négative
+    (le 409 resterait ouvert, la charge et la TVA de l'acompte perdues). Un humain décide."""
+    if inv.document_type not in (None, "invoice") or inv.prepaid:
+        return []
+    issues = [
+        _issue(
+            "deposit_deducted_in_lines",
+            f"line_items.{i}.amount",
+            "warning",
+            f"ligne {i + 1} : acompte déduit avant TVA ({line.amount}) ; l'acompte est au 409, "
+            "l'écriture du solde est à faire à la main",
+        )
+        for i, line in enumerate(inv.line_items)
+        if line.amount is not None
+        and line.amount < 0
+        and DEPOSIT_LINE.search(line.description or "")
+    ]
+    if inv.refers_to and not issues:
+        issues.append(
+            _issue(
+                "invoice_with_reference",
+                "refers_to",
+                "warning",
+                f"facture qui renvoie à {inv.refers_to} sans acompte déduit : rectificative ou "
+                "solde, à vérifier pour ne pas compter la charge deux fois",
+            )
+        )
+    return issues
+
+
 def has_foreign_vat(inv: Invoice) -> bool:
     """Fournisseur identifié dans un autre pays (n° de TVA non français) qui facture de la TVA :
     cette TVA n'est pas déductible sur la déclaration française."""
@@ -754,6 +814,7 @@ RULES: tuple[Rule, ...] = (
     vat_breakdown_consistent,
     not_an_invoice,
     foreign_vat,
+    references_checked,
     reverse_charge_declared,
     credit_note_confirmed,
     credit_note_has_reference,
