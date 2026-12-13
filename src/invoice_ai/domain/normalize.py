@@ -426,6 +426,17 @@ def normalize(raw: RawInvoice) -> Normalized:
         )
 
     def amount(path: str, text: str | None) -> Decimal | None:
+        if text and path in WORD_AMOUNT_FIELDS and NIL_AMOUNT.fullmatch(text):
+            issues.append(
+                Issue(
+                    code="amount_as_word",
+                    field=path,
+                    severity="info",
+                    message=f"« {text} » : pas de montant",
+                )
+            )
+            # « TVA non applicable », « Exonérée » : pas de TVA ; « Néant » : rien de lu.
+            return Decimal(0) if path == "tax_amount" else None
         parsed = parse_amount(text, language)
         _report(issues, path, parsed, text, "amount")
         return parsed.value
@@ -799,6 +810,17 @@ def _party(raw: RawParty) -> Party:
         siret=_digits(raw.siret),
         rcs=clean_text(raw.rcs),
     )
+
+
+WORD_AMOUNT_FIELDS = frozenset(
+    {"tax_amount", "discount", "charges", "prepaid", "retention", "amount_due"}
+)
+NIL_AMOUNT = re.compile(
+    r"\s*(?:tva\s+)?(?:n[ée]ant|offerts?|gratuit\w*|exon[ée]r\w*|non\s+applicable|sans\s+objet"
+    r"|n/a)\b.*",
+    re.I | re.S,
+)
+"""Mention écrite à la place d'un montant de pied (Sage, EBP, micro-entrepreneur)."""
 
 
 def _report[T](

@@ -229,6 +229,37 @@ def _pick(
     return windows[0]
 
 
+SIGNED_FIELDS = ("total", "subtotal", "tax_amount")
+MINUS = ("-", "−")
+
+
+def sign_issues(
+    evidence: dict[str, FieldEvidence], document_type: DocumentType | None
+) -> list[Issue]:
+    """Montant imprimé négatif (« -540,00 ») recopié sans son signe sur une facture : l'écriture
+    serait un achat au lieu d'un avoir. Un avoir est déjà passé en sens inverse."""
+    if document_type in ("credit_note", "prepayment_credit"):
+        return []
+    for path in SIGNED_FIELDS:
+        ev = evidence.get(path)
+        if (
+            ev is not None
+            and ev.words
+            and ev.words[0].text.lstrip().startswith(MINUS)
+            and not ev.value.lstrip().startswith(MINUS)
+        ):
+            return [
+                Issue(
+                    code="sign_lost",
+                    field=path,
+                    severity="warning",
+                    message=f"« {ev.value} » est imprimé négatif : avoir sous forme de facture "
+                    "négative ? le signe est à reporter",
+                )
+            ]
+    return []
+
+
 def grounding_issues(evidence: dict[str, FieldEvidence]) -> list[Issue]:
     issues = []
     for path, ev in evidence.items():
