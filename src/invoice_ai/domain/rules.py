@@ -157,9 +157,16 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
                 "ni total HT ni lignes complètes : le total ne peut pas être recoupé",
             )
         ]
-    disbursements = inv.disbursements or Decimal(0)
+    # Débours du signe du TTC (avoir imprimé en négatif) ; ils peuvent être compris dans le HT.
+    disbursements = (Decimal(-1) if inv.total < 0 else Decimal(1)) * (
+        inv.disbursements or Decimal(0)
+    )
     expected = base + tax + disbursements
-    if close(expected, inv.total) or after_subtotal(inv):
+    if (
+        close(expected, inv.total)
+        or after_subtotal(inv)
+        or bool(disbursements and close(base + tax, inv.total))
+    ):
         return []
     if (
         inv.subtotal is None
@@ -595,6 +602,16 @@ def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
                 "prepaid",
                 "warning",
                 f"acompte {inv.prepaid} lu sans net à payer : rien ne le recoupe",
+            )
+        )
+    if inv.discount and DEPOSIT_LINE.search(inv.discount_reason or ""):
+        issues.append(
+            _issue(
+                "deposit_deducted_in_lines",
+                "discount",
+                "warning",
+                f"remise « {inv.discount_reason} » de {inv.discount} : acompte déduit avant TVA ; "
+                "l'acompte est au 409, l'écriture du solde est à faire à la main",
             )
         )
     if inv.refers_to and not inv.prepaid and not issues:

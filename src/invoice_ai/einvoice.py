@@ -290,6 +290,12 @@ def _raw(bt: dict[str, Any]) -> RawInvoice:
             for t in taxes
         ],
         discount=_str(bt.get("BT-107")),
+        discount_reason=" ; ".join(
+            reason
+            for a in bt.get("BG-20") or []
+            if isinstance(a, dict) and (reason := _str(a.get("reason")))
+        )
+        or None,
         charges=_str(bt.get("BT-108")),
         prepaid=_str(bt.get("BT-113")),
         amount_due=_str(bt.get("BT-115")),
@@ -413,6 +419,7 @@ def _invoice(bt: dict[str, Any], raw: RawInvoice) -> Invoice:
             for v in raw.vat_breakdown
         ],
         discount=_decimal(raw.discount),
+        discount_reason=raw.discount_reason,
         charges=_decimal(raw.charges),
         prepaid=_decimal(raw.prepaid),
         amount_due=_decimal(raw.amount_due),

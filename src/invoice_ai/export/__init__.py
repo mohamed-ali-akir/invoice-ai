@@ -108,9 +108,13 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
             "à saisir à la main"
         )
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
-    extra = inv.disbursements or ZERO
+    extra = (-1 if inv.total < 0 else 1) * (inv.disbursements or ZERO)  # du signe du TTC
     subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax - extra
     subtotal += after_subtotal(inv)  # port ou remise appliqués après le « Sous-total HT »
+    if extra and abs(subtotal + tax + extra - inv.total) > TOLERANCE >= abs(
+        subtotal + tax - inv.total
+    ):
+        subtotal -= extra  # débours compris dans le « Total HT » : passés à part
     if abs(subtotal + tax + extra - inv.total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)
@@ -217,7 +221,7 @@ def purchase_entries(
             debit, credit = _side(amount, debit_when_positive=True)
             vat_label = f"{settings.vat_label} {_rate_text(rate)}"
             entries.append(Entry(settings.vat_account, vat_label, debit, credit, label))
-    disbursements = (_sign(inv) * (inv.disbursements or ZERO)).quantize(ZERO)
+    disbursements = ((-1 if total < 0 else 1) * (inv.disbursements or ZERO)).quantize(ZERO)
     if disbursements:
         debit, credit = _side(disbursements, debit_when_positive=True)
         entries.append(

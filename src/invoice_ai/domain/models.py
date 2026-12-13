@@ -88,6 +88,7 @@ class RawInvoice(_Strict):
         default_factory=list, description="One entry per VAT rate (base, rate, amount)"
     )
     discount: str | None = Field(None, description="Global discount on the whole invoice")
+    discount_reason: str | None = Field(None, description="Label of the global discount")
     charges: str | None = Field(None, description="Document-level charges (frais, port)")
     prepaid: str | None = Field(None, description="Deposits already paid (acomptes)")
     amount_due: str | None = Field(None, description="Net amount to pay (net à payer)")
@@ -167,6 +168,8 @@ class Invoice(_Strict):
     vat_breakdown: list[VatLine] = Field(default_factory=list)
     discount: Decimal | None = None
     """Remise globale : somme des lignes − remise + frais = total HT."""
+    discount_reason: str | None = None
+    """Motif de la remise globale (BT-97) : « Acompte versé » n'est pas une remise."""
     charges: Decimal | None = None
     """Frais au niveau du document (port, emballage), hors lignes."""
     prepaid: Decimal | None = None

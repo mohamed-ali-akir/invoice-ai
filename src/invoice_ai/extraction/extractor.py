@@ -41,6 +41,7 @@ Rules:
   Credit note). refers_to = the original invoice number a credit note, a corrected invoice
   (facture rectificative, « annule et remplace ») or a final invoice refers to.
 - vat_breakdown: one entry per VAT rate when the invoice shows a VAT summary table.
+- discount_reason = the label of the global discount as written (e.g. "Remise 5 %").
 - line_items[].discount = the line discount as written (amount or "10 %"), if the line has one;
   line_items[].charge = a line charge (éco-participation) as written, if any.
 - disbursements = disbursements (débours) re-invoiced outside VAT, if any.

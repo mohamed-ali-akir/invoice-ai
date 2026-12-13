@@ -11,12 +11,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.models import DocumentType, Invoice, Issue, RawInvoice
-from invoice_ai.domain.normalize import REVERSE_CHARGE_TEXT, SYMBOLS, WORDS, document_type
+from invoice_ai.domain.normalize import (
+    PRO_FORMA,
+    REVERSE_CHARGE_TEXT,
+    SYMBOLS,
+    WORDS,
+    document_type,
+    parse_amount,
+)
 
 FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
 VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
@@ -229,9 +237,29 @@ LABELLED_FIELDS = frozenset(field for _, field in LABELS)
 CUSTOMER_LABEL = re.compile(r"factur[ée]\s+[àa]|bill(ed)?\s+to|\bclient\b|\bcustomer\b", re.I)
 
 
-TITLE_LINES = 6
-"""Le titre d'une facture est dans ses premières lignes ; plus bas, « acompte versé » ou « avoir »
-sont des montants, pas le type du document."""
+TITLE_LINES = 12
+"""Le titre d'une facture est dans ses premières lignes, sous un en-tête fournisseur parfois long ;
+le type retenu est celui du premier titre rencontré, si bien qu'un « acompte versé » plus bas ne
+compte pas."""
+OTHER_TITLE = re.compile(
+    r"\s*(?:devis|quote|quotation|bon\s+de\s+(?:commande|livraison)|purchase\s+order"
+    r"|delivery\s+note|relev[ée]s?|r[ée]capitulatif|relance|rappel\s+de\s+paiement|statement)"
+    r"\b(?!\s*:)",
+    re.I,
+)
+"""Ligne qui commence par le titre d'un document qui n'est pas une facture ; « Bon de commande :
+PO-77 » est une référence dans l'en-tête d'une facture, pas un titre."""
+INVOICE_TITLE = re.compile(r"\s*(?:factur|invoice|avoir|credit\s*note)", re.I)
+
+
+def _other_title(lines: list[str]) -> bool:
+    """Pro forma, devis, bon de commande… en titre, avant tout titre de facture."""
+    for line in lines:
+        if PRO_FORMA.search(line) or OTHER_TITLE.match(line):
+            return True
+        if INVOICE_TITLE.match(line):
+            return False
+    return False
 
 
 def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue]:
@@ -240,9 +268,9 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
     sinon l'acompte passerait en charge et l'avoir en achat."""
     if kind not in (None, "invoice") or not document.pages:
         return []
-    lines = document.pages[0].lines()[:TITLE_LINES]
-    found = document_type("\n".join(" ".join(w.text for w in line) for line in lines))
-    if found in (None, "invoice", "other"):
+    lines = [" ".join(w.text for w in line) for line in document.pages[0].lines()[:TITLE_LINES]]
+    found = "other" if _other_title(lines) else document_type("\n".join(lines))
+    if found in (None, "invoice"):
         return []
     return [
         Issue(
@@ -257,10 +285,27 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
 
 CORRECTION_TEXT = re.compile(r"factures?\s+rectificati\w*|annule\s+et\s+remplace", re.I)
 DEPOSIT_TEXT = re.compile(
-    r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?)"
-    r"|reste\s+[àa]\s+payer|d[ée]duction\s+(?:de\s+l['’])?acompte",
+    r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?|re[çc]us?"
+    r"|pay[ée]s?|n[°o])|reste\s+[àa]\s+payer|d[ée]duction\s+(?:de\s+l['’])?acompte"
+    r"|d[ée]j[àa]\s+(?:r[ée]gl[ée]|pay[ée]|vers[ée])",
     re.I,
 )
+AMOUNT_DUE_TEXT = re.compile(
+    r"(?:net|reste|solde)\s+[àa]\s+payer[^\d\n-]*(-?\s*\d[\d\s  .]*(?:,\d{1,2})?)", re.I
+)
+"""« Net à payer 8 400,00 » : un montant dû différent du TTC lu trahit un acompte non lu."""
+
+
+def _amount_due_differs(total: Decimal | None, text: str) -> bool:
+    if total is None:
+        return False
+    for found in AMOUNT_DUE_TEXT.finditer(text):
+        value = parse_amount(found.group(1).strip(), "fr").value
+        if value is not None and abs(abs(value) - abs(total)) > Decimal("0.02"):
+            return True
+    return False
+
+
 TAX_TEXT = re.compile(r"\b(?:t\.?v\.?a\.?|vat)\b[^\n%]{0,25}?\d+(?:[.,]\d+)?\s*%", re.I)
 
 
@@ -280,7 +325,12 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
                 "la charge risque d'être comptée deux fois",
             )
         )
-    if inv.prepaid is None and inv.amount_due is None and DEPOSIT_TEXT.search(text):
+    if (
+        inv.prepaid is None
+        and inv.amount_due is None
+        and inv.document_type in (None, "invoice")
+        and (DEPOSIT_TEXT.search(text) or _amount_due_differs(inv.total, text))
+    ):
         issues.append(
             Issue(
                 code="deposit_unread",
