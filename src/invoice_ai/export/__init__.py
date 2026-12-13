@@ -18,8 +18,8 @@ from decimal import Decimal
 from invoice_ai.domain.models import Invoice, Party
 from invoice_ai.domain.rules import (
     TOLERANCE,
+    after_subtotal,
     breakdown_tax,
-    charges_after_subtotal,
     has_foreign_vat,
     is_reverse_charge,
 )
@@ -110,7 +110,7 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
     extra = inv.disbursements or ZERO
     subtotal = inv.subtotal if inv.subtotal is not None else inv.total - tax - extra
-    subtotal += charges_after_subtotal(inv)  # port ajouté après le « Sous-total HT »
+    subtotal += after_subtotal(inv)  # port ou remise appliqués après le « Sous-total HT »
     if abs(subtotal + tax + extra - inv.total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)

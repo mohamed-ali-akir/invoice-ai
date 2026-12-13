@@ -338,7 +338,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         print(f"refusé : {out} existe déjà", file=sys.stderr)
         return 1
     store = _store(args)
-    rows = store.exportable(again=args.again)
+    rows = store.exportable(again=args.again, fmt=args.export_format)
     today = local_today()
     try:
         if args.export_format == "fec":

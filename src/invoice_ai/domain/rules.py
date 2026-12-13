@@ -78,6 +78,7 @@ RULE_CODES = frozenset(
         "foreign_vat",
         "deposit_deducted_in_lines",
         "invoice_with_reference",
+        "prepaid_unverified",
         "reverse_charge",
         "credit_note",
         "credit_note_without_reference",
@@ -134,8 +135,18 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     base = inv.subtotal
     source = "HT"
     line_amounts = [line.amount for line in inv.line_items]
-    if base is None and line_amounts and all(a is not None for a in line_amounts):
-        base = sum((a for a in line_amounts if a is not None), Decimal(0))
+    lines_total = (
+        sum((a for a in line_amounts if a is not None), Decimal(0))
+        if line_amounts and all(a is not None for a in line_amounts)
+        else None
+    )
+    bases = [line.base for line in inv.vat_breakdown]
+    if base is None and bases and all(b is not None for b in bases):
+        # Ticket ou facture de commerce : pas de « Total HT », mais un tableau de TVA complet.
+        base = sum((b for b in bases if b is not None), Decimal(0))
+        source = "somme des bases par taux"
+    if base is None and lines_total is not None:
+        base = lines_total
         source = "somme des lignes"
     if base is None:
         return [
@@ -146,10 +157,18 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
                 "ni total HT ni lignes complètes : le total ne peut pas être recoupé",
             )
         ]
-    expected = base + tax + (inv.disbursements or Decimal(0))
-    if close(expected, inv.total) or charges_after_subtotal(inv):
+    disbursements = inv.disbursements or Decimal(0)
+    expected = base + tax + disbursements
+    if close(expected, inv.total) or after_subtotal(inv):
         return []
-    tax_text = f" + TVA {inv.tax_amount}" if inv.tax_amount is not None else " (pas de TVA lue)"
+    if (
+        inv.subtotal is None
+        and lines_total is not None
+        and close(lines_total, inv.total - disbursements)
+    ):
+        return []  # lignes écrites en TTC
+    read_tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv)
+    tax_text = f" + TVA {read_tax}" if read_tax is not None else " (pas de TVA lue)"
     return [
         _issue(
             "total_mismatch",
@@ -190,13 +209,13 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         charges = sign * (inv.charges or Decimal(0))
         disbursements = sign * (inv.disbursements or Decimal(0))
         computed = total_lines - discount + charges
-        late_charges = charges_after_subtotal(inv)
+        late = after_subtotal(inv)
         accepted = (
             close(computed, inv.subtotal)
             # Débours listés parmi les lignes : ils s'ajoutent à la somme sans faire partie du HT.
             or bool(disbursements and close(computed - disbursements, inv.subtotal))
-            # Frais de port ajoutés après le « Sous-total HT ».
-            or bool(late_charges and close(computed - late_charges, inv.subtotal))
+            # Frais de port ou remise appliqués après le « Sous-total HT ».
+            or bool(late and close(computed - late, inv.subtotal))
             # Lignes écrites en TTC (restaurant, hôtel, commerce) : leur somme est le TTC.
             or (inv.total is not None and close(total_lines, inv.total - disbursements))
         )
@@ -221,7 +240,7 @@ def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         return []
     if len(inv.vat_breakdown) > 1:
         return []
-    base = inv.subtotal + charges_after_subtotal(inv)
+    base = inv.subtotal + after_subtotal(inv)
     expected = (base * inv.tax_rate / 100).quantize(Decimal("0.01"))
     if close(expected, inv.tax_amount):
         return []
@@ -474,7 +493,14 @@ def vat_breakdown_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     bases = [line.base for line in lines]
     if lines and inv.subtotal is not None and all(b is not None for b in bases):
         total = sum((b for b in bases if b is not None), Decimal(0))
-        if not close(total, inv.subtotal):
+        # Le tableau de TVA peut comprendre le port ou la remise d'après le sous-total, et les
+        # débours en ligne à 0 %.
+        target = inv.subtotal + after_subtotal(inv)
+        sign = Decimal(-1) if inv.subtotal < 0 else Decimal(1)
+        disbursements = sign * (inv.disbursements or Decimal(0))
+        if not close(total, target) and not (
+            disbursements and close(total, target + disbursements)
+        ):
             issues.append(
                 _issue(
                     "vat_breakdown_mismatch",
@@ -519,18 +545,23 @@ def is_reverse_charge(inv: Invoice) -> bool:
     return foreign and no_vat
 
 
-def charges_after_subtotal(inv: Invoice) -> Decimal:
-    """Frais (port, emballage) ajoutés après le « Sous-total HT » sans second total HT : HT lu +
-    frais + TVA = TTC. Renvoie ces frais, du signe du TTC, ou 0 si le HT lu les comprend déjà."""
-    if not inv.charges or inv.subtotal is None or inv.total is None:
+def after_subtotal(inv: Invoice) -> Decimal:
+    """Frais (port, emballage) ou remise appliqués après le « Sous-total HT », sans second total
+    HT : HT lu ± ces montants + TVA = TTC. Renvoie l'ajustement à ajouter au HT lu, du signe du
+    TTC, ou 0 si le HT lu les comprend déjà."""
+    if not (inv.charges or inv.discount) or inv.subtotal is None or inv.total is None:
         return Decimal(0)
     sign = Decimal(-1) if inv.total < 0 else Decimal(1)
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or Decimal(0)
     reached = inv.subtotal + tax + sign * (inv.disbursements or Decimal(0))
     if close(reached, inv.total):
         return Decimal(0)
-    charges = sign * inv.charges
-    return charges if close(reached + charges, inv.total) else Decimal(0)
+    charges = sign * (inv.charges or Decimal(0))
+    discount = sign * (inv.discount or Decimal(0))
+    for delta in (charges, -discount, charges - discount):
+        if delta and close(reached + delta, inv.total):
+            return delta
+    return Decimal(0)
 
 
 DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|\bavance\b", re.I)
@@ -540,8 +571,10 @@ def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Facture qui renvoie à une autre sans acompte déduit dans les totaux : facture rectificative
     (la charge serait comptée deux fois) ou solde qui déduit l'acompte en HT, ligne négative
     (le 409 resterait ouvert, la charge et la TVA de l'acompte perdues). Un humain décide."""
-    if inv.document_type not in (None, "invoice") or inv.prepaid:
+    if inv.document_type not in (None, "invoice"):
         return []
+    # Une ligne d'acompte négative reste signalée même si un acompte est aussi lu dans les
+    # totaux : l'acompte serait déduit deux fois.
     issues = [
         _issue(
             "deposit_deducted_in_lines",
@@ -555,7 +588,16 @@ def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
         and line.amount < 0
         and DEPOSIT_LINE.search(line.description or "")
     ]
-    if inv.refers_to and not issues:
+    if inv.prepaid and inv.amount_due is None and not issues:
+        issues.append(
+            _issue(
+                "prepaid_unverified",
+                "prepaid",
+                "warning",
+                f"acompte {inv.prepaid} lu sans net à payer : rien ne le recoupe",
+            )
+        )
+    if inv.refers_to and not inv.prepaid and not issues:
         issues.append(
             _issue(
                 "invoice_with_reference",
