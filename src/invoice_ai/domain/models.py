@@ -69,7 +69,9 @@ class RawInvoice(_Strict):
     )
     invoice_number: str | None = None
     refers_to: str | None = Field(
-        None, description="Number of the invoice a credit note or final invoice refers to"
+        None,
+        description="Number of the invoice a credit note, corrected invoice or final invoice "
+        "refers to",
     )
     invoice_date: str | None = Field(None, description="Issue date, copied as written")
     due_date: str | None = Field(None, description="Due date, copied as written")

@@ -353,8 +353,11 @@ def _csv_tax(inv: Invoice) -> Decimal | None:
 
 
 def _csv_subtotal(inv: Invoice) -> Decimal | None:
-    if inv.subtotal is not None or inv.total is None:
-        return inv.subtotal
+    """HT de l'écriture : port ou remise appliqués après le sous-total compris."""
+    if inv.subtotal is not None:
+        return inv.subtotal + after_subtotal(inv)
+    if inv.total is None:
+        return None
     tax = _csv_tax(inv)
     return None if tax is None else inv.total - tax - (inv.disbursements or ZERO)
 
