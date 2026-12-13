@@ -100,7 +100,9 @@ def _ratio(target: str, window: str) -> float:
     return score / 100
 
 
-def locate_all(value: str, words: list[OcrWord]) -> tuple[float, list[tuple[OcrWord, ...]]]:
+def locate_all(
+    value: str, words: list[OcrWord], spread: int = 0
+) -> tuple[float, list[tuple[OcrWord, ...]]]:
     """Fenêtres de mots consécutifs les plus proches de `value` : (ressemblance 0..1, fenêtres).
 
     La ressemblance porte sur la fenêtre entière (`fuzz.ratio`), jamais sur une sous-chaîne :
@@ -113,7 +115,8 @@ def locate_all(value: str, words: list[OcrWord]) -> tuple[float, list[tuple[OcrW
     n_tokens = max(1, len(value.split()))
     best_score: float = 0.0
     best: list[tuple[OcrWord, ...]] = []
-    for size in sorted({max(1, n_tokens - 1), n_tokens, n_tokens + 1, n_tokens + 2}):
+    sizes = {max(1, n_tokens - 1), n_tokens, n_tokens + 1, n_tokens + 2, *range(1, spread + 1)}
+    for size in sorted(sizes):
         for start in range(0, max(1, len(words) - size + 1)):
             window = tuple(words[start : start + size])
             score = _ratio(target, _key(" ".join(w.text for w in window)))
@@ -160,12 +163,20 @@ def raw_fields(raw: RawInvoice) -> dict[str, str]:
     return {path: value for path, value in values.items() if value and value.strip()}
 
 
+ID_FIELDS = frozenset(
+    {"vendor.iban", "vendor.vat_id", "vendor.siren", "vendor.siret", "customer.siren"}
+)
+"""Identifiants souvent imprimés en groupes (« FR14 2004 1010 … ») mais lus ou repris d'un
+bloc : on les cherche aussi sur des fenêtres de plusieurs mots."""
+ID_SPREAD = 9
+
+
 def ground(raw: RawInvoice, document: OcrDocument) -> dict[str, FieldEvidence]:
     words = document.words
     index = _page_lines(document)
     evidence = {}
     for path, value in raw_fields(raw).items():
-        score, windows = locate_all(value, words)
+        score, windows = locate_all(value, words, ID_SPREAD if path in ID_FIELDS else 0)
         found = _pick(path, windows, index)
         conf = sum(w.confidence for w in found) / len(found) if found else 0.0
         evidence[path] = FieldEvidence(path, value, score, conf, found)
@@ -322,13 +333,17 @@ EARLY_PAYMENT = re.compile(r"escompte|paiement\s+anticip[ée]", re.I)
 
 
 def _amount_due_differs(
-    total: Decimal | None, text: str, disbursements: Decimal | None = None
+    total: Decimal | None,
+    text: str,
+    disbursements: Decimal | None = None,
+    retention: Decimal | None = None,
 ) -> bool:
     """Un solde nul (facture payée par carte, acquittée) ou un net après escompte n'est pas le
     signe d'un acompte."""
     if total is None:
         return False
-    expected = {abs(total), abs(total) + (disbursements or Decimal(0))}
+    extra, kept = disbursements or Decimal(0), retention or Decimal(0)
+    expected = {abs(total), abs(total) + extra, abs(total) - kept, abs(total) + extra - kept}
     for line in text.splitlines():
         if EARLY_PAYMENT.search(line):
             continue
@@ -362,7 +377,10 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
         inv.prepaid is None
         and inv.amount_due is None
         and inv.document_type in (None, "invoice")
-        and (_deposit_mentioned(text) or _amount_due_differs(inv.total, text, inv.disbursements))
+        and (
+            _deposit_mentioned(text)
+            or _amount_due_differs(inv.total, text, inv.disbursements, inv.retention)
+        )
     ):
         issues.append(
             Issue(
