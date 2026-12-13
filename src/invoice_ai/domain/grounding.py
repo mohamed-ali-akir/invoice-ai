@@ -92,11 +92,19 @@ GLUED_LABEL = re.compile(r"^(?:n[°º*]|no(?=[.:#\d])|#|date|r[ée]f|facture|inv
 """Étiquette que l'OCR colle parfois à sa valeur : « N°FA-1 », « Date:03/06/2026 »."""
 
 
+AMOUNT_EDGES = re.compile(r"^[-−]|[€$£]$")
+"""Signe moins en tête, symbole collé en queue : « -100,00 € », « 1 200,00€ » recopiés sans."""
+
+
 def _ratio(target: str, window: str) -> float:
     score = fuzz.ratio(target, window)
     bare = GLUED_LABEL.sub("", window)
     if bare != window and bare:
         score = max(score, fuzz.ratio(target, bare))
+    if target[:1].isdigit():
+        stripped = AMOUNT_EDGES.sub("", window)
+        if stripped != window and stripped:
+            score = max(score, fuzz.ratio(target, stripped))
     return score / 100
 
 
@@ -240,7 +248,8 @@ LABELS: tuple[tuple[str, str], ...] = (
     (r"date\s+(de\s+(la\s+)?facture|d['’][ée]mission)|invoice\s+date|\bdate\b"
      r"|\bdu$|en\s+date\s+du|[ée]mise?\s+le", "invoice_date"),
     (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
-     r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)", "due_date"),
+     r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)"
+     r"|[àa]\s+(payer|r[ée]gler)\s+(avant\s+)?le|date\s+limite|exigibilit[ée]", "due_date"),
     (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b", "purchase_order"),
     (r"(total|montant)(\s+net)?\s+(h\.?\s*t\b\.?|hors\s+tax\w*)|sub\s*-?\s*total|sous[\s-]total"
      r"|hors\s+t\.?\s*v\.?\s*a\b\.?|excl\w*\.?\s+(of\s+)?(vat|tax)", "subtotal"),
@@ -415,9 +424,10 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
                 "la dette fournisseur serait le TTC entier",
             )
         )
+    # Un taux seul ne suffit pas : sans montant, la TVA d'un ticket en TTC finirait en charge.
     tax_read = (
         inv.tax_amount is not None
-        or inv.tax_rate is not None
+        or inv.tax_rate == 0
         or any(line.amount is not None for line in inv.vat_breakdown)
     )
     if not tax_read and TAX_TEXT.search(text):

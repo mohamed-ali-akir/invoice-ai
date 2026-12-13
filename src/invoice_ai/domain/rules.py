@@ -79,6 +79,7 @@ RULE_CODES = frozenset(
         "deposit_deducted_in_lines",
         "invoice_with_reference",
         "prepaid_unverified",
+        "deposit_invoice_probable",
         "reverse_charge",
         "reverse_charge_possible",
         "credit_note",
@@ -203,6 +204,9 @@ def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
             - (line.discount or Decimal(0))
             + (line.charge or Decimal(0))
         )
+        if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
+            # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
+            expected = -expected
         if not close(expected, line.amount):
             minus = f" − remise {line.discount}" if line.discount is not None else ""
             minus += f" + frais {line.charge}" if line.charge is not None else ""
@@ -628,6 +632,27 @@ def after_subtotal(inv: Invoice) -> Decimal:
 DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|\bavance\b", re.I)
 
 
+def deposit_invoice_probable(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """« FACTURE » dont toutes les lignes sont des acomptes (« Acompte de 30 % sur devis … ») :
+    facture d'acompte, à porter au 409, pas en charge. Un humain confirme le type."""
+    if inv.document_type not in (None, "invoice"):
+        return []
+    lines = [line for line in inv.line_items if line.amount is not None]
+    if not lines or any(line.amount is not None and line.amount <= 0 for line in lines):
+        return []
+    if not all(DEPOSIT_LINE.search(line.description or "") for line in lines):
+        return []
+    return [
+        _issue(
+            "deposit_invoice_probable",
+            "document_type",
+            "warning",
+            "toutes les lignes sont des acomptes : facture d'acompte probable (compte 409), "
+            "pas une charge",
+        )
+    ]
+
+
 def references_checked(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Facture qui renvoie à une autre sans acompte déduit dans les totaux : facture rectificative
     (la charge serait comptée deux fois) ou solde qui déduit l'acompte en HT, ligne négative
@@ -958,6 +983,7 @@ RULES: tuple[Rule, ...] = (
     not_an_invoice,
     foreign_vat,
     references_checked,
+    deposit_invoice_probable,
     reverse_charge_declared,
     reverse_charge_possible,
     credit_note_confirmed,

@@ -439,7 +439,7 @@ def normalize(raw: RawInvoice) -> Normalized:
 
     lines = []
     for i, item in enumerate(raw.line_items):
-        quantity = amount(f"line_items.{i}.quantity", _without_unit(item.quantity))
+        quantity = amount(f"line_items.{i}.quantity", _quantity(item.quantity))
         unit_price = amount(f"line_items.{i}.unit_price", _without_unit(item.unit_price))
         line = LineItem(
             description=clean_text(item.description),
@@ -697,6 +697,17 @@ NUMBER_WITH_UNIT = re.compile(
     r"(?:/\s*[^\d\s]+|[^\d\s]+)?\s*$",
     re.I,
 )
+
+
+FLAT_QUANTITY = re.compile(r"\s*(?:forfaits?|forf\.?|ft\.?|ens\.?|ensemble|lot|u\.?|-+|–)\s*", re.I)
+
+
+def _quantity(text: str | None) -> str | None:
+    """Quantité écrite « Forfait », « Ft », « Ens. », « Lot » ou « - » : pas de quantité, la ligne
+    reste recoupée par son montant."""
+    if text and FLAT_QUANTITY.fullmatch(text):
+        return None
+    return _without_unit(text)
 
 
 def _without_unit(text: str | None) -> str | None:
