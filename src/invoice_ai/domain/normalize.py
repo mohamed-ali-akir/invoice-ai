@@ -8,6 +8,7 @@ facture en révision.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -247,7 +248,7 @@ def parse_rate(text: str | None, language: Language | None = None) -> Parsed[Dec
         return Parsed(None)
     if EXEMPT.search(text):
         return Parsed(Decimal(0))
-    match = re.search(r"\d+(?:[.,]\d+)?", text)
+    match = re.search(r"\d+(?:[.,]\d+)?(?=\s*%)", text) or re.search(r"\d+(?:[.,]\d+)?", text)
     if not match:
         return Parsed(None, error=f"taux illisible « {text} »")
     return Parsed(Decimal(match.group(0).replace(",", ".")))
@@ -359,6 +360,30 @@ def clean_text(text: str | None) -> str | None:
 # --- Facture complète ----------------------------------------------------------------------
 
 
+PAYMENT_TERMS = re.compile(
+    r"r[ée]ception|comptant|imm[ée]diat|fin\s+de\s+mois|\bjours?\b|\bdays?\b|receipt"
+    r"|livraison|delivery|\bnet\s+\d+\b",
+    re.I,
+)
+"""Échéance écrite en conditions (« à réception », « 30 jours fin de mois ») : pas une date."""
+
+
+def _due_date(
+    issues: list[Issue], text: str | None, when: Callable[[str, str | None], date | None]
+) -> date | None:
+    if text and PAYMENT_TERMS.search(text) and not re.search(r"\d{1,4}[/.-]\d{1,2}", text):
+        issues.append(
+            Issue(
+                code="due_date_terms",
+                field="due_date",
+                severity="info",
+                message=f"échéance écrite en conditions (« {clean_text(text)} ») : pas de date",
+            )
+        )
+        return None
+    return when("due_date", text)
+
+
 @dataclass
 class Normalized:
     invoice: Invoice
@@ -373,6 +398,19 @@ def normalize(raw: RawInvoice) -> Normalized:
     if currency_read.code is None:
         currency_read = currency_from_amount(raw.total)
     currency = currency_read.code
+    vendor = raw.vendor
+    if currency is None and (
+        vendor.siren or vendor.siret or (vendor.vat_id or "").strip().upper().startswith("FR")
+    ):
+        currency = "EUR"
+        issues.append(
+            Issue(
+                code="currency_assumed",
+                field="currency",
+                severity="info",
+                message="aucune devise écrite : euro retenu (fournisseur français)",
+            )
+        )
     if currency_read.shared_symbol:
         symbol = currency_read.shared_symbol
         issues.append(
@@ -403,21 +441,34 @@ def normalize(raw: RawInvoice) -> Normalized:
     for i, item in enumerate(raw.line_items):
         quantity = amount(f"line_items.{i}.quantity", _without_unit(item.quantity))
         unit_price = amount(f"line_items.{i}.unit_price", _without_unit(item.unit_price))
-        lines.append(
-            LineItem(
-                description=clean_text(item.description),
-                quantity=quantity,
-                unit_price=unit_price,
-                discount=_line_discount(issues, i, item.discount, quantity, unit_price, language),
-                charge=_magnitude(amount(f"line_items.{i}.charge", item.charge)),
-                amount=amount(f"line_items.{i}.amount", item.amount),
-            )
+        line = LineItem(
+            description=clean_text(item.description),
+            quantity=quantity,
+            unit_price=unit_price,
+            discount=_line_discount(issues, i, item.discount, quantity, unit_price, language),
+            charge=_magnitude(amount(f"line_items.{i}.charge", item.charge)),
+            amount=amount(f"line_items.{i}.amount", item.amount),
         )
+        lines.append(line)
+        if (
+            quantity is not None
+            and unit_price is not None
+            and line.amount is not None
+            and not line.discount
+            and abs(quantity * unit_price - abs(line.amount)) <= Decimal("0.02")
+        ):
+            # « 12,500 m² × 32,00 = 400,00 » : le montant de la ligne lève l'ambiguïté.
+            confirmed = {f"line_items.{i}.quantity", f"line_items.{i}.unit_price"}
+            issues[:] = [
+                issue
+                for issue in issues
+                if not (issue.code == "ambiguous_amount" and issue.field in confirmed)
+            ]
     invoice = Invoice(
         language=language,
         invoice_number=clean_text(raw.invoice_number),
         invoice_date=when("invoice_date", raw.invoice_date),
-        due_date=when("due_date", raw.due_date),
+        due_date=_due_date(issues, raw.due_date, when),
         currency=currency,
         vendor=_party(raw.vendor),
         customer=_party(raw.customer),
@@ -564,7 +615,11 @@ def operation_category(text: str | None) -> OperationCategory | None:
 
 DEBITS = re.compile(r"d[ée]bits?\b", re.I)
 TAX_MENTION = re.compile(r"\btva\b|\btaxe\b|\bvat\b|\btax\b", re.I)
-NEGATED_DEBITS = re.compile(r"\b(?:pas|non|sans|no|not)\b\W+(?:[\w']+\W+){0,8}?d[ée]bits?\b", re.I)
+NEGATED_DEBITS = re.compile(
+    r"\b(?:pas|non|sans|no|not)\b\W+(?:[\w']+\W+){0,8}?d[ée]bits?\b"
+    r"|d[ée]bits?\s*:\s*(?:non|no)\b",
+    re.I,
+)
 """La négation porte sur les débits seulement si elle les précède de près : « … d'après les
 débits - escompte non pratiqué » reste une option exercée."""
 

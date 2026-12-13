@@ -20,9 +20,9 @@ from invoice_ai.domain.rules import (
     TOLERANCE,
     after_subtotal,
     breakdown_tax,
-    disbursements_outside_total,
     has_foreign_vat,
     is_reverse_charge,
+    outside_base,
 )
 
 FEC_COLUMNS = (
@@ -110,12 +110,15 @@ def _amounts(inv: Invoice) -> tuple[Decimal, Decimal, Decimal]:
         )
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or ZERO
     extra = (-1 if inv.total < 0 else 1) * (inv.disbursements or ZERO)  # du signe du TTC
-    # Débours écrits après le Total TTC : dus en plus du TTC lu.
-    total = inv.total + extra if disbursements_outside_total(inv) else inv.total
-    subtotal = inv.subtotal if inv.subtotal is not None else total - tax - extra
-    subtotal += after_subtotal(inv)  # port ou remise appliqués après le « Sous-total HT »
-    if extra and abs(subtotal + tax + extra - total) > TOLERANCE >= abs(subtotal + tax - total):
-        subtotal -= extra  # débours compris dans le « Total HT » : passés à part
+    base = outside_base(inv)
+    if base is not None:  # débours écrits après le Total TTC : dus en plus du TTC lu
+        total, subtotal = inv.total + extra, base
+    else:
+        total = inv.total
+        subtotal = inv.subtotal if inv.subtotal is not None else total - tax - extra
+        subtotal += after_subtotal(inv)  # port ou remise appliqués après le « Sous-total HT »
+        if extra and abs(subtotal + tax + extra - total) > TOLERANCE >= abs(subtotal + tax - total):
+            subtotal -= extra  # débours compris dans le « Total HT » : passés à part
     if abs(subtotal + tax + extra - total) > TOLERANCE:
         raise ExportError(f"facture {inv.invoice_number} : HT + TVA ≠ TTC, écriture déséquilibrée")
     sign = _sign(inv)
