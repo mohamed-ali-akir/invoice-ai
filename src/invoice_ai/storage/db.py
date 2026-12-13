@@ -686,6 +686,20 @@ class Store:
                 by_vat.add(other.vendor.iban)
         return frozenset(by_name or by_vat) or None
 
+    def other_vendor_ibans(self, document_id: int, invoice: Invoice) -> frozenset[str]:
+        """IBAN des factures approuvées des autres fournisseurs : ni même nom, ni même n° de TVA
+        (un fournisseur renommé garde son IBAN sans être pris pour un autre)."""
+        vendor_key = match_key(invoice.vendor.name)
+        vat_key = match_key(invoice.vendor.vat_id)
+        found: set[str] = set()
+        for row in self._approved_invoices(document_id):
+            other = Invoice.model_validate_json(row["invoice_json"])
+            same_name = vendor_key is not None and row["vendor_key"] == vendor_key
+            same_vat = vat_key is not None and match_key(other.vendor.vat_id) == vat_key
+            if other.vendor.iban and not same_name and not same_vat:
+                found.add(other.vendor.iban)
+        return frozenset(found)
+
     def similar_invoice(
         self, document_id: int, invoice: Invoice, window_days: int = 20
     ) -> str | None:
@@ -730,6 +744,7 @@ class Store:
             is_duplicate=lambda vendor, number: self.is_duplicate(document_id, vendor, number),
             known_ibans=lambda inv: self.vendor_ibans(document_id, inv),
             similar_invoice=lambda inv: self.similar_invoice(document_id, inv),
+            other_vendor_ibans=lambda inv: self.other_vendor_ibans(document_id, inv),
         )
 
     # --- Résultats -----------------------------------------------------------------------
