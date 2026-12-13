@@ -46,6 +46,11 @@ TOTAL_LABEL = re.compile(
     r"\bTTC\b|[àa] payer|total due|amount due|grand total|balance due|\btotal\b", re.I
 )
 NOT_THE_TOTAL = re.compile(r"\bHT\b|hors tax|sous-total|subtotal|\bTVA\b|\bVAT\b|\btax\b", re.I)
+INCLUDES_TAX = re.compile(
+    r"\bTTC\b|TVA\s+(?:incluse|comprise)|incl(?:\.|uding|usive|uded)?\s+(?:of\s+)?(?:VAT|tax)",
+    re.I,
+)
+"""« Total TTC », « Montant total TVA incluse », « Total incl. VAT » : le total à payer."""
 
 
 def _visible_totals(text: str) -> set[Decimal] | None:
@@ -55,7 +60,7 @@ def _visible_totals(text: str) -> set[Decimal] | None:
     found: list[set[Decimal]] = []
     for n, line in enumerate(all_lines):
         if not TOTAL_LABEL.search(line) or (
-            NOT_THE_TOTAL.search(line) and not re.search(r"\bTTC\b", line, re.I)
+            NOT_THE_TOTAL.search(line) and not INCLUDES_TAX.search(line)
         ):
             continue
         amounts = visible_amounts(line)

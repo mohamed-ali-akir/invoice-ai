@@ -578,7 +578,16 @@ def disbursements_outside_total(inv: Invoice) -> bool:
         return close(total_base, inv.subtotal) and not close(
             total_base, inv.subtotal - disbursements
         )
-    return False
+    # Ni taux ni ventilation : le taux déduit de TVA / HT doit être un taux légal.
+    if not inv.subtotal or inv.subtotal == disbursements:
+        return False
+    whole = tax / inv.subtotal * 100
+    part = tax / (inv.subtotal - disbursements) * 100
+    return _legal_rate(whole) and not _legal_rate(part)
+
+
+def _legal_rate(rate: Decimal) -> bool:
+    return any(abs(rate - legal) < Decimal("0.05") for legal in FRENCH_VAT_RATES if legal)
 
 
 def after_subtotal(inv: Invoice) -> Decimal:

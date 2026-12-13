@@ -85,10 +85,22 @@ def _compact(value: str | None) -> str:
     return re.sub(r"[\s.-]", "", value or "").upper()
 
 
+DIRECT_DEBIT = re.compile(r"pr[ée]lev|votre\s+compte|d[ée]bit[ée]|your\s+account", re.I)
+"""« Montant prélevé sur votre compte IBAN … » : l'IBAN du client, pas celui du fournisseur."""
+
+
 def _iban(text: str) -> str | None:
     """Le motif peut avaler un mot collé (« … 606 BIC ») : on garde le plus long préfixe dont la
     clé de contrôle est juste. Sans préfixe valide, la valeur brute part aux règles (IBAN invalide)."""
-    value = _first(IBAN, text)
+    value = None
+    for match in IBAN.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        if DIRECT_DEBIT.search(text[line_start : match.start()]):
+            continue
+        candidate = re.sub(r"[\s.-]", "", match.group(1)).upper()
+        if any(ch.isdigit() for ch in candidate):
+            value = candidate
+            break
     if value is None:
         return None
     for end in range(len(value), MIN_IBAN - 1, -1):

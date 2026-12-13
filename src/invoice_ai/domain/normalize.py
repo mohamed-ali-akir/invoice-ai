@@ -482,7 +482,8 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     (
         re.compile(
             rf"facture\s+d['’ ]?\s*acompte|factur\w*{TITLE_GLUE}acomptes?\b"
-            r"|\bacomptes?\b|\bdeposit\b|down\s*payment"
+            r"|\bacomptes?\b(?!\s*(?:de\s+)?\d+(?:[,.]\d+)?\s*%|[^\n]*?[àa]\s+la\s+commande)"
+            r"|\bdeposit\b|down\s*payment"
             r"|advance\s+payment|prepayment",
             re.I,
         ),
@@ -555,7 +556,8 @@ def vat_on_debits(text: str | None) -> bool | None:
 
 REVERSE_CHARGE_TEXT = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\bart(?:icle|\.)?\s*283\b"
-    r"|\barticle\s+196\b|\b262\s*ter\b|\bart(?:icle|\.)?\s*138\b"
+    r"|\barticle\s+196\b|\b262\s*ter[,\s]+(?:I\b|du\s+CGI|CGI)"
+    r"|\bart(?:icle|\.)?\s*138\b(?=[^\n]{0,40}(?:directive|2006/112|\bCE\b|\bUE\b|\bCGI\b))"
     r"|livraisons?\s+intra[-\s]?communautaires?|intra[-\s]?community\s+(?:supply|delivery)"
     r"|innergemeinschaftlich\w*|steuerschuldnerschaft",
     re.I,
