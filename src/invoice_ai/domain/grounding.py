@@ -377,10 +377,16 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
 
 
 CORRECTION_TEXT = re.compile(
-    r"factures?\s+rectificati\w*|annule\s+et\s+remplace|remplace\s+(?:la\s+)?facture"
-    r"|rectificati\w*\s+de\s+(?:la\s+)?facture|en\s+remplacement\s+de\s+(?:la\s+)?facture",
-    re.I,
+    r"^\s*factures?\s+rectificati\w*\b[^\n]*$"
+    r"|(?:factures?\s+rectificati\w*|annule\s+et\s+remplace|remplace\s+(?:la\s+)?facture"
+    r"|rectificati\w*\s+de\s+(?:la\s+)?facture|en\s+remplacement\s+de\s+(?:la\s+)?facture)"
+    r"(?![^\n]{0,30}\b(?:devis|papier|bon\b|commande))"
+    r"(?=[^\n]{0,40}?(?:n[°o]\s*\S*\d|(?-i:\b[A-Z]{1,6}[-/]?\d{2,})))",
+    re.I | re.M,
 )
+"""Titre « Facture rectificative », ou renvoi à une facture numérotée (« Annule et remplace
+FA-2026-0007 ») ; pas une clause de CGV (« toute demande de facture rectificative… »), ni un
+devis ou une facture papier remplacés."""
 DEPOSIT_TEXT = re.compile(
     r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?|re[çc]us?"
     r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte"
@@ -395,7 +401,8 @@ CENTS_AMOUNT = r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])"
 AMOUNT_DUE_TEXT = re.compile(
     r"(?:(?:net|reste|solde|total|montant)\s+[àa]\s+(?:payer|r[ée]gler)|^\s*[àa]\s+payer"
     r"|(?:reste|solde|montant)\s+d[ûu]\b)"
-    r"[^\n]*?" + CENTS_AMOUNT,
+    r"(?:(?!indemnit|recouvrement|p[ée]nalit|escompte|frais|minimum|major|int[ée]r[êe]t|taux"
+    r"|rappel|relance)[^\n]){0,30}?" + CENTS_AMOUNT,
     re.I,
 )
 """« Net à payer 8 400,00 » : un montant dû (avec centimes, donc ni un délai ni une date)
@@ -403,8 +410,8 @@ différent du TTC lu trahit un acompte non lu."""
 
 
 DEPOSIT_AMOUNT = re.compile(
-    r"(?:(?!indemnit|recouvrement|p[ée]nalit|escompte|total|net\b|frais)[^\n]){0,40}?"
-    + CENTS_AMOUNT,
+    r"(?:(?!indemnit|recouvrement|p[ée]nalit|escompte|total|net\b|frais|\bt\.?v\.?a\b|\bh\.?t\b"
+    r"|\bt\.?t\.?c\b|montant|remise|\bport\b|acquis|rembours)[^\n]){0,40}?" + CENTS_AMOUNT,
     re.I,
 )
 """Le montant suit l'acompte de près, sans autre étiquette entre eux : dans « Acompte versé non

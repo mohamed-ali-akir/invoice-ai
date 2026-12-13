@@ -665,8 +665,10 @@ def after_subtotal(inv: Invoice) -> Decimal:
     return Decimal(0)
 
 
-DEPOSIT_LINE = re.compile(r"\bacomptes?\b|\bdeposit\b|down\s*payment|(?<![dD]['’])\bavance\b", re.I)
-"""Ligne d'acompte ; « payable d'avance », « facturé d'avance » n'en sont pas."""
+DEPOSIT_LINE = re.compile(
+    r"\bacomptes?\b|\bdeposit\b|down\s*payment|(?<![dDlL]['’])\bavance\b", re.I
+)
+"""Ligne d'acompte ; « payable d'avance », « facturé à l'avance » n'en sont pas."""
 
 
 def deposit_invoice_probable(inv: Invoice, _: RuleContext) -> list[Issue]:
