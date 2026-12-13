@@ -41,6 +41,8 @@ class RuleContext:
     is_duplicate: DuplicateLookup | None = None
     known_ibans: IbanLookup | None = None
     similar_invoice: SimilarLookup | None = None
+    other_vendor_ibans: IbanLookup | None = None
+    """IBAN des factures approuvées des autres fournisseurs (ni même nom, ni même n° de TVA)."""
     max_age_days: int = 365
     auto_approve_max: Decimal | None = None
     """Au-delà de ce total, un humain regarde toujours, même si tout est juste."""
@@ -72,6 +74,8 @@ RULE_CODES = frozenset(
         "new_vendor_iban",
         "iban_changed",
         "possible_duplicate",
+        "iban_of_other_vendor",
+        "iban_like_other_vendor",
         "unusual_vat_rate",
         "amount_over_threshold",
         "vat_breakdown_mismatch",
@@ -511,6 +515,44 @@ def bank_details_known(inv: Invoice, ctx: RuleContext) -> list[Issue]:
             f"({', '.join(sorted(known))}) : appeler le fournisseur au numéro habituel",
         )
     ]
+
+
+LOOKALIKE_EDITS = 2
+"""Caractères changés au plus pour qu'un IBAN passe pour celui d'un autre fournisseur."""
+
+
+def iban_not_borrowed(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    """IBAN d'un autre fournisseur, ou à deux caractères près : compte du fraudeur maquillé en
+    compte connu, ou facture d'un fournisseur payée sur le compte d'un autre."""
+    iban = _compact(inv.vendor.iban)
+    if ctx.other_vendor_ibans is None or not iban:
+        return []
+    for other in sorted(ctx.other_vendor_ibans(inv) or ()):
+        known = _compact(other)
+        if known is None or len(known) != len(iban):
+            continue
+        edits = sum(a != b for a, b in zip(iban, known, strict=True))
+        if edits == 0:
+            return [
+                _issue(
+                    "iban_of_other_vendor",
+                    "vendor.iban",
+                    "error",
+                    f"IBAN déjà payé à un autre fournisseur ({known}) : vérifier l'affacturage "
+                    "ou appeler le fournisseur au numéro habituel",
+                )
+            ]
+        if edits <= LOOKALIKE_EDITS:
+            return [
+                _issue(
+                    "iban_like_other_vendor",
+                    "vendor.iban",
+                    "error",
+                    f"IBAN à {edits} caractère(s) de celui d'un autre fournisseur ({known}) : "
+                    "compte probablement maquillé",
+                )
+            ]
+    return []
 
 
 def not_near_duplicate(inv: Invoice, ctx: RuleContext) -> list[Issue]:
@@ -1051,6 +1093,7 @@ RULES: tuple[Rule, ...] = (
     distinct_parties,
     not_duplicate,
     bank_details_known,
+    iban_not_borrowed,
     not_near_duplicate,
     vat_breakdown_consistent,
     not_an_invoice,

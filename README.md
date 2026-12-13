@@ -20,7 +20,9 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
   validée par Pydantic.
 - **Valide avec des règles métier** : HT + TVA = TTC, somme des lignes, taux de TVA, clé du numéro
   de TVA et de l'IBAN, dates plausibles, devise, doublons (même numéro, ou même total à date
-  proche), IBAN nouveau ou différent de ceux des factures déjà approuvées de ce fournisseur.
+  proche), IBAN nouveau ou différent de ceux des factures déjà approuvées de ce fournisseur, IBAN
+  déjà payé à un autre fournisseur ou à deux caractères près du sien (`tests/test_antifraude_c4.py`).
+  Connexion limitée par compte et par adresse IP, alerte journalisée au-delà de 50 échecs en 15 min.
 - **Vérifie que les champs clés figurent sur le document** (numéro, dates, fournisseur, TVA, IBAN,
   montants, bon de commande) : une valeur que le LLM aurait inventée, ou prise à côté de la
   mauvaise étiquette, n'est pas « ancrée » et part en révision. Le client, les lignes, le taux et

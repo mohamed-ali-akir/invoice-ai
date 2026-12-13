@@ -428,15 +428,17 @@ def create_app(config: AppConfig) -> FastAPI:
     ) -> Response:
         name = username.strip()
         stamp = datetime.now(UTC)
-        if not throttle.attempt(name, stamp):
+        ip = request.client.host if request.client else None
+        if not throttle.attempt(name, stamp, ip):
             log.warning("connexion bloquée après trop d'échecs : %r", name[:64])
             message = "trop d'échecs : réessayez dans 15 minutes"
             return login_form(request, next, message, status_code=429)
         user = store.authenticate(name, password)
         if user is None:
             log.warning("échec de connexion pour %r", name[:64])
+            throttle.failed(stamp)
             return login_form(request, next, "identifiants incorrects", status_code=401)
-        throttle.succeeded(name)
+        throttle.succeeded(name, ip)
         log.info("connexion de %s", user.username)
         response = RedirectResponse(safe_next(next), status_code=303)
         response.set_cookie(

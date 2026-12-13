@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import secrets
 import threading
@@ -20,6 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
 
 SESSION_COOKIE = "invoice_ai_session"
 SESSION_LIFETIME = timedelta(hours=10)
@@ -102,28 +105,59 @@ class LoginThrottle:
 
     max_failures: int = 5
     lockout: timedelta = timedelta(minutes=15)
+    max_ip_failures: int = 20
+    """Échecs tolérés pour une même adresse IP, tous comptes confondus (essais en rafale)."""
+    global_alert: int = 50
+    """Échecs, tous comptes et adresses confondus, au-delà desquels une alerte est journalisée."""
+    _global: list[datetime] = field(default_factory=list)
+    _alerted: bool = False
     max_tracked: int = 10_000
     """Identifiants suivis au plus : des noms au hasard ne font pas grossir la mémoire sans fin."""
     _failures: dict[str, list[datetime]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def attempt(self, username: str, now: datetime) -> bool:
-        """Réserve un essai, compté comme un échec jusqu'à `succeeded`. Faux si le compte est
-        bloqué. Test et réservation sous verrou : des requêtes parallèles ne passent pas toutes."""
-        key = username.casefold()
+    def attempt(self, username: str, now: datetime, ip: str | None = None) -> bool:
+        """Réserve un essai, compté comme un échec jusqu'à `succeeded`. Faux si le compte ou
+        l'adresse IP est bloqué. Test et réservation sous verrou : des requêtes parallèles ne
+        passent pas toutes."""
+        limits = [(username.casefold(), self.max_failures)]
+        if ip:
+            limits.append((f"ip:{ip}", self.max_ip_failures))
         with self._lock:
-            recent = [t for t in self._failures.get(key, []) if now - t < self.lockout]
-            if len(recent) >= self.max_failures:
+            recents = []
+            for key, limit in limits:
+                recent = [t for t in self._failures.get(key, []) if now - t < self.lockout]
                 self._failures[key] = recent
-                return False
-            self._failures[key] = [*recent, now]
+                if len(recent) >= limit:
+                    return False
+                recents.append(recent)
+            for (key, _), recent in zip(limits, recents, strict=True):
+                self._failures[key] = [*recent, now]
             if len(self._failures) > self.max_tracked:
                 self._forget(now)
             return True
 
-    def succeeded(self, username: str) -> None:
+    def succeeded(self, username: str, ip: str | None = None) -> None:
+        """Connexion réussie : efface les échecs du compte et rend l'essai réservé à l'adresse."""
         with self._lock:
             self._failures.pop(username.casefold(), None)
+            if ip and self._failures.get(f"ip:{ip}"):
+                self._failures[f"ip:{ip}"].pop()
+
+    def failed(self, now: datetime) -> None:
+        """Compte un échec global ; alerte une fois quand le seuil est franchi sur `lockout`."""
+        with self._lock:
+            self._global = [t for t in self._global if now - t < self.lockout]
+            if not self._global:
+                self._alerted = False
+            self._global.append(now)
+            if len(self._global) >= self.global_alert and not self._alerted:
+                self._alerted = True
+                log.error(
+                    "alerte : %d échecs de connexion en %d minutes, toutes adresses confondues",
+                    len(self._global),
+                    int(self.lockout.total_seconds() // 60),
+                )
 
     def tracked(self) -> int:
         return len(self._failures)
