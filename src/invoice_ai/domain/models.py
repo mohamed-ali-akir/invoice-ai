@@ -18,7 +18,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Language = Literal["fr", "en"]
+Language = Literal["fr", "en", "de", "es", "it", "nl"]
 DocumentType = Literal["invoice", "credit_note", "prepayment", "prepayment_credit", "other"]
 """Facture, avoir (montants à déduire), facture d'acompte, avoir d'acompte, autre document
 (pro forma, devis, bon de commande) qui n'est pas une facture."""

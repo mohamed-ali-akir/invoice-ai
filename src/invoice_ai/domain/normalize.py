@@ -216,9 +216,9 @@ def parse_amount(text: str | None, language: Language | None = None) -> Parsed[D
         elif len(marks) == 1:
             leading_zero = integer.replace(" ", "").replace("'", "") == "0"
             conventional_thousands = (language == "en" and sep == ",") or (
-                language == "fr" and sep == "."
+                language in COMMA_DECIMAL and sep == "."
             )
-            decimal_reading = leading_zero or (language == "fr" and sep == ",")
+            decimal_reading = leading_zero or (language in COMMA_DECIMAL and sep == ",")
             decimal_reading = decimal_reading or (language == "en" and sep == ".")
             decimal_sep = sep if decimal_reading else ""
             ambiguous = not leading_zero and not conventional_thousands
@@ -266,14 +266,32 @@ MONTHS = {
     "janvier": 1, "janv": 1, "février": 2, "fevrier": 2, "févr": 2, "fevr": 2, "mars": 3,
     "avril": 4, "avr": 4, "mai": 5, "juin": 6, "juillet": 7, "juil": 7, "août": 8, "aout": 8,
     "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12, "déc": 12,
+    # allemand
+    "januar": 1, "jänner": 1, "februar": 2, "märz": 3, "maerz": 3, "mär": 3, "juni": 6,
+    "juli": 7, "oktober": 10, "okt": 10, "dezember": 12, "dez": 12,
+    # espagnol
+    "enero": 1, "ene": 1, "febrero": 2, "marzo": 3, "abril": 4, "abr": 4, "mayo": 5,
+    "junio": 6, "julio": 7, "agosto": 8, "ago": 8, "septiembre": 9, "setiembre": 9,
+    "octubre": 10, "noviembre": 11, "diciembre": 12, "dic": 12,
+    # italien
+    "gennaio": 1, "gen": 1, "febbraio": 2, "aprile": 4, "maggio": 5, "mag": 5, "giugno": 6,
+    "giu": 6, "luglio": 7, "lug": 7, "settembre": 9, "set": 9, "ottobre": 10, "ott": 10,
+    "dicembre": 12,
+    # néerlandais
+    "januari": 1, "februari": 2, "maart": 3, "mrt": 3, "mei": 5, "augustus": 8,
+    # « december », « oktober » : déjà en anglais et en allemand
 }  # fmt: skip
+COMMA_DECIMAL = frozenset({"fr", "de", "es", "it", "nl"})
+"""Langues à virgule décimale et point de milliers : `1.234,56`, et `04/03/2026` est le 4 mars."""
 
 ISO_DATE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
 NUMERIC_DATE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$")
-MONTH_FIRST = re.compile(r"^([a-zéûè]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$")
+MONTH_FIRST = re.compile(r"^([a-zéûèä]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$")
 DAY_FIRST = re.compile(
-    r"^(\d{1,2})(?:er|st|nd|rd|th)?(?:\s+|\s*-\s*)([a-zéûè]+)\.?,?(?:\s+|\s*-\s*)(\d{4}|\d{2})$"
+    r"^(\d{1,2})(?:er|st|nd|rd|th|°|º|\.)?(?:\s+de)?(?:\s+|\s*-\s*)([a-zéûèä]+)\.?,?"
+    r"(?:\s+de)?(?:\s+|\s*-\s*)(\d{4}|\d{2})$"
 )
+"""« 4 mars 2026 », « 4. März 2026 », « 4 de marzo de 2026 », « 1° dicembre 2026 »."""
 
 
 def _year(text: str) -> int:
@@ -313,7 +331,7 @@ def parse_date(
             return _make(year, second, first, raw)
         if second > 12:
             return _make(year, first, second, raw)
-        if language == "fr" or first == second or "." in match[0]:  # 02.12.2026 : jour.mois
+        if language in COMMA_DECIMAL or first == second or "." in match[0]:  # 02.12 : jour.mois
             return _make(year, second, first, raw)
         month_first = currency == "USD"
         parsed = _make(year, first, second, raw) if month_first else _make(year, second, first, raw)
