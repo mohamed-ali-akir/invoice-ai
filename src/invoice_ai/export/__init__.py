@@ -222,8 +222,9 @@ def purchase_entries(
         debit, credit = _side(gap, debit_when_positive=True)
         entries.append(Entry(account, settings.rounding_label, debit, credit, label))
     prepaid = (inv.prepaid or ZERO) * (-1 if total < 0 else 1)  # même sens que le TTC
-    if abs(prepaid) >= abs(total):
+    if abs(prepaid) >= abs(total) and not inv.refers_to:
         # Déjà payée (carte, prélèvement) : la dette reste au 401, le règlement la soldera.
+        # Une facture de solde qui renvoie à sa facture d'acompte solde, elle, le 409.
         prepaid = ZERO
     if prepaid:
         debit, credit = _side(prepaid, debit_when_positive=False)
@@ -316,9 +317,9 @@ def _csv_values(document_id: int, inv: Invoice, decimal: str) -> dict[str, str]:
         "fournisseur": inv.vendor.name or "",
         "tva_fournisseur": inv.vendor.vat_id or "",
         "iban": inv.vendor.iban or "",
-        "ht": _csv_amount(_signed(inv, inv.subtotal), decimal),
+        "ht": _csv_amount(_signed(inv, _csv_subtotal(inv)), decimal),
         "taux": _csv_amount(inv.tax_rate, decimal),
-        "tva": _csv_amount(_signed(inv, inv.tax_amount), decimal),
+        "tva": _csv_amount(_signed(inv, _csv_tax(inv)), decimal),
         "ttc": _csv_amount(_signed(inv, inv.total), decimal),
         "devise": inv.currency or "",
         "type": _csv_type(inv),
@@ -336,6 +337,36 @@ CSV_TYPES = {
     "prepayment_credit": "avoir d'acompte",
     "other": "autre",
 }
+
+
+def _csv_tax(inv: Invoice) -> Decimal | None:
+    """TVA lue, sinon somme de la ventilation par taux (facture à plusieurs taux sans ligne
+    « Total TVA »), comme dans l'écriture."""
+    return inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv)
+
+
+def _csv_subtotal(inv: Invoice) -> Decimal | None:
+    if inv.subtotal is not None or inv.total is None:
+        return inv.subtotal
+    tax = _csv_tax(inv)
+    return None if tax is None else inv.total - tax - (inv.disbursements or ZERO)
+
+
+def exportable(
+    rows: Iterable[tuple[int, Invoice]], settings: ExportSettings, valid_date: date
+) -> tuple[list[tuple[int, Invoice]], list[str]]:
+    """Factures que l'écriture d'achat accepte, et motifs des autres : le FEC et le CSV écartent
+    les mêmes (autoliquidation, devise, pro forma, montants incohérents)."""
+    kept: list[tuple[int, Invoice]] = []
+    rejected: list[str] = []
+    for document_id, inv in rows:
+        try:
+            purchase_entries(document_id, inv, settings, 1, valid_date)
+        except ExportError as exc:
+            rejected.append(str(exc))
+        else:
+            kept.append((document_id, inv))
+    return kept, rejected
 
 
 def _csv_type(inv: Invoice) -> str:

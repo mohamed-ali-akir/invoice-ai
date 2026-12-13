@@ -328,8 +328,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         ExportError,
         ExportSettings,
         csv_text,
+        exportable,
         fec_text,
-        purchase_entries,
     )
     from invoice_ai.worker import local_today
 
@@ -349,16 +349,14 @@ def cmd_export(args: argparse.Namespace) -> int:
                 supplier_account=args.supplier_account,
                 separator="|" if args.separator == "pipe" else "\t",
             )
-            kept = []
-            for doc_id, inv in rows:
-                try:
-                    purchase_entries(doc_id, inv, settings, 1, today)
-                except ExportError as exc:
-                    # Écartée, pas exportée : elle reste à exporter une fois corrigée.
-                    print(f"écartée : {exc}", file=sys.stderr)
-                else:
-                    kept.append((doc_id, inv))
-            rows = kept
+        else:
+            settings = ExportSettings()
+        # Écartées, pas exportées : elles restent à exporter une fois corrigées. Le CSV écarte
+        # les mêmes factures que le FEC.
+        rows, rejected = exportable(rows, settings, today)
+        for reason in rejected:
+            print(f"écartée : {reason}", file=sys.stderr)
+        if args.export_format == "fec":
             fec_text(rows, settings, first_number=1, valid_date=today)  # contrôle seul
             first = store.record_export([doc_id for doc_id, _ in rows], "fec") if rows else 1
             text = fec_text(rows, settings, first_number=first, valid_date=today)

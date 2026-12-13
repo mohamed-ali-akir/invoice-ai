@@ -16,7 +16,7 @@ from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.models import DocumentType, Issue, RawInvoice
-from invoice_ai.domain.normalize import SYMBOLS, WORDS, document_type
+from invoice_ai.domain.normalize import REVERSE_CHARGE_TEXT, SYMBOLS, WORDS, document_type
 
 FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
 VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
@@ -80,6 +80,18 @@ def _key(text: str) -> str:
     return re.sub(r"\s+", "", text).casefold().strip(EDGE_PUNCTUATION)
 
 
+GLUED_LABEL = re.compile(r"^(?:n[°º*]|no(?=[.:#\d])|#|date|r[ée]f|facture|invoice)[.:#°º]*")
+"""Étiquette que l'OCR colle parfois à sa valeur : « N°FA-1 », « Date:03/06/2026 »."""
+
+
+def _ratio(target: str, window: str) -> float:
+    score = fuzz.ratio(target, window)
+    bare = GLUED_LABEL.sub("", window)
+    if bare != window and bare:
+        score = max(score, fuzz.ratio(target, bare))
+    return score / 100
+
+
 def locate_all(value: str, words: list[OcrWord]) -> tuple[float, list[tuple[OcrWord, ...]]]:
     """Fenêtres de mots consécutifs les plus proches de `value` : (ressemblance 0..1, fenêtres).
 
@@ -96,7 +108,7 @@ def locate_all(value: str, words: list[OcrWord]) -> tuple[float, list[tuple[OcrW
     for size in sorted({max(1, n_tokens - 1), n_tokens, n_tokens + 1, n_tokens + 2}):
         for start in range(0, max(1, len(words) - size + 1)):
             window = tuple(words[start : start + size])
-            score = fuzz.ratio(target, _key(" ".join(w.text for w in window))) / 100
+            score = _ratio(target, _key(" ".join(w.text for w in window)))
             if score > best_score:
                 best_score, best = score, [window]
             elif score == best_score and score > 0 and window[0] not in {b[0] for b in best}:
@@ -204,7 +216,8 @@ def grounding_issues(evidence: dict[str, FieldEvidence]) -> list[Issue]:
 
 LABELS: tuple[tuple[str, str], ...] = (
     (r"n[°o*º]\s*(de\s+)?facture|facture\s*n[°o*º]|invoice\s*(#|no\b\.?|number|n[°o])", "invoice_number"),
-    (r"date\s+(de\s+(la\s+)?facture|d['’][ée]mission)|invoice\s+date|\bdate\b", "invoice_date"),
+    (r"date\s+(de\s+(la\s+)?facture|d['’][ée]mission)|invoice\s+date|\bdate\b"
+     r"|\bdu$|en\s+date\s+du|[ée]mise?\s+le", "invoice_date"),
     (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
      r"|date\s+(limite\s+)?de\s+(paiement|r[èe]glement)", "due_date"),
     (r"bon\s+de\s+commande|purchase\s+order|\bpo\b(\s*(number|no\b\.?|#))?|\bcommande\b", "purchase_order"),
@@ -238,6 +251,22 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
             severity="warning",
             message=f"le haut de la page annonce un document de type « {found} », "
             f"lu comme « {kind or 'inconnu'} » : à vérifier",
+        )
+    ]
+
+
+def reverse_charge_text_issues(flag: bool | None, document: OcrDocument) -> list[Issue]:
+    """Mention d'autoliquidation écrite sur la page mais pas lue par le modèle : sans ce filet,
+    la facture passerait sans la TVA due (4452 et 445662)."""
+    if flag or not REVERSE_CHARGE_TEXT.search(document.text):
+        return []
+    return [
+        Issue(
+            code="reverse_charge_unread",
+            field="reverse_charge",
+            severity="warning",
+            message="mention d'autoliquidation sur le document, absente de la lecture : "
+            "TVA due par l'acheteur, à vérifier",
         )
     ]
 
