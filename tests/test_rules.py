@@ -111,7 +111,11 @@ def test_rounding_within_two_cents_is_tolerated() -> None:
 def test_credit_note_is_a_warning() -> None:
     inv = good_invoice(subtotal=None, tax_amount=None, line_items=[], total=Decimal("-50.00"))
     issues = validate(inv, CTX)
-    assert codes(issues) == {("non_positive_total", "total"), ("total_unverified", "total")}
+    assert codes(issues) == {
+        ("non_positive_total", "total"),
+        ("total_unverified", "total"),
+        ("tax_amount_missing", "tax_amount"),
+    }
     assert decide(issues).status == "needs_review"
 
 
