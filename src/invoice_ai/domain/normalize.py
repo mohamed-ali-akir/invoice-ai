@@ -126,8 +126,20 @@ class Parsed[T]:
     error: str | None = None
 
 
-TYPOGRAPHY = str.maketrans({"−": "-", "–": "-", "—": "-", " ": " ", " ": " ", "’": "'"})
-"""Signes moins Unicode → `-` ; espaces insécables → espace ; apostrophe typographique → `'`."""
+TYPOGRAPHY = str.maketrans(
+    {
+        "\u2212": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u2009": " ",
+        "\u2007": " ",
+        "\u2019": "'",
+    }
+)
+"""Signes moins Unicode → `-` ; espaces insécables et fines → espace ; apostrophe typographique →
+`'`."""
 TAX_WORDS = frozenset({"TTC", "HT", "HTVA", "TVAC"})
 CURRENCY_NAMES = re.compile(r"\b(?:euros?|dollars?|pounds?)\b", re.I)
 """« 40 euros » : la devise écrite en toutes lettres après le montant."""
@@ -135,11 +147,16 @@ WORD = re.compile(r"\b[A-Za-z]{2,4}\b")
 THOUSANDS_ONLY = " '"
 
 
+DOTTED_TAX = re.compile(r"(?<![\w.])(?:h\.\s?t|t\.\s?t\.\s?c|h\.\s?t\.\s?v\.\s?a)\.?(?!\w)", re.I)
+"""« H.T. », « T.T.C. » : les mentions écrites avec des points."""
+
+
 def _strip_decorations(text: str) -> str:
     """Retire symboles et codes de devise, et les mentions TTC/HT. Rien d'autre."""
     for symbol, _ in SYMBOLS:
         text = text.replace(symbol, " ")
     text = CURRENCY_NAMES.sub(" ", text)
+    text = DOTTED_TAX.sub(" ", text)
     return WORD.sub(
         lambda m: " " if m[0].upper() in ISO_CURRENCIES | TAX_WORDS else m[0], text
     ).strip()
@@ -178,6 +195,8 @@ def parse_amount(text: str | None, language: Language | None = None) -> Parsed[D
         negative, body = True, body[1:-1].strip()
     if body.startswith("-"):
         negative, body = True, body[1:].strip()
+    elif body.endswith("-"):  # « 1 500,00- » : moins final de certains logiciels pour les avoirs
+        negative, body = True, body[:-1].strip()
     if not body or not re.fullmatch(r"\d[\d .,']*", body) or body[-1] in " .,'":
         return Parsed(None, error=f"montant illisible « {text} »")
 
@@ -251,7 +270,9 @@ MONTHS = {
 ISO_DATE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
 NUMERIC_DATE = re.compile(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$")
 MONTH_FIRST = re.compile(r"^([a-zéûè]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$")
-DAY_FIRST = re.compile(r"^(\d{1,2})(?:er|st|nd|rd|th)?\s+([a-zéûè]+)\.?,?\s+(\d{4})$")
+DAY_FIRST = re.compile(
+    r"^(\d{1,2})(?:er|st|nd|rd|th)?(?:\s+|\s*-\s*)([a-zéûè]+)\.?,?(?:\s+|\s*-\s*)(\d{4}|\d{2})$"
+)
 
 
 def _year(text: str) -> int:
@@ -304,7 +325,7 @@ def parse_date(
     if match := DAY_FIRST.match(lowered):
         month = MONTHS.get(match[2])
         if month:
-            return _make(int(match[3]), month, int(match[1]), raw)
+            return _make(_year(match[3]), month, int(match[1]), raw)
     return Parsed(None, error=f"date illisible « {raw} »")
 
 
@@ -312,7 +333,8 @@ def parse_date(
 
 
 ID_LABEL = re.compile(
-    r"^\s*(?:n[°o]\s*(?:de\s+)?)?(?:tva|vat|iban)(?:\s*intracom\w*)?"
+    r"^\s*(?:(?:identifiant|n[°o]\s*d['’]\s*identification)\s+)?"
+    r"(?:n[°o]\s*(?:de\s+)?)?(?:tva|vat|iban)(?:\s*intra\w*\.?)?"
     r"(?:\s*(?:no\b\.?|n°|number|#))?\s*[:：]?\s*",
     re.I,
 )
@@ -463,7 +485,7 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     (
         re.compile(
             r"\bdevis\b|\bquote\b|quotation|bon\s+de\s+commande|purchase\s+order"
-            r"|bon\s+de\s+livraison|delivery\s+note"
+            r"|bon\s+de\s+livraison(?!\s*(?:/|-|–|et|valant)\s*factur)|delivery\s+note"
             r"|relev[ée]s?\s+(?:mensuel\s+)?de\s+factur\w*|r[ée]capitulatif|\brelance\b"
             r"|rappel\s+de\s+paiement|statement\s+of\s+account",
             re.I,
@@ -491,7 +513,8 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     ),
     (
         re.compile(
-            r"factur\w*|invoice|\bbill\b|note\s+d['’ ]honoraires|\bticket\b|\bre[çc]us?\b"
+            r"bon\s+de\s+livraison\s*(?:/|-|–|et|valant)\s*factur\w*"
+            r"|factur\w*|invoice|\bbill\b|note\s+d['’ ]honoraires|\bticket\b|\bre[çc]us?\b"
             r"|\breceipt\b|\bnote\b|\baddition\b|situation\s+(?:de\s+travaux|n[°o])",
             re.I,
         ),
