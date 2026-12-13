@@ -1021,17 +1021,23 @@ class Store:
             (payload, payload),
         )
 
-    def exportable(self, *, again: bool) -> list[tuple[int, Invoice]]:
+    def exportable(self, *, again: bool, fmt: str | None = None) -> list[tuple[int, Invoice]]:
         """Factures approuvées à exporter, par ordre de dépôt. Sans `again`, celles déjà
-        exportées sont écartées. Une facture non approuvée n'y figure jamais."""
+        exportées sont écartées : dans ce format si `fmt` est donné (un CSV ne retire pas les
+        factures du FEC), dans n'importe lequel sinon. Une facture non approuvée n'y figure
+        jamais."""
         query = (
             "SELECT d.id, e.invoice_json FROM documents d JOIN extractions e"
             " ON e.document_id = d.id WHERE d.status = 'approved'"
         )
-        if not again:
+        params: tuple[str, ...] = ()
+        if not again and fmt is None:
             query += " AND d.id NOT IN (SELECT document_id FROM exports)"
+        elif not again and fmt is not None:
+            query += " AND d.id NOT IN (SELECT document_id FROM exports WHERE format = ?)"
+            params = (fmt,)
         with self.connect() as db:
-            rows = db.execute(query + " ORDER BY d.id").fetchall()
+            rows = db.execute(query + " ORDER BY d.id", params).fetchall()
         return [(row["id"], Invoice.model_validate_json(row["invoice_json"])) for row in rows]
 
     # --- Rétention (RGPD) ------------------------------------------------------------------
