@@ -380,7 +380,7 @@ CORRECTION_TEXT = re.compile(
     r"^\s*factures?\s+rectificati\w*\b[^\n]*$"
     r"|(?:factures?\s+rectificati\w*|annule\s+et\s+remplace|remplace\s+(?:la\s+)?facture"
     r"|rectificati\w*\s+de\s+(?:la\s+)?facture|en\s+remplacement\s+de\s+(?:la\s+)?facture)"
-    r"(?![^\n]{0,30}\b(?:devis|papier|bon\b|commande))"
+    r"(?![^\n]{0,30}\b(?:devis|papier|bon\b|commande|pro\s*-?\s*forma))"
     r"(?=[^\n]{0,40}?(?:n[°o]\s*\S*\d|(?-i:\b[A-Z]{1,6}[-/]?\d{2,})))",
     re.I | re.M,
 )
@@ -418,14 +418,49 @@ DEPOSIT_AMOUNT = re.compile(
 remboursable. Indemnité forfaitaire : 40,00 € », 40,00 est l'indemnité."""
 
 
-def _deposit_mentioned(text: str) -> bool:
+BARE_DEPOSIT = re.compile(r"acomptes?", re.I)
+
+
+def _page_amounts(text: str) -> list[Decimal]:
+    found = []
+    for match in re.finditer(CENTS_AMOUNT, text):
+        value = parse_amount(match.group(1), "fr").value
+        if value is not None:
+            found.append(abs(value))
+    return found
+
+
+def _near(value: Decimal, amounts: list[Decimal]) -> bool:
+    return value > 0 and any(abs(value - a) <= Decimal("0.02") for a in amounts)
+
+
+def _deposit_mentioned(inv: Invoice, text: str) -> bool:
     """« Acompte versé … 300,00 » : un montant non nul suit sur la ligne ; « les acomptes versés
-    restent acquis » (clause des CGV) ou « Acompte versé : néant » n'en ont pas."""
+    restent acquis » (clause des CGV) ou « Acompte versé : néant » n'en ont pas.
+
+    Le mot « acompte » seul (« Acompte : 300,00 ») ne suffit que si le reste dû (TTC − acompte)
+    est imprimé et que ni l'un ni l'autre n'est le HT, la TVA ou le TTC : « acompte obligatoire
+    au-delà de 1 500,00 € », « prochain acompte mensuel : 150,00 € » ou une colonne voisine
+    (« 30 % d'acompte … 500,00 100,00 ») ne tombent pas juste avec les totaux."""
+    totals = [abs(v) for v in (inv.subtotal, inv.tax_amount, inv.total) if v is not None]
+    amounts = _page_amounts(text)
     for found in DEPOSIT_TEXT.finditer(text):
         amount = DEPOSIT_AMOUNT.match(text, found.end())
-        if amount and parse_amount(amount.group(1), "fr").value:
+        deposit = parse_amount(amount.group(1), "fr").value if amount else None
+        if not deposit:
+            continue
+        if not BARE_DEPOSIT.fullmatch(found.group(0)) or inv.total is None:
+            return True
+        rest = abs(inv.total) - abs(deposit)
+        if not _near(abs(deposit), totals) and not _near(rest, totals) and _near(rest, amounts):
             return True
     return False
+
+
+ACCOUNT_BALANCE = re.compile(
+    r"sur\s+votre\s+compte|encours|toutes\s+factures|relev[ée]|ant[ée]rieur", re.I
+)
+"""« Solde dû sur votre compte : 1 850,00 » : le solde du compte client, pas cette facture."""
 
 
 EARLY_PAYMENT = re.compile(r"escompte|paiement\s+anticip[ée]", re.I)
@@ -444,16 +479,22 @@ def _amount_due_differs(
     extra, kept = disbursements or Decimal(0), retention or Decimal(0)
     expected = {abs(total), abs(total) + extra, abs(total) - kept, abs(total) + extra - kept}
     previous = ""
+    dues: list[Decimal] = []
     for line in text.splitlines():
         if EARLY_PAYMENT.search(line) or EARLY_PAYMENT.search(previous):
             previous = line
             continue
         previous = line
+        if ACCOUNT_BALANCE.search(line):
+            continue
         for found in AMOUNT_DUE_TEXT.finditer(line):
             value = parse_amount(found.group(1).strip(), "fr").value
-            if value and all(abs(abs(value) - e) > Decimal("0.02") for e in expected):
-                return True
-    return False
+            if value:
+                dues.append(abs(value))
+    differing = [v for v in dues if all(abs(v - e) > Decimal("0.02") for e in expected)]
+    # Échéancier : « montant à payer au 15/01 : 300,00 » puis « au 15/02 : 300,00 ».
+    instalments = len(dues) > 1 and _near(sum(dues, Decimal(0)), list(expected))
+    return bool(differing) and not instalments
 
 
 TAX_TEXT = re.compile(
@@ -546,7 +587,7 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
         and due_unread
         and inv.document_type in (None, "invoice")
         and (
-            _deposit_mentioned(text)
+            _deposit_mentioned(inv, text)
             or _amount_due_differs(inv.total, text, inv.disbursements, inv.retention)
         )
     ):
