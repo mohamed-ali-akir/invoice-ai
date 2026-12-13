@@ -291,7 +291,7 @@ def parse_date(
             return _make(year, second, first, raw)
         if second > 12:
             return _make(year, first, second, raw)
-        if language == "fr" or first == second:
+        if language == "fr" or first == second or "." in match[0]:  # 02.12.2026 : jour.mois
             return _make(year, second, first, raw)
         month_first = currency == "USD"
         parsed = _make(year, first, second, raw) if month_first else _make(year, second, first, raw)
@@ -473,8 +473,9 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
     (
         re.compile(
             rf"facture\s+d['’ ]?\s*avoir|factur\w*{TITLE_GLUE}avoirs?\b"
-            r"|\bavoirs?\b|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
-            re.I,
+            r"|^\s*avoirs?\b|\bavoirs?\s*(?:$|n[°o]|num[ée]ro|\d)"
+            r"|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit",
+            re.I | re.M,
         ),
         "credit_note",
     ),

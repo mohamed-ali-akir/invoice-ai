@@ -51,15 +51,20 @@ NOT_THE_TOTAL = re.compile(r"\bHT\b|hors tax|sous-total|subtotal|\bTVA\b|\bVAT\b
 def _visible_totals(text: str) -> set[Decimal] | None:
     """Montants des lignes qui annoncent le total à payer (pas le HT ni la TVA). None : aucune
     ligne de total sur la page, le total du XML ne peut pas être vérifié."""
-    lines = [
-        line
-        for line in text.splitlines()
-        if TOTAL_LABEL.search(line)
-        and not (NOT_THE_TOTAL.search(line) and not re.search(r"\bTTC\b", line, re.I))
-    ]
-    if not lines:
+    all_lines = text.splitlines()
+    found: list[set[Decimal]] = []
+    for n, line in enumerate(all_lines):
+        if not TOTAL_LABEL.search(line) or (
+            NOT_THE_TOTAL.search(line) and not re.search(r"\bTTC\b", line, re.I)
+        ):
+            continue
+        amounts = visible_amounts(line)
+        if not amounts and n + 1 < len(all_lines):
+            amounts = visible_amounts(all_lines[n + 1])  # totaux en tableau : montants dessous
+        found.append(amounts)
+    if not found:
         return None
-    return set().union(*(visible_amounts(line) for line in lines))
+    return set().union(*found)
 
 
 def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:

@@ -80,6 +80,7 @@ RULE_CODES = frozenset(
         "invoice_with_reference",
         "prepaid_unverified",
         "reverse_charge",
+        "reverse_charge_possible",
         "credit_note",
         "credit_note_without_reference",
         "amount_due_mismatch",
@@ -552,6 +553,34 @@ def is_reverse_charge(inv: Invoice) -> bool:
     return foreign and no_vat
 
 
+def disbursements_outside_total(inv: Invoice) -> bool:
+    """Débours écrits après le Total TTC (« Total TTC 1 200 / Débours 50 / Total à régler
+    1 250 ») : HT + TVA = TTC lu et la TVA porte sur tout le HT, donc les débours ne sont pas dans
+    le HT ; ils s'ajoutent au TTC pour la dette fournisseur. Débours compris dans le « Total HT » :
+    la TVA porte sur le HT moins les débours."""
+    if not inv.disbursements or inv.subtotal is None or inv.total is None:
+        return False
+    if inv.charges or inv.discount:
+        return False
+    tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or Decimal(0)
+    if not close(inv.subtotal + tax, inv.total):
+        return False
+    sign = Decimal(-1) if inv.total < 0 else Decimal(1)
+    disbursements = sign * inv.disbursements
+    if inv.tax_rate:
+        rate = inv.tax_rate / 100
+        return close(inv.subtotal * rate, tax) and not close(
+            (inv.subtotal - disbursements) * rate, tax
+        )
+    bases = [line.base for line in inv.vat_breakdown]
+    if bases and all(b is not None for b in bases):
+        total_base = sum((b for b in bases if b is not None), Decimal(0))
+        return close(total_base, inv.subtotal) and not close(
+            total_base, inv.subtotal - disbursements
+        )
+    return False
+
+
 def after_subtotal(inv: Invoice) -> Decimal:
     """Frais (port, emballage) ou remise appliqués après le « Sous-total HT », sans second total
     HT : HT lu ± ces montants + TVA = TTC. Renvoie l'ajustement à ajouter au HT lu, du signe du
@@ -678,6 +707,32 @@ def reverse_charge_declared(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
+def reverse_charge_possible(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Fournisseur sans aucun identifiant français (ni SIREN, ni SIRET, ni n° de TVA FR), sans
+    TVA facturée ni autoliquidation lue : souvent un fournisseur hors de France (logiciel SaaS
+    américain) dont l'acheteur doit autoliquider la TVA (art. 283-2 du CGI). Un fournisseur
+    français porte son SIREN ou son SIRET, mention obligatoire. En devise étrangère, l'export est
+    refusé (conversion à la main) : le comptable traite alors aussi la TVA."""
+    if is_reverse_charge(inv) or inv.document_type == "other" or not inv.total:
+        return []
+    if (inv.currency or "EUR") != "EUR":
+        return []
+    if inv.tax_amount or breakdown_tax(inv) or inv.tax_rate:
+        return []
+    vendor = inv.vendor
+    if vendor.siren or vendor.siret or (vendor.vat_id or "").upper().startswith("FR"):
+        return []
+    return [
+        _issue(
+            "reverse_charge_possible",
+            "reverse_charge",
+            "warning",
+            "fournisseur sans SIREN, SIRET ni n° de TVA français, et sans TVA facturée : "
+            "fournisseur étranger probable, autoliquidation (4452 et 445662) à vérifier",
+        )
+    ]
+
+
 def credit_note_confirmed(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Un avoir inverse l'écriture (la dette devient une créance) : un humain confirme, qu'il soit
     lu dans un XML ou par OCR."""
@@ -710,6 +765,8 @@ def amount_due_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     prepaid = sign * (inv.prepaid or Decimal(0))
     retention = sign * (inv.retention or Decimal(0))
     expected = inv.total - prepaid - retention
+    if disbursements_outside_total(inv):
+        expected += sign * (inv.disbursements or Decimal(0))
     if close(expected, inv.amount_due):
         return []
     deposit = f" − acomptes {inv.prepaid}" if inv.prepaid is not None else ""
@@ -877,6 +934,7 @@ RULES: tuple[Rule, ...] = (
     foreign_vat,
     references_checked,
     reverse_charge_declared,
+    reverse_charge_possible,
     credit_note_confirmed,
     credit_note_has_reference,
     amount_due_consistent,

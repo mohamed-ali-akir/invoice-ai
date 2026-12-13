@@ -127,7 +127,10 @@ def test_total_without_anything_to_check_it_against_goes_to_review() -> None:
         invoice_number="1", invoice_date=date(2026, 6, 1), currency="EUR",
         vendor=Party(name="X"), total=Decimal(10),
     )  # fmt: skip
-    assert codes(validate(inv, CTX)) == {("total_unverified", "total")}
+    assert codes(validate(inv, CTX)) == {
+        ("total_unverified", "total"),
+        ("reverse_charge_possible", "reverse_charge"),  # ni identifiant français ni TVA
+    }
 
 
 def test_total_is_checked_without_tax_line() -> None:
