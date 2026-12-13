@@ -334,7 +334,8 @@ def parse_date(
 
 
 ID_LABEL = re.compile(
-    r"^\s*(?:(?:identifiant|n[°o]\s*d['’]\s*identification)\s+)?"
+    r"^\s*(?:(?:identifiant|n[°o]\s*d['’]\s*identification|num[ée]ro|num\.?)\s+)?"
+    r"(?:(?:[àa]\s+la|de\s+la|de)\s+)?"
     r"(?:n[°o]\s*(?:de\s+)?)?(?:tva|vat|iban)(?:\s*intra\w*\.?)?"
     r"(?:\s*(?:no\b\.?|n°|number|#))?\s*[:：]?\s*",
     re.I,
