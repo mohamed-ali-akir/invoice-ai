@@ -193,7 +193,7 @@ def _pick(
         return ()
     for window in windows:
         if id(window[0]) in index:
-            before, _ = _context(window[0], index[id(window[0])][1])
+            before = _context(window[0], index[id(window[0])][1])
             if nearest_label(before) == path:
                 return window
     return windows[0]
@@ -234,7 +234,9 @@ def grounding_issues(evidence: dict[str, FieldEvidence]) -> list[Issue]:
 # proche avant la valeur, sur la même ligne. Si elle appartient à un autre champ, on signale.
 
 LABELS: tuple[tuple[str, str], ...] = (
-    (r"n[°o*º]\s*(de\s+)?facture|facture\s*n[°o*º]|invoice\s*(#|no\b\.?|number|n[°o])", "invoice_number"),
+    (r"n[°o*º]\s*(de\s+)?facture|facture\s*n[°o*º]|invoice\s*(#|no\b\.?|number|n[°o])"
+     r"|num[ée]ro(\s+de\s+facture)?|n[°o*º]\s*:|r[ée]f[ée]rence(\s+(de\s+(la\s+)?)?facture)?",
+     "invoice_number"),
     (r"date\s+(de\s+(la\s+)?facture|d['’][ée]mission)|invoice\s+date|\bdate\b"
      r"|\bdu$|en\s+date\s+du|[ée]mise?\s+le", "invoice_date"),
     (r"[ée]ch[ée]ance|due\s+date|\bdue\b|payable\s+(le|by|avant)"
@@ -269,16 +271,22 @@ REFERENCE = re.compile(r"\b(?:notre|votre|suivant|selon|r[ée]f\w*|conform\w*|ou
 """« Suivant notre facture pro forma n° PF-1 » : une référence, pas le titre."""
 
 
+TITLE_CONTINUATION = re.compile(r"\s*(?:d['’ ]\s*)?(?:acompte|avoir)\b", re.I)
+
+
 def _title_type(lines: list[str]) -> DocumentType | None:
     """Type annoncé par le titre : la première ligne qui porte un titre de facture, d'avoir,
     d'acompte, de ticket ou de note fait foi, même à droite du nom du fournisseur (« Plomberie
     Martin SARL FACTURE ») ; un slogan « Devis gratuit » ou une référence « Bon de livraison n° … »
     ne compte pas. Sans elle, une ligne de titre pro forma, devis ou bon de commande annonce un
     autre document."""
-    for line in lines:
+    for n, line in enumerate(lines):
         if PRO_FORMA.search(line) and not REFERENCE.search(line):
             return "other"
         kind = document_type(line)
+        if kind == "invoice" and n + 1 < len(lines) and TITLE_CONTINUATION.match(lines[n + 1]):
+            # « FACTURE » en gros, « d'acompte n° 1 » dessous : un seul titre sur deux lignes.
+            return document_type(f"{line} {lines[n + 1]}")
         if kind is not None and kind != "other":
             return kind
     return "other" if any(OTHER_TITLE.match(line) for line in lines) else None
@@ -461,14 +469,36 @@ def _page_lines(document: OcrDocument) -> dict[int, tuple[int, list[list[OcrWord
     return index
 
 
-def _context(first: OcrWord, lines: list[list[OcrWord]]) -> tuple[str, list[str]]:
-    """Texte avant `first` sur sa ligne, et les deux lignes précédentes."""
+def _context(first: OcrWord, lines: list[list[OcrWord]]) -> str:
+    """Texte avant `first` sur sa ligne."""
+    for line in lines:
+        if any(w is first for w in line):
+            return " ".join(w.text for w in line if w.bbox.left < first.bbox.left)
+    return ""
+
+
+CUSTOMER_WORD = re.compile(r"^(?:factur[ée]e?|bill(?:ed)?|client|customer)\b", re.I)
+
+
+def _customer_label_above(words: tuple[OcrWord, ...], lines: list[list[OcrWord]]) -> bool:
+    """Étiquette client (« Client », « Facturé à ») sur la ligne du dessus, dans la même colonne
+    que le nom : en-tête à deux colonnes, fournisseur à gauche, client à droite, ne compte pas."""
+    first = words[0]
+    left = min(w.bbox.left for w in words)
+    right = max(w.bbox.left + w.bbox.width for w in words)
     for i, line in enumerate(lines):
         if any(w is first for w in line):
-            before = " ".join(w.text for w in line if w.bbox.left < first.bbox.left)
-            previous = [" ".join(w.text for w in lines[j]) for j in range(max(0, i - 2), i)]
-            return before, previous
-    return "", []
+            return i > 0 and any(
+                CUSTOMER_WORD.match(w.text)
+                and w.bbox.left < right
+                and w.bbox.left + w.bbox.width > left - COLUMN_SLACK
+                for w in lines[i - 1]
+            )
+    return False
+
+
+COLUMN_SLACK = 40
+"""Écart horizontal (pixels) toléré entre une étiquette et la valeur qu'elle coiffe."""
 
 
 def label_issues(evidence: dict[str, FieldEvidence], document: OcrDocument) -> list[Issue]:
@@ -478,7 +508,7 @@ def label_issues(evidence: dict[str, FieldEvidence], document: OcrDocument) -> l
         if not ev.words or id(ev.words[0]) not in index:
             continue
         _, lines = index[id(ev.words[0])]
-        before, previous = _context(ev.words[0], lines)
+        before = _context(ev.words[0], lines)
         if path in LABELLED_FIELDS:
             label = nearest_label(before)
             # Facture sans TVA (franchise, art. 293 B) : seul un « Total HT », qui est le total.
@@ -494,7 +524,7 @@ def label_issues(evidence: dict[str, FieldEvidence], document: OcrDocument) -> l
                     )
                 )
         if path == "vendor.name" and (
-            CUSTOMER_LABEL.search(before) or any(CUSTOMER_LABEL.search(p) for p in previous[-1:])
+            CUSTOMER_LABEL.search(before) or _customer_label_above(ev.words, lines)
         ):
             issues.append(
                 Issue(

@@ -72,6 +72,15 @@ def _visible_totals(text: str) -> set[Decimal] | None:
     return set().union(*found)
 
 
+def _rib_visible(path: str, iban: str, text: str) -> bool:
+    """IBAN français affiché en RIB (« Banque 30006 Guichet 00001 Compte … Clé 89 ») : ses
+    chiffres, sans le « FR76 », se suivent dans les chiffres du texte visible."""
+    if path != "vendor.iban" or not iban.startswith("FR"):
+        return False
+    bban = re.sub(r"\D", "", iban[4:])
+    return len(bban) >= 15 and bban in re.sub(r"\D", "", text)
+
+
 def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
     """Écarts entre le XML et le texte visible du PDF qui le porte."""
     if not visible_text.strip():
@@ -90,7 +99,7 @@ def xml_visible_issues(invoice: Invoice, visible_text: str) -> list[Issue]:
         ("vendor.vat_id", invoice.vendor.vat_id),
     ):
         wanted = compact_id(value)
-        if wanted and wanted not in compact_text:
+        if wanted and wanted not in compact_text and not _rib_visible(path, wanted, visible_text):
             issues.append(
                 Issue(
                     code="xml_visible_mismatch",

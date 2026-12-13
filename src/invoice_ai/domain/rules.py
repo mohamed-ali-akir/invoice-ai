@@ -109,6 +109,12 @@ def close(a: Decimal, b: Decimal, tolerance: Decimal = TOLERANCE) -> bool:
     return abs(a - b) <= tolerance
 
 
+def rounding_tolerance(inv: Invoice) -> Decimal:
+    """TVA arrondie ligne par ligne (caisse, e-commerce) : l'écart à la TVA du total croît avec
+    le nombre de lignes, d'au plus un demi-centime par ligne."""
+    return max(TOLERANCE, Decimal("0.005") * len(inv.line_items))
+
+
 def required_fields(inv: Invoice, _: RuleContext) -> list[Issue]:
     values = {
         "invoice_number": inv.invoice_number,
@@ -250,7 +256,7 @@ def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         return []
     base = inv.subtotal + after_subtotal(inv)
     expected = (base * inv.tax_rate / 100).quantize(Decimal("0.01"))
-    if close(expected, inv.tax_amount):
+    if close(expected, inv.tax_amount, rounding_tolerance(inv)):
         return []
     if inv.disbursements:  # débours compris dans le « Total HT » : hors TVA
         sign = Decimal(-1) if base < 0 else Decimal(1)
@@ -493,7 +499,7 @@ def vat_breakdown_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
         if line.base is None or line.rate is None or line.amount is None:
             continue
         expected = (line.base * line.rate / 100).quantize(Decimal("0.01"))
-        if not close(expected, line.amount):
+        if not close(expected, line.amount, rounding_tolerance(inv)):
             issues.append(
                 _issue(
                     "vat_breakdown_mismatch",
