@@ -487,7 +487,14 @@ DOCUMENT_TITLES: tuple[tuple[re.Pattern[str], DocumentType], ...] = (
         ),
         "prepayment",
     ),
-    (re.compile(r"factur\w*|invoice|\bbill\b|note\s+d['’ ]honoraires", re.I), "invoice"),
+    (
+        re.compile(
+            r"factur\w*|invoice|\bbill\b|note\s+d['’ ]honoraires|\bticket\b|\bre[çc]us?\b"
+            r"|\breceipt\b|\bnote\b|\baddition\b|situation\s+(?:de\s+travaux|n[°o])",
+            re.I,
+        ),
+        "invoice",
+    ),
 )
 
 
@@ -548,7 +555,8 @@ def vat_on_debits(text: str | None) -> bool | None:
 REVERSE_CHARGE_TEXT = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\bart(?:icle|\.)?\s*283\b"
     r"|\barticle\s+196\b|\b262\s*ter\b|\bart(?:icle|\.)?\s*138\b"
-    r"|livraisons?\s+intra[-\s]?communautaires?\s+exon[ée]r[ée]e?s?",
+    r"|livraisons?\s+intra[-\s]?communautaires?|intra[-\s]?community\s+(?:supply|delivery)"
+    r"|innergemeinschaftlich\w*|steuerschuldnerschaft",
     re.I,
 )
 """Mention d'autoliquidation cherchée dans le texte entier : sans « intracommunautaire » seul,
@@ -557,7 +565,7 @@ qui figure sur toute facture française (« N° TVA intracommunautaire »), ni �
 REVERSE_CHARGE = re.compile(
     r"auto[-\s]?liquidation|reverse[-\s]+charge|\b283[-\s]?2|art(?:icle|\.)?\s*283\b"
     r"|article\s+196\b|intra[-\s]?communautaire|intra[-\s]?community|\b262\s*ter\b"
-    r"|art(?:icle|\.)?\s*138\b",
+    r"|art(?:icle|\.)?\s*138\b|innergemeinschaftlich\w*|steuerschuldnerschaft",
     re.I,
 )
 

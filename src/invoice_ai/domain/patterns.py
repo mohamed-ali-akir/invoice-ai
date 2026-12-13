@@ -18,7 +18,8 @@ from invoice_ai.domain.models import Issue, RawInvoice
 # « SIRET … ») n'est pas une suite de l'identifiant.
 IBAN = re.compile(r"\bIBAN\b[ \t]*[:：]?[ \t]*([A-Z]{2}[ \t]?\d{2}(?:[ \t]?[A-Z0-9]){10,30})", re.I)
 VAT = re.compile(
-    r"\b(?:N[°o][ \t]*(?:de[ \t]+)?)?(?:TVA|VAT)(?:[ \t]*intracom\w*)?[ \t]*"
+    r"\b(?:N[°o][ \t]*(?:de[ \t]+)?)?(?:TVA|VAT|USt)"
+    r"(?:[ \t-]*(?:intracom\w*|Id[ \t-]?Nr|ID|Reg(?:istration)?)\b)?\.?[ \t]*"
     r"(?:No\b\.?|N[°o]|number|#)?[ \t]*[:：]?[ \t]*"
     r"([A-Z]{2,3}[ \t.-]?[0-9][0-9A-Z \t.-]{6,16}[0-9A-Z])",
     re.I,
@@ -26,12 +27,18 @@ VAT = re.compile(
 MIN_IBAN = 15
 
 
-def _first(pattern: re.Pattern[str], text: str) -> str | None:
+def _first(pattern: re.Pattern[str], text: str, exclude: tuple[str, ...] = ()) -> str | None:
+    """Première valeur du motif ; celles qui contiennent un identifiant exclu (le n° de TVA ou le
+    SIREN du client) sont écartées."""
     for match in pattern.finditer(text):
         value = re.sub(r"[\s.-]", "", match.group(1)).upper()
-        if any(ch.isdigit() for ch in value):
+        if any(ch.isdigit() for ch in value) and not any(x and x in value for x in exclude):
             return value
     return None
+
+
+def _compact(value: str | None) -> str:
+    return re.sub(r"[\s.-]", "", value or "").upper()
 
 
 def _iban(text: str) -> str | None:
@@ -52,7 +59,8 @@ def fill_missing_ids(raw: RawInvoice, text: str) -> tuple[RawInvoice, list[Issue
     updates: dict[str, str] = {}
     if not vendor.iban and (iban := _iban(text)):
         updates["iban"] = iban
-    if not vendor.vat_id and (vat := _first(VAT, text)):
+    customer = (_compact(raw.customer.vat_id), _compact(raw.customer.siren))
+    if not vendor.vat_id and (vat := _first(VAT, text, customer)):
         updates["vat_id"] = vat
     for name, value in updates.items():
         issues.append(

@@ -249,17 +249,21 @@ OTHER_TITLE = re.compile(
 )
 """Ligne qui commence par le titre d'un document qui n'est pas une facture ; « Bon de commande :
 PO-77 » est une référence dans l'en-tête d'une facture, pas un titre."""
-INVOICE_TITLE = re.compile(r"\s*(?:factur|invoice|avoir|credit\s*note)", re.I)
+INVOICE_TITLE = re.compile(
+    r"\s*(?:factur|invoice|avoir|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit|acompte)", re.I
+)
 
 
-def _other_title(lines: list[str]) -> bool:
-    """Pro forma, devis, bon de commande… en titre, avant tout titre de facture."""
+def _title_type(lines: list[str]) -> DocumentType | None:
+    """Type annoncé par le titre : la ligne qui commence par un titre de facture fait foi (un
+    slogan « Devis gratuit » ou une référence « Bon de livraison n° … » au-dessus ne compte pas) ;
+    sans elle, une ligne de titre pro forma, devis ou bon de commande annonce un autre document."""
+    if any(PRO_FORMA.search(line) for line in lines):
+        return "other"
     for line in lines:
-        if PRO_FORMA.search(line) or OTHER_TITLE.match(line):
-            return True
         if INVOICE_TITLE.match(line):
-            return False
-    return False
+            return document_type(line)
+    return "other" if any(OTHER_TITLE.match(line) for line in lines) else None
 
 
 def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue]:
@@ -269,7 +273,7 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
     if kind not in (None, "invoice") or not document.pages:
         return []
     lines = [" ".join(w.text for w in line) for line in document.pages[0].lines()[:TITLE_LINES]]
-    found = "other" if _other_title(lines) else document_type("\n".join(lines))
+    found = _title_type(lines)
     if found in (None, "invoice"):
         return []
     return [
@@ -286,14 +290,23 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
 CORRECTION_TEXT = re.compile(r"factures?\s+rectificati\w*|annule\s+et\s+remplace", re.I)
 DEPOSIT_TEXT = re.compile(
     r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?|re[çc]us?"
-    r"|pay[ée]s?|n[°o])|reste\s+[àa]\s+payer|d[ée]duction\s+(?:de\s+l['’])?acompte"
+    r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte"
     r"|d[ée]j[àa]\s+(?:r[ée]gl[ée]|pay[ée]|vers[ée])",
     re.I,
 )
+NO_DEPOSIT = re.compile(r"\s*:?\s*(?:n[ée]ant|aucun|0[,.]00\b|-\s*$|$)", re.I)
+"""« Acomptes versés : néant » ou « : 0,00 € » : pas d'acompte."""
 AMOUNT_DUE_TEXT = re.compile(
-    r"(?:net|reste|solde)\s+[àa]\s+payer[^\d\n-]*(-?\s*\d[\d\s  .]*(?:,\d{1,2})?)", re.I
+    r"(?:net|reste|solde)\s+[àa]\s+payer[^\n]*?"
+    r"(?<![\d,./])(-?\d{1,3}(?:[   .]?\d{3})*,\d{2})(?![\d/])",
+    re.I,
 )
-"""« Net à payer 8 400,00 » : un montant dû différent du TTC lu trahit un acompte non lu."""
+"""« Net à payer 8 400,00 » : un montant dû (avec centimes, donc ni un délai ni une date)
+différent du TTC lu trahit un acompte non lu."""
+
+
+def _deposit_mentioned(text: str) -> bool:
+    return any(not NO_DEPOSIT.match(text, m.end()) for m in DEPOSIT_TEXT.finditer(text))
 
 
 def _amount_due_differs(total: Decimal | None, text: str) -> bool:
@@ -329,7 +342,7 @@ def unread_mentions(inv: Invoice, document: OcrDocument) -> list[Issue]:
         inv.prepaid is None
         and inv.amount_due is None
         and inv.document_type in (None, "invoice")
-        and (DEPOSIT_TEXT.search(text) or _amount_due_differs(inv.total, text))
+        and (_deposit_mentioned(text) or _amount_due_differs(inv.total, text))
     ):
         issues.append(
             Issue(
