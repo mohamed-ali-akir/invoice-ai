@@ -252,6 +252,11 @@ def tax_rate_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     expected = (base * inv.tax_rate / 100).quantize(Decimal("0.01"))
     if close(expected, inv.tax_amount):
         return []
+    if inv.disbursements:  # débours compris dans le « Total HT » : hors TVA
+        sign = Decimal(-1) if base < 0 else Decimal(1)
+        net = base - sign * inv.disbursements
+        if close((net * inv.tax_rate / 100).quantize(Decimal("0.01")), inv.tax_amount):
+            return []
     return [
         _issue(
             "tax_rate_mismatch",
@@ -553,37 +558,42 @@ def is_reverse_charge(inv: Invoice) -> bool:
     return foreign and no_vat
 
 
-def disbursements_outside_total(inv: Invoice) -> bool:
+def outside_base(inv: Invoice) -> Decimal | None:
     """Débours écrits après le Total TTC (« Total TTC 1 200 / Débours 50 / Total à régler
     1 250 ») : HT + TVA = TTC lu et la TVA porte sur tout le HT, donc les débours ne sont pas dans
     le HT ; ils s'ajoutent au TTC pour la dette fournisseur. Débours compris dans le « Total HT » :
-    la TVA porte sur le HT moins les débours."""
+    la TVA porte sur le HT moins les débours. Renvoie le HT de l'écriture (frais ou remise de pied
+    compris) quand les débours sont hors du TTC, sinon None."""
     if not inv.disbursements or inv.subtotal is None or inv.total is None:
-        return False
-    if inv.charges or inv.discount:
-        return False
+        return None
     tax = inv.tax_amount if inv.tax_amount is not None else breakdown_tax(inv) or Decimal(0)
-    if not close(inv.subtotal + tax, inv.total):
-        return False
     sign = Decimal(-1) if inv.total < 0 else Decimal(1)
     disbursements = sign * inv.disbursements
+    adjust = sign * ((inv.charges or Decimal(0)) - (inv.discount or Decimal(0)))
+    bases = [inv.subtotal, inv.subtotal + adjust] if adjust else [inv.subtotal]
+    base = next((b for b in bases if close(b + tax, inv.total)), None)
+    if base is None:
+        return None
     if inv.tax_rate:
         rate = inv.tax_rate / 100
-        return close(inv.subtotal * rate, tax) and not close(
-            (inv.subtotal - disbursements) * rate, tax
-        )
-    bases = [line.base for line in inv.vat_breakdown]
-    if bases and all(b is not None for b in bases):
-        total_base = sum((b for b in bases if b is not None), Decimal(0))
-        return close(total_base, inv.subtotal) and not close(
-            total_base, inv.subtotal - disbursements
-        )
+        whole_base = close(base * rate, tax) and not close((base - disbursements) * rate, tax)
+        return base if whole_base else None
+    vat_bases = [line.base for line in inv.vat_breakdown]
+    if vat_bases and all(b is not None for b in vat_bases):
+        total_base = sum((b for b in vat_bases if b is not None), Decimal(0))
+        whole_base = close(total_base, base) and not close(total_base, base - disbursements)
+        return base if whole_base else None
     # Ni taux ni ventilation : le taux déduit de TVA / HT doit être un taux légal.
-    if not inv.subtotal or inv.subtotal == disbursements:
-        return False
-    whole = tax / inv.subtotal * 100
-    part = tax / (inv.subtotal - disbursements) * 100
-    return _legal_rate(whole) and not _legal_rate(part)
+    if not base or base == disbursements:
+        return None
+    whole_base = _legal_rate(tax / base * 100) and not _legal_rate(
+        tax / (base - disbursements) * 100
+    )
+    return base if whole_base else None
+
+
+def disbursements_outside_total(inv: Invoice) -> bool:
+    return outside_base(inv) is not None
 
 
 def _legal_rate(rate: Decimal) -> bool:

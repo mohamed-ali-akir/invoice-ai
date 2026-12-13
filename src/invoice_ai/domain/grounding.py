@@ -244,6 +244,7 @@ LABELS: tuple[tuple[str, str], ...] = (
      r"|hors\s+t\.?\s*v\.?\s*a\b\.?|excl\w*\.?\s+(of\s+)?(vat|tax)", "subtotal"),
     (r"\bt\.?\s*v\.?\s*a\b\.?|\bvat\b|sales\s+tax|\btax\b", "tax_amount"),
     (r"total\s+t\.?\s*t\.?\s*c\b\.?|total\s+due|amount\s+due|net\s+[àa]\s+payer|\btotal\b"
+     r"|montant\s+t\.?\s*t\.?\s*c\b\.?|\bt\.?\s*t\.?\s*c\b\.?|[àa]\s+payer|montant\s+[àa]\s+r[ée]gler"
      r"|t\.?\s*v\.?\s*a\.?\s+(incluse|comprise)|incl\w*\.?\s+(of\s+)?(vat|tax)", "total"),
 )  # fmt: skip
 LABELLED_FIELDS = frozenset(field for _, field in LABELS)
@@ -264,15 +265,19 @@ OTHER_TITLE = re.compile(
 PO-77 » est une référence dans l'en-tête d'une facture, pas un titre."""
 
 
+REFERENCE = re.compile(r"\b(?:notre|votre|suivant|selon|r[ée]f\w*|conform\w*|our|your)\b", re.I)
+"""« Suivant notre facture pro forma n° PF-1 » : une référence, pas le titre."""
+
+
 def _title_type(lines: list[str]) -> DocumentType | None:
     """Type annoncé par le titre : la première ligne qui porte un titre de facture, d'avoir,
     d'acompte, de ticket ou de note fait foi, même à droite du nom du fournisseur (« Plomberie
     Martin SARL FACTURE ») ; un slogan « Devis gratuit » ou une référence « Bon de livraison n° … »
     ne compte pas. Sans elle, une ligne de titre pro forma, devis ou bon de commande annonce un
     autre document."""
-    if any(PRO_FORMA.search(line) for line in lines):
-        return "other"
     for line in lines:
+        if PRO_FORMA.search(line) and not REFERENCE.search(line):
+            return "other"
         kind = document_type(line)
         if kind is not None and kind != "other":
             return kind
@@ -503,11 +508,19 @@ def label_issues(evidence: dict[str, FieldEvidence], document: OcrDocument) -> l
     return issues
 
 
+def _any_currency(text: str) -> bool:
+    return any(symbol in text for symbol, _ in SYMBOLS) or bool(
+        re.search(r"\b(?:EUR|USD|GBP|CHF|CAD|JPY|CNY|AUD)\b", text)
+    )
+
+
 def currency_issues(currency: str | None, document: OcrDocument) -> list[Issue]:
     """La devise retenue doit apparaître sur le document (code ou symbole)."""
     if currency is None:
         return []
     text = document.text
+    if currency == "EUR" and not _any_currency(text):
+        return []  # facture française sans symbole : l'euro est déduit du fournisseur
     if re.search(rf"\b{re.escape(currency)}\b", text, re.I):
         return []
     if any(symbol in text for symbol, code in SYMBOLS if code == currency):
