@@ -249,20 +249,20 @@ OTHER_TITLE = re.compile(
 )
 """Ligne qui commence par le titre d'un document qui n'est pas une facture ; « Bon de commande :
 PO-77 » est une référence dans l'en-tête d'une facture, pas un titre."""
-INVOICE_TITLE = re.compile(
-    r"\s*(?:factur|invoice|avoir|credit\s*(?:note|memo)|note\s+de\s+cr[ée]dit|acompte)", re.I
-)
 
 
 def _title_type(lines: list[str]) -> DocumentType | None:
-    """Type annoncé par le titre : la ligne qui commence par un titre de facture fait foi (un
-    slogan « Devis gratuit » ou une référence « Bon de livraison n° … » au-dessus ne compte pas) ;
-    sans elle, une ligne de titre pro forma, devis ou bon de commande annonce un autre document."""
+    """Type annoncé par le titre : la première ligne qui porte un titre de facture, d'avoir,
+    d'acompte, de ticket ou de note fait foi, même à droite du nom du fournisseur (« Plomberie
+    Martin SARL FACTURE ») ; un slogan « Devis gratuit » ou une référence « Bon de livraison n° … »
+    ne compte pas. Sans elle, une ligne de titre pro forma, devis ou bon de commande annonce un
+    autre document."""
     if any(PRO_FORMA.search(line) for line in lines):
         return "other"
     for line in lines:
-        if INVOICE_TITLE.match(line):
-            return document_type(line)
+        kind = document_type(line)
+        if kind is not None and kind != "other":
+            return kind
     return "other" if any(OTHER_TITLE.match(line) for line in lines) else None
 
 
@@ -290,10 +290,10 @@ def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue
 CORRECTION_TEXT = re.compile(r"factures?\s+rectificati\w*|annule\s+et\s+remplace", re.I)
 DEPOSIT_TEXT = re.compile(
     r"acomptes?\s+(?:vers[ée]s?|d[ée]duits?|r[ée]gl[ée]s?|per[çc]us?|factur[ée]s?|re[çc]us?"
-    r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte"
-    r"|d[ée]j[àa]\s+(?:r[ée]gl[ée]|pay[ée]|vers[ée])",
+    r"|pay[ée]s?|n[°o])|d[ée]duction\s+(?:de\s+l['’])?acompte",
     re.I,
 )
+"""Sans « déjà réglé » : une facture payée par carte ou acquittée l'écrit aussi."""
 NO_DEPOSIT = re.compile(r"\s*:?\s*(?:n[ée]ant|aucun|0[,.]00\b|-\s*$|$)", re.I)
 """« Acomptes versés : néant » ou « : 0,00 € » : pas d'acompte."""
 AMOUNT_DUE_TEXT = re.compile(
@@ -309,13 +309,21 @@ def _deposit_mentioned(text: str) -> bool:
     return any(not NO_DEPOSIT.match(text, m.end()) for m in DEPOSIT_TEXT.finditer(text))
 
 
+EARLY_PAYMENT = re.compile(r"escompte|paiement\s+anticip[ée]", re.I)
+
+
 def _amount_due_differs(total: Decimal | None, text: str) -> bool:
+    """Un solde nul (facture payée par carte, acquittée) ou un net après escompte n'est pas le
+    signe d'un acompte."""
     if total is None:
         return False
-    for found in AMOUNT_DUE_TEXT.finditer(text):
-        value = parse_amount(found.group(1).strip(), "fr").value
-        if value is not None and abs(abs(value) - abs(total)) > Decimal("0.02"):
-            return True
+    for line in text.splitlines():
+        if EARLY_PAYMENT.search(line):
+            continue
+        for found in AMOUNT_DUE_TEXT.finditer(line):
+            value = parse_amount(found.group(1).strip(), "fr").value
+            if value and abs(abs(value) - abs(total)) > Decimal("0.02"):
+                return True
     return False
 
 
