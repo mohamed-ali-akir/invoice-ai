@@ -12,6 +12,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,6 +27,19 @@ from invoice_ai.domain.approval import (
     approvals_needed,
     fraud_flags,
 )
+from invoice_ai.domain.circuit import (
+    ApprovalLevels,
+    Company,
+    ImportRejected,
+    PurchaseOrder,
+    VendorRow,
+    name_key,
+    names_conflict,
+    order_in_reference,
+    same_vendor_name,
+    sirens,
+)
+from invoice_ai.domain.circuit import compact as compact_id
 from invoice_ai.domain.document import OcrDocument, OcrWord
 from invoice_ai.domain.grounding import FieldEvidence
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice
@@ -133,6 +147,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         updated_at TEXT NOT NULL
     );
     """,
+    lambda db: _validation_circuit(db),
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
@@ -243,6 +258,69 @@ def _create_exports(db: sqlite3.Connection) -> None:
             f"CREATE TRIGGER exports_no_{verb.lower()} BEFORE {verb} ON exports"
             " BEGIN SELECT RAISE(ABORT, 'exports : journal en ajout seul'); END"
         )
+
+
+DOCUMENT_COLUMNS = [
+    "id",
+    "filename",
+    "path",
+    "sha256",
+    "status",
+    "error",
+    "attempts",
+    "vendor_key",
+    "number_key",
+    "reviewed_by",
+    "created_at",
+    "updated_at",
+    "retry_after",
+    "uploaded_by",
+    "flags",
+    "version",
+    "rejection_reason",
+]
+
+
+def _validation_circuit(db: sqlite3.Connection) -> None:
+    """Migration 10 (A5) : statut `rejected` avec son motif, table des fournisseurs et de leurs
+    IBAN importés, bons de commande importés.
+
+    SQLite ne modifie pas une contrainte CHECK : la table `documents` est recréée et recopiée
+    (méthode de la documentation de SQLite, clés étrangères inactives pendant la migration),
+    puis ses index sont refaits. Les lignes gardent leur numéro : les autres tables les
+    désignent toujours."""
+    db.execute(
+        "CREATE TABLE documents_new (id INTEGER PRIMARY KEY, filename TEXT NOT NULL,"
+        " path TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK (status IN"
+        " ('queued', 'processing', 'approved', 'needs_review', 'failed', 'rejected')),"
+        " error TEXT, attempts INTEGER NOT NULL DEFAULT 0, vendor_key TEXT, number_key TEXT,"
+        " reviewed_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        " retry_after TEXT, uploaded_by TEXT, flags TEXT NOT NULL DEFAULT '',"
+        " version INTEGER NOT NULL DEFAULT 0, rejection_reason TEXT)"
+    )
+    present = {row[1] for row in db.execute("PRAGMA table_info(documents)")}
+    columns = ", ".join(c for c in DOCUMENT_COLUMNS if c in present)
+    db.execute(f"INSERT INTO documents_new ({columns}) SELECT {columns} FROM documents")
+    db.execute("DROP TABLE documents")
+    db.execute("ALTER TABLE documents_new RENAME TO documents")
+    db.execute("CREATE INDEX documents_status ON documents (status, id)")
+    db.execute("CREATE INDEX documents_number ON documents (vendor_key, number_key)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS vendors (id INTEGER PRIMARY KEY, name TEXT, name_key TEXT,"
+        " siren TEXT UNIQUE, vat_id TEXT UNIQUE, created_by TEXT NOT NULL,"
+        " created_at TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS vendor_ibans (id INTEGER PRIMARY KEY,"
+        " vendor_id INTEGER NOT NULL REFERENCES vendors (id), iban TEXT NOT NULL,"
+        " imported_by TEXT NOT NULL, imported_at TEXT NOT NULL,"
+        " after_document INTEGER NOT NULL, UNIQUE (vendor_id, iban))"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS purchase_orders (id INTEGER PRIMARY KEY, number TEXT NOT NULL,"
+        " number_key TEXT NOT NULL UNIQUE, amount TEXT NOT NULL, imported_by TEXT NOT NULL,"
+        " imported_at TEXT NOT NULL)"
+    )
 
 
 @dataclass(frozen=True)
@@ -364,6 +442,12 @@ MAX_ATTEMPTS = 3
 """Un document qui a fait tomber le processus 3 fois n'est plus remis en file."""
 
 
+def has_control(text: str) -> bool:
+    """Caractère de contrôle (NUL, échappement…) hors saut de ligne et tabulation : interdit
+    dans un texte gardé au journal."""
+    return any(unicodedata.category(ch) == "Cc" and ch not in "\n\r\t" for ch in text)
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -390,6 +474,26 @@ class DocumentRow:
     updated_at: str
     version: int = 0
     """Augmente à chaque révision : deux révisions sur la même version, la seconde est refusée."""
+    rejection_reason: str | None = None
+
+
+LOCKED_STATUSES = frozenset({"approved", "rejected"})
+"""Décisions définitives : la facture ne se corrige plus."""
+
+MAX_REASON = 1000
+"""Caractères d'un motif de rejet."""
+MIN_ORDER_KEY = 4
+"""Longueur minimale d'un n° de commande cherché dans une référence plus longue."""
+
+
+@dataclass(frozen=True)
+class Vendor:
+    id: int
+    name: str | None
+    siren: str | None
+    vat_id: str | None
+    ibans: tuple[dict[str, str], ...]
+    """IBAN importés : `iban`, `imported_by`, `imported_at`."""
 
 
 @dataclass(frozen=True)
@@ -758,7 +862,73 @@ class Store:
                 by_name.add(other.vendor.iban)
             if vat_key is not None and match_key(other.vendor.vat_id) == vat_key:
                 by_vat.add(other.vendor.iban)
-        return frozenset(by_name or by_vat) or None
+        own, _, conflict = self._registered_ibans(document_id, invoice)
+        return frozenset((by_name or by_vat) | own | conflict) or None
+
+    def _registered_ibans(
+        self, document_id: int, invoice: Invoice
+    ) -> tuple[set[str], set[str], set[str]]:
+        """IBAN importés (O15) : (ceux du fournisseur de la facture, ceux des autres
+        fournisseurs, ceux d'un fournisseur au même identifiant mais à un autre nom).
+
+        Le fournisseur se reconnaît à son SIREN ou à son n° de TVA, à condition que le nom de
+        la facture soit le sien ; un fournisseur importé sans nom ne se reconnaît que si le nom
+        de la facture n'est pas celui d'un autre fournisseur connu. À défaut d'identifiant sur
+        la facture, il se reconnaît à son nom. Un même identifiant sous un autre nom est un
+        conflit : ses IBAN comptent comme connus (un IBAN nouveau devient `iban_changed`) et
+        comme ceux d'un autre (les reprendre donne `iban_of_other_vendor`). Un IBAN importé ne
+        vaut que pour les documents reçus après l'import : un import ne blanchit pas l'IBAN
+        d'une facture déjà reçue."""
+        vendor = invoice.vendor
+        ids = sirens(vendor.siren, vendor.siret, vendor.vat_id)
+        vat = compact_id(vendor.vat_id)
+        own: set[str] = set()
+        others: set[str] = set()
+        conflict: set[str] = set()
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT v.id, v.name, v.siren, v.vat_id, i.iban, i.after_document"
+                " FROM vendors v LEFT JOIN vendor_ibans i ON i.vendor_id = v.id"
+            ).fetchall()
+        for row in rows:
+            by_id = row["siren"] in ids or bool(vat and row["vat_id"] == vat)
+            by_name = same_vendor_name(row["name"], vendor.name)
+            if by_id and row["name"] is not None:
+                # L'identifiant prouve l'entité : le nom ne la dément que s'il n'a rien de commun
+                # (« Martin Informatique » sous le SIREN de « Martin » reste Martin).
+                same = not names_conflict(row["name"], vendor.name)
+            elif by_id:
+                same = not self._name_taken(document_id, invoice, row["id"], rows)
+            else:
+                same = by_name and not ids and not vat
+            if row["iban"] is None:
+                continue
+            if same:
+                if document_id > row["after_document"]:
+                    own.add(row["iban"])
+            elif by_id:
+                conflict.add(row["iban"])
+            elif not by_name:
+                others.add(row["iban"])
+        return own, others, conflict
+
+    def _name_taken(
+        self, document_id: int, invoice: Invoice, vendor_id: int, rows: list[sqlite3.Row]
+    ) -> bool:
+        """Le nom de la facture est-il celui d'un autre fournisseur connu : importé sous un
+        autre numéro, ou déjà approuvé sous un autre SIREN ?"""
+        name = invoice.vendor.name
+        if name is None:
+            return False
+        if any(r["id"] != vendor_id and same_vendor_name(r["name"], name) for r in rows):
+            return True
+        ids = sirens(invoice.vendor.siren, invoice.vendor.siret, invoice.vendor.vat_id)
+        for row in self._approved_invoices(document_id):
+            other = Invoice.model_validate_json(row["invoice_json"]).vendor
+            known = sirens(other.siren, other.siret, other.vat_id)
+            if same_vendor_name(other.name, name) and known and not known & ids:
+                return True
+        return False
 
     def other_vendor_ibans(self, document_id: int, invoice: Invoice) -> frozenset[str]:
         """IBAN des factures approuvées des autres fournisseurs : ni même nom, ni même n° de TVA
@@ -772,7 +942,8 @@ class Store:
             same_vat = vat_key is not None and match_key(other.vendor.vat_id) == vat_key
             if other.vendor.iban and not same_name and not same_vat:
                 found.add(other.vendor.iban)
-        return frozenset(found)
+        _, registered, conflict = self._registered_ibans(document_id, invoice)
+        return frozenset(found | registered | conflict)
 
     def similar_invoice(
         self, document_id: int, invoice: Invoice, window_days: int = 20
@@ -809,17 +980,216 @@ class Store:
             ).fetchall()
 
     def rule_context(
-        self, document_id: int, today: date, auto_approve_max: Decimal | None = None
+        self,
+        document_id: int,
+        today: date,
+        auto_approve_max: Decimal | None = None,
+        *,
+        approval_levels: ApprovalLevels = (),
+        company: Company | None = None,
     ) -> RuleContext:
-        """Contexte des règles pour un document : doublons, IBAN connus, factures proches."""
+        """Contexte des règles pour un document : doublons, IBAN connus, factures proches,
+        entreprise destinataire (`company`, sinon celle enregistrée par `invoice-ai company
+        set`), bons de commande importés."""
         return RuleContext(
             today=today,
             auto_approve_max=auto_approve_max,
+            approval_levels=approval_levels,
             is_duplicate=lambda vendor, number: self.is_duplicate(document_id, vendor, number),
             known_ibans=lambda inv: self.vendor_ibans(document_id, inv),
             similar_invoice=lambda inv: self.similar_invoice(document_id, inv),
             other_vendor_ibans=lambda inv: self.other_vendor_ibans(document_id, inv),
+            company=company or self.company(),
+            purchase_order=self.purchase_order if self.has_purchase_orders() else None,
         )
+
+    # --- Circuit de validation (A5) ------------------------------------------------------
+
+    def company(self) -> Company | None:
+        """Entreprise destinataire enregistrée, ou None."""
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'company'").fetchone()
+        if row is None:
+            return None
+        data = json.loads(row["value"])
+        return Company(siren=data.get("siren"), vat_id=data.get("vat_id"), name=data.get("name"))
+
+    def set_company(self, company: Company | None, username: str) -> None:
+        """Enregistre (ou efface, avec None) l'entreprise destinataire ; journalisé."""
+        stamp = now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if company is None:
+                db.execute("DELETE FROM settings WHERE key = 'company'")
+                value = None
+            else:
+                value = {"siren": company.siren, "vat_id": company.vat_id, "name": company.name}
+                db.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('company', ?)",
+                    (json.dumps(value, ensure_ascii=False),),
+                )
+            data = {"company": value, "by": username, "at": stamp}
+            self._audit(db, "settings", None, 0, data)
+
+    def reject(self, document_id: int, username: str, reason: str) -> DocumentRow:
+        """Rejette la facture : décision définitive, motif obligatoire, journalisée. Une facture
+        approuvée ou déjà rejetée lève `DocumentLocked` ; une facture pas encore lue (en file,
+        en cours) lève `ValueError`."""
+        reason = reason.strip()
+        if not reason or len(reason) > MAX_REASON or has_control(reason):
+            raise ValueError(
+                f"motif du rejet requis ({MAX_REASON} caractères au plus, sans caractère de"
+                " contrôle)"
+            )
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM documents WHERE id = ?", (document_id,)).fetchone()
+            if row is None:
+                raise KeyError(document_id)
+            if row["status"] in LOCKED_STATUSES:
+                raise DocumentLocked(document_id)
+            if row["status"] not in ("needs_review", "failed"):
+                raise ValueError("document pas encore traité : attendre la fin de la lecture")
+            updated = db.execute(
+                "UPDATE documents SET status = 'rejected', rejection_reason = ?,"
+                " reviewed_by = ?, updated_at = ?, version = version + 1 WHERE id = ?"
+                " RETURNING *",
+                (reason, username, now(), document_id),
+            ).fetchone()
+            self._event(db, document_id, "rejected", f"par {username} : {reason}")
+            return _row(updated)
+
+    def import_vendors(self, rows: list[VendorRow], username: str) -> dict[str, int]:
+        """Fournisseurs et IBAN connus d'un fichier (O15), tout ou rien. Un fournisseur se
+        retrouve par son SIREN ou son n° de TVA ; une ligne qui désigne deux fournisseurs
+        différents, ou qui contredit un identifiant déjà connu, refuse le fichier. Les IBAN ne
+        valent que pour les documents reçus après l'import ; l'import est journalisé."""
+        stamp = now()
+        created = added = 0
+        errors: list[str] = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            last_document = db.execute("SELECT COALESCE(MAX(id), 0) FROM documents").fetchone()[0]
+            for row in rows:
+                found = db.execute(
+                    "SELECT * FROM vendors WHERE siren = ? OR vat_id = ?", (row.siren, row.vat_id)
+                ).fetchall()
+                if len(found) > 1:
+                    errors.append(f"ligne {row.line} : SIREN et n° de TVA de deux fournisseurs")
+                    continue
+                if found:
+                    vendor = found[0]
+                    clash = [
+                        label
+                        for label, mine, theirs in (
+                            ("SIREN", row.siren, vendor["siren"]),
+                            ("n° de TVA", row.vat_id, vendor["vat_id"]),
+                        )
+                        if mine and theirs and mine != theirs
+                    ]
+                    if clash:
+                        errors.append(f"ligne {row.line} : {', '.join(clash)} différent du fichier")
+                        continue
+                    vendor_id = vendor["id"]
+                    db.execute(
+                        "UPDATE vendors SET siren = COALESCE(siren, ?), vat_id = COALESCE(vat_id, ?),"
+                        " name = COALESCE(name, ?), name_key = COALESCE(name_key, ?) WHERE id = ?",
+                        (row.siren, row.vat_id, row.name, name_key(row.name), vendor_id),
+                    )
+                else:
+                    vendor_id = db.execute(
+                        "INSERT INTO vendors (name, name_key, siren, vat_id, created_by,"
+                        " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (row.name, name_key(row.name), row.siren, row.vat_id, username, stamp),
+                    ).lastrowid
+                    created += 1
+                if row.iban:
+                    added += db.execute(
+                        "INSERT OR IGNORE INTO vendor_ibans (vendor_id, iban, imported_by,"
+                        " imported_at, after_document) VALUES (?, ?, ?, ?, ?)",
+                        (vendor_id, row.iban, username, stamp, last_document),
+                    ).rowcount
+            if errors:
+                raise ImportRejected(errors)
+            data = {
+                "by": username,
+                "at": stamp,
+                "rows": len(rows),
+                "vendors_created": created,
+                "ibans": sorted({r.iban for r in rows if r.iban}),
+            }
+            self._audit(db, "vendor_import", None, 0, data)
+        return {"vendors": created, "ibans": added}
+
+    def vendors(self) -> list[Vendor]:
+        with self.connect() as db:
+            vendors = db.execute("SELECT * FROM vendors ORDER BY name_key, id").fetchall()
+            ibans = db.execute(
+                "SELECT vendor_id, iban, imported_by, imported_at FROM vendor_ibans ORDER BY id"
+            ).fetchall()
+        by_vendor: dict[int, list[dict[str, str]]] = {}
+        for i in ibans:
+            by_vendor.setdefault(i["vendor_id"], []).append(
+                {
+                    "iban": i["iban"],
+                    "imported_by": i["imported_by"],
+                    "imported_at": i["imported_at"],
+                }
+            )
+        return [
+            Vendor(v["id"], v["name"], v["siren"], v["vat_id"], tuple(by_vendor.get(v["id"], [])))
+            for v in vendors
+        ]
+
+    def import_purchase_orders(self, orders: list[PurchaseOrder], username: str) -> int:
+        """Bons de commande d'un fichier (O28), tout ou rien ; un numéro déjà connu prend le
+        nouveau montant. Journalisé."""
+        stamp = now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for order in orders:
+                db.execute(
+                    "INSERT INTO purchase_orders (number, number_key, amount, imported_by,"
+                    " imported_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (number_key) DO UPDATE"
+                    " SET number = excluded.number, amount = excluded.amount,"
+                    " imported_by = excluded.imported_by, imported_at = excluded.imported_at",
+                    (order.number, match_key(order.number), str(order.amount), username, stamp),
+                )
+            data = {
+                "by": username,
+                "at": stamp,
+                "orders": [[o.number, str(o.amount)] for o in orders],
+            }
+            self._audit(db, "purchase_order_import", None, 0, data)
+        return len(orders)
+
+    def has_purchase_orders(self) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM purchase_orders LIMIT 1").fetchone() is not None
+
+    def purchase_order(self, number: str) -> PurchaseOrder | None:
+        """Bon de commande de ce numéro ; à défaut, le plus long numéro connu (4 caractères au
+        moins) écrit tel quel dans la référence, délimité (« PO BC-002 », « BC-002 / lot 2 »,
+        mais pas « BC-0025 »)."""
+        key = match_key(number)
+        if key is None:
+            return None
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT number, amount FROM purchase_orders WHERE number_key = ?", (key,)
+            ).fetchone()
+            candidates = (
+                []
+                if row is not None
+                else db.execute(
+                    "SELECT number, amount FROM purchase_orders WHERE length(number_key) >= ?"
+                    " AND instr(?, number_key) > 0 ORDER BY length(number_key) DESC",
+                    (MIN_ORDER_KEY, key),
+                ).fetchall()
+            )
+        if row is None:
+            row = next((c for c in candidates if order_in_reference(c["number"], number)), None)
+        return PurchaseOrder(row["number"], Decimal(row["amount"])) if row else None
 
     # --- Résultats -----------------------------------------------------------------------
 
@@ -836,8 +1206,10 @@ class Store:
         document: OcrDocument,
         timings: dict[str, float],
         model: str,
+        extra_flags: frozenset[str] = frozenset(),
     ) -> str:
-        """Enregistre le résultat et renvoie le statut final.
+        """Enregistre le résultat et renvoie le statut final. `extra_flags` : marques qui ne
+        viennent pas des contrôles (seuil de montant à plusieurs approbateurs).
 
         Le contrôle des doublons est refait ici, dans une transaction `BEGIN IMMEDIATE` (un seul
         écrivain à la fois) : deux travailleurs qui traitent en même temps deux fichiers portant
@@ -890,7 +1262,7 @@ class Store:
                     status,
                     vendor_key,
                     number_key,
-                    _flags_text(fraud_flags(issues)),
+                    _flags_text(fraud_flags(issues) | extra_flags),
                     now(),
                     document_id,
                 ),
@@ -957,6 +1329,7 @@ class Store:
         approve: bool,
         override_reason: str | None = None,
         expected_version: int | None = None,
+        extra_flags: frozenset[str] = frozenset(),
     ) -> str:
         """Enregistre la facture corrigée, ses problèmes recalculés, l'historique champ par
         champ et la décision, et renvoie le statut final. Une approbation malgré des erreurs
@@ -975,12 +1348,12 @@ class Store:
             current = db.execute(
                 "SELECT status, flags, version FROM documents WHERE id = ?", (document_id,)
             ).fetchone()
-            if current is None or current["status"] == "approved":
+            if current is None or current["status"] in LOCKED_STATUSES:
                 raise DocumentLocked(document_id)
             if expected_version is not None and current["version"] != expected_version:
                 raise DocumentChanged(document_id)
             stamp = now()
-            flags = _parse_flags(current["flags"]) | fraud_flags(issues, corrections)
+            flags = _parse_flags(current["flags"]) | fraud_flags(issues, corrections) | extra_flags
             if corrections:
                 reset = db.execute("DELETE FROM approvals WHERE document_id = ?", (document_id,))
                 if reset.rowcount:
@@ -1150,12 +1523,13 @@ class Store:
     # --- Rétention (RGPD) ------------------------------------------------------------------
 
     def work_purge_candidates(self, cutoff: str) -> list[int]:
-        """Documents traités (approuvés ou en échec) dont la dernière modification précède
-        `cutoff` et qui gardent encore des données de travail."""
+        """Documents traités (approuvés, rejetés ou en échec) dont la dernière modification
+        précède `cutoff` et qui gardent encore des données de travail."""
         with self.connect() as db:
             rows = db.execute(
                 "SELECT d.id FROM documents d LEFT JOIN extractions e ON e.document_id = d.id"
-                " WHERE d.status IN ('approved', 'failed') AND d.updated_at < ? AND d.path != ''"
+                " WHERE d.status IN ('approved', 'failed', 'rejected') AND d.updated_at < ?"
+                " AND d.path != ''"
                 " AND (e.ocr_text != '' OR d.error IS NOT NULL) ORDER BY d.id",
                 (cutoff,),
             )
@@ -1332,4 +1706,5 @@ def _row(row: sqlite3.Row) -> DocumentRow:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         version=row["version"],
+        rejection_reason=row["rejection_reason"],
     )

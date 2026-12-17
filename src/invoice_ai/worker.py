@@ -12,6 +12,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from invoice_ai.domain.approval import level_flags
+from invoice_ai.domain.circuit import ApprovalLevels, Company, required_approvals
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.extraction.extractor import Extractor
 from invoice_ai.ocr.loader import LoadedDocument
@@ -48,6 +50,10 @@ class Worker:
     today: Callable[[], date] = local_today
     auto_approve_max: Decimal | None = None
     """Total au-delà duquel une facture n'est jamais approuvée sans humain."""
+    approval_levels: ApprovalLevels = ()
+    """Seuils de montant à plusieurs approbateurs distincts (`5000:2,20000:3`)."""
+    company: Company | None = None
+    """Entreprise destinataire imposée (variables d'environnement) ; sinon celle de la base."""
     retry_delay: float = 10.0
     """Secondes (× tentative) avant qu'un document repris après une panne du modèle repasse."""
     stop: threading.Event = field(default_factory=threading.Event)
@@ -65,7 +71,13 @@ class Worker:
             return loaded[0].document
 
         try:
-            context = self.store.rule_context(document_id, self.today(), self.auto_approve_max)
+            context = self.store.rule_context(
+                document_id,
+                self.today(),
+                self.auto_approve_max,
+                approval_levels=self.approval_levels,
+                company=self.company,
+            )
             result = process_document(
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )
@@ -94,6 +106,9 @@ class Worker:
                     document=result.document,
                     timings=result.timings,
                     model=result.structured or self.model,
+                    extra_flags=level_flags(
+                        required_approvals(result.invoice.total, self.approval_levels)
+                    ),
                 )
         except Exception as exc:  # un bug ne doit pas tuer le travailleur ni bloquer la file
             # Journal : type et pile d'appels seulement ; le message d'une exception peut

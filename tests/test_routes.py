@@ -90,9 +90,15 @@ WRITE_ROLES = {
     ("POST", "/documents/{document_id}/review"): "approver",
     ("POST", "/api/documents/{document_id}/retry"): "reviewer",
     ("POST", "/documents/{document_id}/retry"): "reviewer",
+    ("POST", "/api/documents/{document_id}/reject"): "approver",
+    ("POST", "/documents/{document_id}/reject"): "approver",
+    ("POST", "/api/vendors/import"): "approver",
+    ("POST", "/api/purchase-orders/import"): "approver",
 }
-"""Rôle minimal de chaque route d'écriture (« approver » : seulement pour approuver). Une route
-d'écriture ajoutée sans entrée ici fait échouer le test."""
+"""Rôle minimal de chaque route d'écriture (« approver » : seulement pour approuver, rejeter ou
+importer un fichier de fournisseurs ou de commandes ; refus d'un réviseur vérifié dans
+`tests/test_validation_a5.py`). Une route d'écriture ajoutée sans entrée ici fait échouer le
+test."""
 
 
 def test_write_routes_have_a_declared_role_and_approval_needs_an_approver(

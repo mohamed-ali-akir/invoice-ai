@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="stats">
-  {% for key, label in [("queued","En file"),("processing","En cours"),("approved","Approuvées"),("needs_review","À revoir"),("failed","Échecs")] %}
+  {% for key, label in [("queued","En file"),("processing","En cours"),("approved","Approuvées"),("needs_review","À revoir"),("failed","Échecs"),("rejected","Rejetées")] %}
   <a class="card stat" href="/?status={{ key }}" style="text-decoration:none;color:inherit">
     <span class="badge s-{{ key }}">{{ label }}</span><b>{{ counts.get(key, 0) }}</b>
   </a>
