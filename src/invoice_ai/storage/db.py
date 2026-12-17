@@ -125,6 +125,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     """
     ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS mail_cursors (
+        mailbox TEXT PRIMARY KEY,
+        uidvalidity INTEGER NOT NULL,
+        last_uid INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
 )
 """Migration n (à partir de 1) = `MIGRATIONS[n - 1]` : un script SQL, ou une fonction quand il faut
 la logique du domaine. On n'en modifie jamais une publiée : on en ajoute une. `PRAGMA user_version`
@@ -574,20 +582,26 @@ class Store:
         storage_dir: Path,
         filename: str | None = None,
         uploaded_by: str | None = None,
+        *,
+        requeue_failed: bool = True,
     ) -> tuple[DocumentRow, bool]:
         """Copie le fichier dans `storage_dir` et le met en file. Renvoie (ligne, nouveau ?).
 
         Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité, sauf s'il
         avait échoué (Ollama indisponible…) : le redéposer le remet en file avec de nouvelles
-        tentatives. `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
+        tentatives (`requeue_failed=False` : jamais, pour la réception automatique).
+        `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
         `uploaded_by` : compte qui a déposé le fichier, gardé dans le document et le journal.
+        Le verrou d'écriture est pris avant la recherche : deux arrivées simultanées du même
+        fichier font un seul document.
         """
         name = filename or source.name
         content = source.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
-            if existing and existing["status"] == "failed":
+            if existing and existing["status"] == "failed" and requeue_failed:
                 existing = db.execute(
                     "UPDATE documents SET status = 'queued', attempts = 0, error = NULL,"
                     " updated_at = ? WHERE id = ? RETURNING *",
@@ -611,6 +625,24 @@ class Store:
             self._event(db, document_id, "queued", _by(name, uploaded_by))
             row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
             return _row(row), True
+
+    def mail_cursor(self, mailbox: str) -> tuple[int, int] | None:
+        """(UIDVALIDITY, dernier UID relevé) d'une boîte IMAP, ou None si jamais relevée."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT uidvalidity, last_uid FROM mail_cursors WHERE mailbox = ?", (mailbox,)
+            ).fetchone()
+        return (int(row["uidvalidity"]), int(row["last_uid"])) if row else None
+
+    def set_mail_cursor(self, mailbox: str, uidvalidity: int, last_uid: int) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO mail_cursors (mailbox, uidvalidity, last_uid, updated_at)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT (mailbox) DO UPDATE SET"
+                " uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid,"
+                " updated_at = excluded.updated_at",
+                (mailbox, uidvalidity, last_uid, now()),
+            )
 
     def claim_next(self) -> DocumentRow | None:
         """Réclame le plus ancien document en file dont l'heure de reprise est passée (atomique)."""
