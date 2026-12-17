@@ -84,6 +84,7 @@ def cmd_process(args: argparse.Namespace) -> int:
     import json
 
     from invoice_ai.domain.rules import RuleContext
+    from invoice_ai.extraction import config as model_config
     from invoice_ai.extraction.extractor import LlmExtractor
     from invoice_ai.ocr import load_document
     from invoice_ai.pipeline import process_document
@@ -95,7 +96,14 @@ def cmd_process(args: argparse.Namespace) -> int:
             files += sorted(p for p in item.iterdir() if p.suffix.lower() in DOCUMENT_SUFFIXES)
         else:
             files.append(item)
-    extractor = LlmExtractor()
+    try:
+        client = model_config.model_client(os.environ)
+    except ValueError as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+    if client.data_notice:
+        print(f"attention : {client.data_notice}", file=sys.stderr)
+    extractor = LlmExtractor(client=client)
     seen: set[tuple[str | None, str | None]] = set()
     today = datetime.now().astimezone().date()
     for path in files:
@@ -201,15 +209,15 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
 
     from invoice_ai.api.app import AppConfig, create_app
     from invoice_ai.doctor import describe, startup_report
+    from invoice_ai.extraction import config as model_config
     from invoice_ai.extraction.extractor import LlmExtractor
-    from invoice_ai.extraction.ollama import OllamaClient
     from invoice_ai.ocr.loader import load_document_with_images
     from invoice_ai.retention import RetentionPolicy
     from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
     try:
-        client = OllamaClient()
+        client = model_config.model_client(os.environ)
     except ValueError as exc:
         print(f"refusé : {exc}", file=sys.stderr)
         return 1
@@ -222,11 +230,14 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         )
         return 1
     configure_logging(data / "invoice-ai.log")
+    log = logging.getLogger(__name__)
+    if client.data_notice:
+        log.warning("%s", client.data_notice)
     store = Store(data / "invoice-ai.sqlite3")
     if not client.is_available():
-        logging.getLogger(__name__).warning(
-            "Ollama ne répond pas sur %s : chaque document déposé passera en échec après %s essais",
-            client.base_url,
+        log.warning(
+            "le modèle ne sert pas (%s) : chaque document déposé passera en échec après %s essais",
+            client.status(),
             MAX_ATTEMPTS,
         )
     worker = Worker(
@@ -248,6 +259,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         metrics_token=os.environ.get("INVOICE_AI_METRICS_TOKEN") or None,
         alert_webhook=os.environ.get("INVOICE_AI_ALERT_WEBHOOK") or None,
         retention=RetentionPolicy(work_days=args.work_retention_days),
+        data_notice=client.data_notice,
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")

@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import sqlite3
 import subprocess
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 
+from invoice_ai.extraction.config import MISTRAL_KEY_VAR, extractor_name, missing_key_message
+from invoice_ai.extraction.mistral import API_URL, NOTICE
 from invoice_ai.extraction.ollama import OllamaClient
 from invoice_ai.ocr.settings import TesseractSettings
 
@@ -42,6 +44,8 @@ class Environment:
     run: Callable[..., subprocess.CompletedProcess[str]]
     http_get: Callable[..., httpx.Response]
     disk_usage: Callable[[Path], _Usage]
+    environ: Mapping[str, str] = field(default_factory=dict)
+    """Variables du service (choix de l'extracteur, clé Mistral) : jamais lues d'un fichier."""
 
 
 @dataclass(frozen=True)
@@ -175,13 +179,41 @@ def _clock(env: Environment) -> Check:
     return Check("horloge", True, now.isoformat(timespec="seconds"))
 
 
+def _mistral(env: Environment) -> tuple[Check, ...]:
+    """Mistral choisi : la clé est dans l'environnement fourni, et Mistral l'accepte. La sortie
+    des factures hors du réseau est signalée (avertissement, pas un blocage)."""
+    key = env.environ.get(MISTRAL_KEY_VAR, "").strip()
+    if not key:
+        return (Check("mistral", False, missing_key_message()),)
+    try:
+        response = env.http_get(
+            f"{API_URL}/models", headers={"Authorization": f"Bearer {key}"}, timeout=3
+        )
+    except httpx.HTTPError as exc:
+        check = Check("mistral", False, f"injoignable à {API_URL} ({type(exc).__name__})")
+    else:
+        if response.status_code in (401, 403):
+            check = Check("mistral", False, f"clé refusée par Mistral ({MISTRAL_KEY_VAR})")
+        elif response.status_code != 200:
+            check = Check("mistral", False, f"Mistral répond HTTP {response.status_code}")
+        else:
+            check = Check("mistral", True, f"{API_URL} joignable, clé acceptée")
+    return check, Check("sortie_donnees", False, NOTICE, blocking=False)
+
+
+def _model(env: Environment) -> tuple[Check, ...]:
+    try:
+        name = extractor_name(env.environ)
+    except ValueError as exc:
+        return (Check("extracteur", False, str(exc)),)
+    return _mistral(env) if name == "mistral" else _ollama(env)
+
+
 def run_doctor(env: Environment) -> Report:
-    ollama, model = _ollama(env)
     checks = (
         _tesseract(env),
         _ocr_models(env),
-        ollama,
-        model,
+        *_model(env),
         _rights(env),
         _disk(env),
         _clock(env),
@@ -194,7 +226,10 @@ def startup_report(env: Environment) -> Report:
     démarrer (le modèle se télécharge souvent après le premier lancement) : le service tourne en
     mode dégradé, `/health` répond 503 et dit pourquoi. Tout le reste bloque."""
     checks = tuple(
-        Check(c.name, c.ok, c.detail, blocking=False) if c.name in ("ollama", "modele") else c
+        Check(c.name, c.ok, c.detail, blocking=False)
+        if c.name in ("ollama", "modele")
+        or (c.name == "mistral" and env.environ.get(MISTRAL_KEY_VAR))
+        else c
         for c in run_doctor(env).checks
     )
     return Report(checks)
@@ -210,6 +245,7 @@ def describe(report: Report) -> Sequence[str]:
 
 
 def system_environment(data: Path, **overrides: Any) -> Environment:
+    import os
     import shutil
 
     from invoice_ai.ocr.settings import load_settings
@@ -222,5 +258,5 @@ def system_environment(data: Path, **overrides: Any) -> Environment:
         run=subprocess.run,
         http_get=httpx.get,
         disk_usage=lambda path: shutil.disk_usage(path if path.exists() else path.parent),
-        **overrides,
+        **{"environ": dict(os.environ), **overrides},
     )

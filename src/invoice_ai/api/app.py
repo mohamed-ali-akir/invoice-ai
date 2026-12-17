@@ -112,6 +112,8 @@ class AppConfig:
     """Secondes laissées au document en cours à l'arrêt du service."""
     metrics_token: str | None = None
     """Jeton porteur de `/metrics` ; sans jeton, la route reste fermée (403)."""
+    data_notice: str | None = None
+    """Bandeau sur chaque page quand les factures sortent du réseau du client (Mistral)."""
 
 
 class NotAuthenticated(Exception):
@@ -269,6 +271,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     app.state.store = store
     app.state.secret = secret
+    app.state.data_notice = config.data_notice
 
     def document_or_404(document_id: int) -> DocumentRow:
         row = store.get(document_id)

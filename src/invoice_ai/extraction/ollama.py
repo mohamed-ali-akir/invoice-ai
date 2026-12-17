@@ -9,17 +9,24 @@ from __future__ import annotations
 import ipaddress
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import httpx
+
+from invoice_ai.extraction.port import (
+    ModelError,
+    ModelRateLimited,
+    ModelTimeout,
+    retry_after_seconds,
+)
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:7b"
 
 
-class OllamaError(RuntimeError):
-    pass
+OllamaError = ModelError
+"""Ancien nom de l'erreur passagère d'Ollama : c'est celle du port, commune aux adaptateurs."""
 
 
 def check_url(url: str) -> str:
@@ -53,6 +60,8 @@ class OllamaClient:
     model: str = field(default_factory=lambda: os.environ.get("INVOICE_AI_MODEL", DEFAULT_MODEL))
     timeout: float = 180.0
     num_ctx: int = 8192
+    data_notice: ClassVar[str | None] = None
+    """Ollama tourne chez le client : les factures ne sortent pas de son réseau."""
 
     def __post_init__(self) -> None:
         self.base_url = check_url(self.base_url.rstrip("/"))
@@ -69,8 +78,15 @@ class OllamaClient:
         }
         try:
             response = httpx.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
+        except httpx.TimeoutException as exc:
+            raise ModelTimeout(
+                f"Ollama injoignable sur {self.base_url} : délai de {self.timeout:g} s dépassé"
+            ) from exc
         except httpx.HTTPError as exc:
             raise OllamaError(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
+        if response.status_code == 429:
+            retry_after = retry_after_seconds(response.headers.get("retry-after"))
+            raise ModelRateLimited("Ollama", retry_after)
         if response.status_code != 200:
             # Le corps peut recopier la requête (texte de la facture) : jamais dans le message.
             raise OllamaError(f"Ollama a répondu {response.status_code}")

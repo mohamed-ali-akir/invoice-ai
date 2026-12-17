@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from invoice_ai.domain.document import OcrDocument
 from invoice_ai.domain.models import RawInvoice
 from invoice_ai.extraction.ollama import OllamaClient
+from invoice_ai.extraction.port import ChatClient
 
 SYSTEM_PROMPT = """You extract data from invoices. You receive the text of ONE invoice, read by OCR.
 Return a JSON object that follows the given schema.
@@ -95,7 +96,7 @@ def ollama_schema() -> dict[str, Any]:
 
 @dataclass
 class LlmExtractor:
-    client: OllamaClient = field(default_factory=OllamaClient)
+    client: ChatClient = field(default_factory=OllamaClient)
     max_attempts: int = 2
     context_tokens: int = 8192
     """Fenêtre du modèle (`num_ctx` d'Ollama) : au-delà, Ollama tronquerait le texte sans le dire."""
