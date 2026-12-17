@@ -86,6 +86,61 @@ def test_amounts_and_dates_are_never_taken_for_identifiers(line: str) -> None:
     assert masked_text([line]) == line
 
 
+@pytest.mark.grille("E2", "anonymisation")
+@pytest.mark.parametrize(
+    ("line", "name"),
+    [
+        ("Facturé à : MME MARIE DUPONT", "DUPONT"),
+        ("MONSIEUR JEAN DURAND", "DURAND"),
+        ("M. Jean Pierre Durand", "Durand"),
+        ("Madame Sophie Le Gall", "Gall"),
+        ("Mme. Dupont", "Dupont"),
+        ("Mme Marie-Claire de la Tour", "Tour"),
+        ("Dr Martin Durand", "Durand"),
+        ("Maître Paul Durand", "Durand"),
+    ],
+)
+def test_person_names_after_any_civility_are_masked(line: str, name: str) -> None:
+    assert name not in masked_text([line])
+
+
+@pytest.mark.grille("E2", "anonymisation")
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "+32 2 123 45 67",
+        "+44 20 7946 0958",
+        "+212 6 12 34 56 78",
+        "0033 6 12 34 56 78",
+        "(+33) 6 12 34 56 78",
+        "0 6 12 34 56 78",
+        "01.23.45.67.89",
+    ],
+)
+def test_phone_numbers_are_masked(phone: str) -> None:
+    assert not re.search(r"\d", masked_text([f"Tél. {phone}"]).replace("Tél.", ""))
+
+
+@pytest.mark.grille("E2", "anonymisation")
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Facture n° 0000123456",
+        "Facture n° FA202604120001",
+        "Facture FC2026120001234",
+        "Facture FR20260412001",
+    ],
+)
+def test_invoice_numbers_are_kept(line: str) -> None:
+    assert masked_text([line]) == line
+
+
+@pytest.mark.grille("E2", "anonymisation")
+def test_foreign_vat_numbers_are_masked() -> None:
+    out = masked_text(["USt-IdNr. DE136695976", "BTW NL004495445B01"])
+    assert "136695976" not in out and "004495445" not in out
+
+
 def write_pdf(path: Path) -> None:
     canvas = Canvas(str(path), pagesize=A4)
     canvas.setFont("Helvetica", 11)
@@ -98,7 +153,7 @@ def write_pdf(path: Path) -> None:
 def test_redacted_pdf_has_no_text_layer_and_hides_the_secrets(tmp_path: Path) -> None:
     source = tmp_path / "vraie.pdf"
     write_pdf(source)
-    report = redact(source, tmp_path / "out", ("Boulangerie Martin",))
+    report = redact(source, tmp_path / "out" / "lot-001.pdf", ("Boulangerie Martin",))
 
     pdf = pdfium.PdfDocument(str(report.output))
     assert pdf[0].get_textpage().get_text_range().strip() == ""
@@ -117,8 +172,28 @@ def test_command_writes_one_file_per_invoice(
 ) -> None:
     source = tmp_path / "vraie.pdf"
     write_pdf(source)
-    code = main(["anonymise", str(source), "--out", str(tmp_path / "lot"), "--masquer", "Martin"])
+    other = tmp_path / "facture-dupont-jean.pdf"
+    write_pdf(other)
+    table = tmp_path / "chez-le-client.csv"
+    args = ["anonymise", str(source), str(other), "--out", str(tmp_path / "lot")]
+    code = main([*args, "--masquer", "Martin", "--table", str(table)])
     assert code == 0
-    assert (tmp_path / "lot" / "vraie-anonyme.pdf").exists()
+    assert sorted(p.name for p in (tmp_path / "lot").iterdir()) == ["lot-001.pdf", "lot-002.pdf"]
     printed = capsys.readouterr().out
-    assert "iban" in printed and "FR76" not in printed
+    assert "iban" in printed and "FR76" not in printed and "dupont" not in printed
+    assert "facture-dupont-jean.pdf;lot-002.pdf" in table.read_text(encoding="utf-8")
+
+
+@pytest.mark.grille("E2", "anonymisation")
+def test_command_warns_about_short_terms_and_unreadable_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty = tmp_path / "vide.png"
+    from PIL import Image
+
+    Image.new("RGB", (10, 10), "white").save(empty)
+    args = ["anonymise", str(empty), "--out", str(tmp_path / "lot"), "--masquer", "Li"]
+    code = main([*args, "--table", str(tmp_path / "t.csv")])
+    printed = capsys.readouterr().out
+    assert "« Li »" in printed
+    assert code == 0

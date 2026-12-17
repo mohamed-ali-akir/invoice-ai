@@ -27,7 +27,9 @@ class RedactionReport:
     """Nombre de mots masqués par nature (iban, siret, courriel…), jamais leurs valeurs."""
 
 
-def redact(path: Path, out_dir: Path, terms: Iterable[str] = ()) -> RedactionReport:
+def redact(path: Path, output: Path, terms: Iterable[str] = ()) -> RedactionReport:
+    """Caviarde `path` dans `output`. Le nom de sortie est choisi par l'appelant : le nom du
+    fichier d'origine (« facture-dupont-jean.pdf ») peut lui-même identifier le client."""
     terms = tuple(terms)
     loaded = load_document_with_images(path)
     counts: Counter[str] = Counter()
@@ -48,7 +50,8 @@ def redact(path: Path, out_dir: Path, terms: Iterable[str] = ()) -> RedactionRep
             )
             counts[item.kind] += 1
         images.append(canvas)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    output = out_dir / f"{path.stem}-anonyme.pdf"
+    if not images:
+        raise ValueError(f"{path.name} : aucune page lisible")
+    output.parent.mkdir(parents=True, exist_ok=True)
     images[0].save(output, save_all=True, append_images=images[1:], resolution=200.0)
     return RedactionReport(path.name, output, len(images), dict(sorted(counts.items())))

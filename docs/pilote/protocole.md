@@ -15,8 +15,9 @@ décider de la suite (vente, correctifs, arrêt).
      --masquer "Nom du client" --masquer "Adresse du client"
    ```
 
-   Relisez chaque PDF produit : un nom de personne sans civilité, et non donné en `--masquer`,
-   reste visible. Seul le dossier `lot-anonyme` sort de chez le client.
+   Les fichiers sortent numérotés (`lot-001.pdf`…) ; la table `lot-anonyme-correspondance.csv`
+   (origine → lot) reste chez le client. Relisez chaque PDF produit : un nom de personne sans
+   civilité, et non donné en `--masquer`, reste visible. Seul le dossier `lot-anonyme` sort de chez le client.
 3. **Annotation.** Pour chaque facture du lot, le comptable note les valeurs justes : n°, dates,
    fournisseur, HT, TVA par taux, TTC, acompte, net à payer, IBAN masqué ou non. Ces valeurs
    forment la vérité terrain.
