@@ -140,8 +140,7 @@ def seed_approved(store: Store, files: Path, vendor: Party, n: int = 1) -> None:
     )
 
 
-@pytest.fixture
-def env(tmp_path: Path) -> Env:
+def make_env(tmp_path: Path) -> Env:
     data = tmp_path / "app"
     store = Store(data / "invoice-ai.sqlite3")
     worker = Worker(
@@ -168,6 +167,11 @@ def env(tmp_path: Path) -> Env:
     client = TestClient(create_app(config))
     login(client, "alice")
     return Env(store, worker, client, data)
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    return make_env(tmp_path)
 
 
 def test_the_known_vendor_sample_is_approved_without_any_setting(env: Env) -> None:

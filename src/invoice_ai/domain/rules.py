@@ -23,8 +23,8 @@ from invoice_ai.domain.circuit import (
     ApprovalLevels,
     Company,
     PurchaseOrder,
+    customer_name_differs,
     name_key,
-    names_agree,
     sirens,
 )
 from invoice_ai.domain.circuit import compact as compact_id
@@ -1150,7 +1150,7 @@ def addressed_to_company(inv: Invoice, ctx: RuleContext) -> list[Issue]:
                     "pas à votre entreprise",
                 )
             )
-    elif customer.name and company.name and not names_agree(customer.name, company.name):
+    elif customer_name_differs(customer.name, company.name):
         issues.append(
             _issue(
                 "customer_name_mismatch",

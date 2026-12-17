@@ -34,7 +34,8 @@ from invoice_ai.domain.circuit import (
     PurchaseOrder,
     VendorRow,
     name_key,
-    names_agree,
+    order_in_reference,
+    same_vendor_name,
     sirens,
 )
 from invoice_ai.domain.circuit import compact as compact_id
@@ -441,8 +442,9 @@ MAX_ATTEMPTS = 3
 
 
 def has_control(text: str) -> bool:
-    """Caractère de contrôle (NUL, échappement…) : interdit dans un texte gardé au journal."""
-    return any(unicodedata.category(ch) == "Cc" for ch in text)
+    """Caractère de contrôle (NUL, échappement…) hors saut de ligne et tabulation : interdit
+    dans un texte gardé au journal."""
+    return any(unicodedata.category(ch) == "Cc" and ch not in "\n\r\t" for ch in text)
 
 
 def now() -> str:
@@ -889,7 +891,7 @@ class Store:
             ).fetchall()
         for row in rows:
             by_id = row["siren"] in ids or bool(vat and row["vat_id"] == vat)
-            by_name = names_agree(row["name"], vendor.name)
+            by_name = same_vendor_name(row["name"], vendor.name)
             if by_id and row["name"] is not None:
                 same = vendor.name is None or by_name
             elif by_id:
@@ -915,13 +917,13 @@ class Store:
         name = invoice.vendor.name
         if name is None:
             return False
-        if any(r["id"] != vendor_id and names_agree(r["name"], name) for r in rows):
+        if any(r["id"] != vendor_id and same_vendor_name(r["name"], name) for r in rows):
             return True
         ids = sirens(invoice.vendor.siren, invoice.vendor.siret, invoice.vendor.vat_id)
         for row in self._approved_invoices(document_id):
             other = Invoice.model_validate_json(row["invoice_json"]).vendor
             known = sirens(other.siren, other.siret, other.vat_id)
-            if names_agree(other.name, name) and known and not known & ids:
+            if same_vendor_name(other.name, name) and known and not known & ids:
                 return True
         return False
 
@@ -1164,7 +1166,8 @@ class Store:
 
     def purchase_order(self, number: str) -> PurchaseOrder | None:
         """Bon de commande de ce numéro ; à défaut, le plus long numéro connu (4 caractères au
-        moins) contenu dans la référence (« PO BC-002 », « BC-002 / lot 2 »)."""
+        moins) écrit tel quel dans la référence, délimité (« PO BC-002 », « BC-002 / lot 2 »,
+        mais pas « BC-0025 »)."""
         key = match_key(number)
         if key is None:
             return None
@@ -1172,12 +1175,17 @@ class Store:
             row = db.execute(
                 "SELECT number, amount FROM purchase_orders WHERE number_key = ?", (key,)
             ).fetchone()
-            if row is None:
-                row = db.execute(
+            candidates = (
+                []
+                if row is not None
+                else db.execute(
                     "SELECT number, amount FROM purchase_orders WHERE length(number_key) >= ?"
-                    " AND instr(?, number_key) > 0 ORDER BY length(number_key) DESC LIMIT 1",
+                    " AND instr(?, number_key) > 0 ORDER BY length(number_key) DESC",
                     (MIN_ORDER_KEY, key),
-                ).fetchone()
+                ).fetchall()
+            )
+        if row is None:
+            row = next((c for c in candidates if order_in_reference(c["number"], number)), None)
         return PurchaseOrder(row["number"], Decimal(row["amount"])) if row else None
 
     # --- Résultats -----------------------------------------------------------------------

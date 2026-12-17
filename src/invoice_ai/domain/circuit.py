@@ -77,14 +77,21 @@ def parse_iban(text: str) -> str:
 
 
 AMOUNT = re.compile(r"-?\d+([.,]\d+)?")
-THOUSANDS_DOT = re.compile(r"-?\d{1,3}(\.\d{3})+,\d+")
-THOUSANDS_COMMA = re.compile(r"-?\d{1,3}(,\d{3})+\.\d+")
+AMBIGUOUS = re.compile(r"-?\d{1,3}[.,]\d{3}")
+THOUSANDS_DOT = re.compile(r"-?\d{1,3}(\.\d{3})+(,\d+)?")
+THOUSANDS_COMMA = re.compile(r"-?\d{1,3}(,\d{3})+(\.\d+)?")
+CURRENCY = re.compile(r"^(€|eur)\s*|\s*(€|eur)$", re.IGNORECASE)
 
 
 def parse_amount(text: str) -> Decimal:
     """Montant écrit à la française ou à l'anglaise (`1 200,50`, `1.200,50`, `1,200.50`,
-    `1200.50`), fini, borné. Rien d'autre : ni exposant, ni `_`, ni signe `+`, ni `-0`."""
-    cleaned = re.sub(r"[\s\u00a0\u202f'’]", "", _ascii(text, "montant"))
+    `1.234.567`, `12,00 €`, `12 EUR`), fini, borné. Un seul séparateur suivi d'exactement trois
+    chiffres (`1.200`, `1,200`) est refusé comme ambigu (milliers ou décimales ?). Rien
+    d'autre : ni exposant, ni `_`, ni signe `+`, ni `-0`, ni autre devise."""
+    cleaned = re.sub(r"[\s'’]", "", CURRENCY.sub("", text.strip()))
+    _ascii(cleaned, "montant")
+    if AMBIGUOUS.fullmatch(cleaned):
+        raise ValueError(f"montant « {text[:40]} » : ambigu, écrire 1200,00 ou 1.20")
     if THOUSANDS_DOT.fullmatch(cleaned):
         cleaned = cleaned.replace(".", "")
     elif THOUSANDS_COMMA.fullmatch(cleaned):
@@ -134,11 +141,29 @@ def name_words(text: str | None) -> frozenset[str]:
     return frozenset(w for w in words if w not in NOISE_WORDS)
 
 
-def names_agree(a: str | None, b: str | None) -> bool:
-    """Deux noms désignent la même entreprise quand les mots significatifs de l'un sont tous
-    dans l'autre (« Ets Martin » et « Martin SAS », « Dupont & Fils » et « Dupont et Fils »)."""
+def same_vendor_name(a: str | None, b: str | None) -> bool:
+    """Identité d'un fournisseur (classement d'un IBAN) : mêmes mots significatifs, ni plus ni
+    moins (« Ets Martin » et « Martin SAS », mais pas « Martin » et « Martin Informatique »).
+    Un nom sans mot latin ne prouve rien."""
+    wa = name_words(a)
+    return bool(wa) and wa == name_words(b)
+
+
+def customer_name_differs(a: str | None, b: str | None) -> bool:
+    """Nom du client autre que celui de l'entreprise : tolérant, les mots de l'un peuvent
+    n'être qu'une partie de ceux de l'autre. Sans mot latin d'un côté, on ne conclut pas."""
     wa, wb = name_words(a), name_words(b)
-    return bool(wa) and bool(wb) and (wa <= wb or wb <= wa)
+    return bool(wa) and bool(wb) and not (wa <= wb or wb <= wa)
+
+
+def order_in_reference(order: str, reference: str) -> bool:
+    """Le n° de commande figure dans la référence, délimité par un caractère non
+    alphanumérique, le début ou la fin (« PO BC-002 » oui, « BC-0025 » non)."""
+    chunks = re.findall(r"[0-9a-z]+", order.casefold())
+    if not chunks:
+        return False
+    pattern = r"[^0-9a-z]*".join(re.escape(chunk) for chunk in chunks)
+    return re.search(rf"(?<![0-9a-z]){pattern}(?![0-9a-z])", reference.casefold()) is not None
 
 
 # --- Entreprise destinataire ------------------------------------------------------------------
