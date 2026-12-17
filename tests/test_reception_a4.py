@@ -694,3 +694,39 @@ def test_forwarded_mail_attachment_is_taken(tmp_path: Path) -> None:
         fake.add(outer.as_bytes())
         assert poller(store, tmp_path, settings(fake)).poll_once() == 1
     assert [row.filename for row in store.documents()] == ["origine.pdf"]
+
+
+@pytest.mark.grille("A4", "secret_imap_absent")
+def test_startup_subprocesses_never_see_the_imap_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    import invoice_ai.doctor as doctor_module
+    from tests.test_startup import serve_with
+
+    seen: list[str | None] = []
+    real_report = doctor_module.startup_report
+
+    def spy(*args: object, **kwargs: object) -> object:
+        seen.append(os.environ.get("INVOICE_AI_IMAP_PASSWORD"))
+        return real_report(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(doctor_module, "startup_report", spy)
+    monkeypatch.setenv("INVOICE_AI_IMAP_HOST", "imap.pme.test")
+    monkeypatch.setenv("INVOICE_AI_IMAP_USER", USER)
+    monkeypatch.setenv("INVOICE_AI_IMAP_PASSWORD", PASSWORD)
+    code, _ = serve_with(monkeypatch, tmp_path / "s")
+    assert code == 0
+    assert seen == [None], "Tesseract (startup_report) hériterait du mot de passe"
+
+
+@pytest.mark.grille("A4", "pieces_jointes_types")
+def test_pdf_without_extension_sent_as_octet_stream_is_taken(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    message = mail((PDF, "application/octet-stream", "facture", "attachment"))
+    with FakeImap(USER, PASSWORD) as fake:
+        fake.add(message)
+        assert poller(store, tmp_path, settings(fake)).poll_once() == 1
+    [row] = store.documents()
+    assert Path(row.path).suffix == ".pdf"
