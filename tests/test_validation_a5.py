@@ -18,8 +18,10 @@ from stdnum.fr import siren as fr_siren
 
 from invoice_ai.api.app import AppConfig, create_app
 from invoice_ai.cli import build_parser, main
+from invoice_ai.domain.circuit import Company
 from invoice_ai.domain.document import OcrDocument, OcrPage
 from invoice_ai.domain.models import Invoice, Party, RawInvoice
+from invoice_ai.domain.rules import RuleContext, validate
 from invoice_ai.ocr.loader import load_document_with_images
 from invoice_ai.storage.db import MIGRATIONS, SCHEMA, DocumentLocked, Store
 from invoice_ai.worker import Worker
@@ -442,7 +444,7 @@ def test_vendor_table_identifies_vendors_by_siren_or_vat(env: Env) -> None:
 
     refused = {
         "ni SIREN ni TVA": f"nom;siren;tva;iban\nSans Id;;;{IBAN_F}\n",
-        "deux fournisseurs": f"nom;siren;tva;iban\nMélange;{DUPONT};FR40303265045;\n",
+        "TVA française d'un autre SIREN (Blanchet)": f"nom;siren;tva;iban\nMélange;{DUPONT};FR40303265045;\n",
         "TVA d'un autre SIREN": f"nom;siren;tva;iban\nX;{DUPONT};{fr_vat(COMPANY)};\n",
     }
     for label, bad in refused.items():
@@ -582,3 +584,164 @@ def test_amount_issue_messages_do_not_leak_the_whole_csv(env: Env) -> None:
     assert response.status_code == 422
     assert len(response.json()["detail"]) < 2000
     assert re.search(r"ligne 2\b", response.json()["detail"])
+
+
+# --- Relecture du diff A5 ----------------------------------------------------------------------
+
+
+def rule_codes(store: Store, invoice: Invoice) -> set[str]:
+    """Contrôles d'une facture reçue après tous les imports (numéro de document élevé)."""
+    return {i.code for i in validate(invoice, store.rule_context(10**6, REF))}
+
+
+SA, SB = siren("51234567"), siren("61234567")
+IA, IB = fr_iban("10004000031234567890143"), fr_iban("20004000031234567890143")
+
+
+def test_an_identifier_alone_does_not_lend_the_iban_of_a_nameless_vendor(env: Env) -> None:
+    content = f"nom;siren;tva;iban\nAcme;{SA};;{IA}\n;{SB};;{IB}\n"
+    assert import_vendors(env.client, content).status_code == 200
+    bank_errors = {"iban_changed", "iban_of_other_vendor", "iban_like_other_vendor"}
+    # Facture au nom d'Acme, au SIREN du fournisseur sans nom, et à son IBAN.
+    borrowed = Invoice(vendor=Party(name="Acme", siren=SB, iban=IB), total=Decimal("10.00"))
+    assert bank_errors & rule_codes(env.store, borrowed)
+    # SIREN d'Acme, autre nom, IBAN nouveau : ce n'est pas un simple premier IBAN.
+    renamed = Invoice(
+        vendor=Party(name="Etablissements Durand", siren=SA, iban=fr_iban("3" * 23)),
+        total=Decimal("10.00"),
+    )
+    assert bank_errors & rule_codes(env.store, renamed)
+    # Cas légitimes : même fournisseur, nom écrit autrement ; fournisseur sans nom importé.
+    same = Invoice(vendor=Party(name="ACME SAS", siren=SA, iban=IA), total=Decimal("10.00"))
+    assert not ({"new_vendor_iban"} | bank_errors) & rule_codes(env.store, same)
+    nameless = Invoice(vendor=Party(name="Bernard", siren=SB, iban=IB), total=Decimal("10.00"))
+    assert not ({"new_vendor_iban"} | bank_errors) & rule_codes(env.store, nameless)
+
+
+@pytest.mark.parametrize(
+    ("printed", "company"),
+    [
+        ("Boulangerie Durand SARL", "SARL Boulangerie Durand"),
+        ("Dupont & Fils", "Dupont et Fils"),
+        ("Ets Martin", "Martin SAS"),
+        ("Établissements Martin", "Ets Martin"),
+        ("Société Générale du Bâtiment", "Societe Generale du Batiment"),
+    ],
+)
+def test_same_company_written_differently_is_not_a_customer_mismatch(
+    printed: str, company: str
+) -> None:
+    context = RuleContext(today=REF, company=Company(siren=COMPANY, name=company))
+    invoice = Invoice(customer=Party(name=printed), total=Decimal("10.00"))
+    assert "customer_name_mismatch" not in {i.code for i in validate(invoice, context)}
+
+
+def test_another_company_name_is_still_a_customer_mismatch() -> None:
+    context = RuleContext(today=REF, company=Company(siren=COMPANY, name="Boulangerie Durand"))
+    invoice = Invoice(customer=Party(name="Garage Lefèvre"), total=Decimal("10.00"))
+    assert "customer_name_mismatch" in {i.code for i in validate(invoice, context)}
+
+
+def test_an_oversized_csv_field_is_refused_not_a_server_error(env: Env) -> None:
+    field = "1" * 200_000
+    vendors = import_vendors(env.client, f"nom;siren;tva;iban\nX;{field};;\n")
+    assert vendors.status_code == 422, vendors.text
+    orders = import_orders(env.client, f"numero;montant_ttc\n{field};10\n")
+    assert orders.status_code == 422, orders.text
+
+
+def test_a_vendor_file_refused_by_the_database_imports_nothing(env: Env) -> None:
+    # Chaque ligne est valide seule ; la seconde contredit la première une fois en base.
+    same_siren = f"nom;siren;tva;iban\nX;{SA};BE0123456749;{IA}\nX;{SA};BE0234567873;\n"
+    response = import_vendors(env.client, same_siren)
+    assert response.status_code == 422 and "ligne 3" in response.json()["detail"]
+    assert env.client.get("/api/vendors").json() == []
+    two_vendors = f"nom;siren;tva;iban\nA;{SA};BE0123456749;{IA}\nB;{SB};;\nC;{SB};BE0123456749;\n"
+    response = import_vendors(env.client, two_vendors)
+    assert response.status_code == 422 and "ligne 4" in response.json()["detail"]
+    assert env.client.get("/api/vendors").json() == []
+
+
+def test_purchase_orders_accept_credit_notes_partial_invoices_and_longer_references(
+    env: Env,
+) -> None:
+    content = "numero;montant_ttc\nBC-002;500\nBC-003;1200\n"
+    assert import_orders(env.client, content).status_code == 200
+
+    def codes(reference: str, total: str) -> set[str]:
+        invoice = Invoice(purchase_order=reference, total=Decimal(total))
+        return rule_codes(env.store, invoice) & {"po_unknown", "po_amount_mismatch", "po_partial"}
+
+    assert codes("BC-002", "-500") == set()
+    assert codes("BC-003", "600") == {"po_partial"}
+    assert codes("BC-003", "1300") == {"po_amount_mismatch"}
+    assert codes("PO BC-002", "500") == set()
+    assert codes("BC-002 / lot 2", "500") == set()
+    assert codes("BC-9", "500") == {"po_unknown"}
+
+
+@pytest.mark.parametrize("amount", ["1_000", "1e5", "1E-100000", "-0", "-0,00", "1,2,3", "+5"])
+def test_odd_amounts_are_refused_in_purchase_orders(env: Env, amount: str) -> None:
+    response = import_orders(env.client, f"numero;montant_ttc\nBC-1;{amount}\n")
+    assert response.status_code == 422, amount
+
+
+@pytest.mark.parametrize(
+    ("amount", "value"),
+    [("1 200,50", "1200.50"), ("1.200,50", "1200.50"), ("1,200.50", "1200.50"), ("-12.5", "-12.5")],
+)
+def test_usual_amounts_are_read_in_purchase_orders(env: Env, amount: str, value: str) -> None:
+    response = import_orders(env.client, f'numero;montant_ttc\nBC-1;"{amount}"\n')
+    assert response.status_code == 200, response.text
+    order = env.store.purchase_order("BC-1")
+    assert order is not None and order.amount == Decimal(value)
+
+
+def test_csv_errors_cite_the_physical_line(env: Env) -> None:
+    content = 'numero;montant_ttc\n"BC\n1";100\nBC-2;abc\n'
+    response = import_orders(env.client, content)
+    assert response.status_code == 422
+    assert "ligne 4" in response.json()["detail"], response.json()["detail"]
+
+
+@pytest.mark.parametrize("reason", ["motif\x00caché", "bip\x07", "a\x1bb"])
+def test_rejection_reason_with_control_characters_is_refused(env: Env, reason: str) -> None:
+    doc = env.upload(NEW_VENDOR.but(number="C-1", iban=IBAN_F))
+    response = env.client.post(f"/api/documents/{doc['id']}/reject", json={"reason": reason})
+    assert response.status_code == 422
+    assert env.doc(doc["id"])["status"] == "needs_review"
+
+
+@pytest.mark.parametrize("version", [8, 9])
+def test_databases_of_versions_8_and_9_migrate_without_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    import invoice_ai.storage.db as db_module
+
+    path = tmp_path / "old.sqlite3"
+    with monkeypatch.context() as patch:
+        patch.setattr(db_module, "MIGRATIONS", MIGRATIONS[:version])
+        assert Store(path).schema_version == version
+    db = sqlite3.connect(path)
+    db.execute(
+        "INSERT INTO documents (filename, path, sha256, status, created_at, updated_at, version)"
+        " VALUES ('a.pdf', 'x', 'h', 'needs_review', 't', 't', 3)"
+    )
+    if version >= 9:
+        db.execute("INSERT INTO mail_cursors VALUES ('INBOX', 7, 42, 't')")
+    db.commit()
+    db.close()
+    store = Store(path)
+    assert store.schema_version == len(MIGRATIONS)
+    row = store.get(1)
+    assert row is not None and (row.filename, row.status, row.version) == (
+        "a.pdf",
+        "needs_review",
+        3,
+    )
+    with store.connect() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        cursors = conn.execute("SELECT mailbox, last_uid FROM mail_cursors").fetchall()
+    assert [tuple(c) for c in cursors] == ([("INBOX", 42)] if version >= 9 else [])
+    store.reject(1, "alice", "hors périmètre")
+    assert store.verify_audit_log().ok

@@ -209,6 +209,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def _serve(args: argparse.Namespace, data: Path) -> int:
     import uvicorn
 
+    from invoice_ai import reception
     from invoice_ai.api.app import AppConfig, create_app
     from invoice_ai.doctor import describe, startup_report
     from invoice_ai.extraction import config as model_config
@@ -241,6 +242,15 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
     if client.data_notice:
         log.warning("%s", client.data_notice)
     store = Store(data / "invoice-ai.sqlite3")
+    try:
+        receivers = reception.receivers(os.environ, store, data / "files")
+    except (ValueError, OSError) as exc:
+        print(f"refusé : réception automatique, {exc}", file=sys.stderr)
+        return 1
+    # Lu une fois : les sous-processus (Tesseract) n'héritent pas du mot de passe IMAP.
+    os.environ.pop("INVOICE_AI_IMAP_PASSWORD", None)
+    for receiver in receivers:
+        log.info("réception automatique : %s activée", receiver.label)
     if not client.is_available():
         log.warning(
             "le modèle ne sert pas (%s) : chaque document déposé passera en échec après %s essais",
@@ -269,6 +279,7 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         alert_webhook=os.environ.get("INVOICE_AI_ALERT_WEBHOOK") or None,
         retention=RetentionPolicy(work_days=args.work_retention_days),
         data_notice=client.data_notice,
+        receivers=tuple(receivers),
     )
     if store.user_count() == 0:
         print(f"aucun compte : invoice-ai user add NOM --role approver --data {data}")

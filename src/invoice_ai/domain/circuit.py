@@ -14,7 +14,8 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from typing import Any
 
 from stdnum import iban as std_iban
 from stdnum import vatin
@@ -75,15 +76,26 @@ def parse_iban(text: str) -> str:
     return value
 
 
+AMOUNT = re.compile(r"-?\d+([.,]\d+)?")
+THOUSANDS_DOT = re.compile(r"-?\d{1,3}(\.\d{3})+,\d+")
+THOUSANDS_COMMA = re.compile(r"-?\d{1,3}(,\d{3})+\.\d+")
+
+
 def parse_amount(text: str) -> Decimal:
-    """Montant écrit à la française ou à l'anglaise (`1 200,50`, `1200.50`), fini, borné."""
-    cleaned = re.sub(r"[\s  ]", "", _ascii(text, "montant")).replace(",", ".")
-    try:
-        value = Decimal(cleaned)
-    except InvalidOperation as exc:
-        raise ValueError(f"montant « {text[:40]} » : nombre attendu (1200,50)") from exc
-    if not value.is_finite() or (value and value.adjusted() >= MAX_DIGITS):
-        raise ValueError(f"montant « {text[:40]} » : nombre fini de 12 chiffres au plus attendu")
+    """Montant écrit à la française ou à l'anglaise (`1 200,50`, `1.200,50`, `1,200.50`,
+    `1200.50`), fini, borné. Rien d'autre : ni exposant, ni `_`, ni signe `+`, ni `-0`."""
+    cleaned = re.sub(r"[\s\u00a0\u202f'’]", "", _ascii(text, "montant"))
+    if THOUSANDS_DOT.fullmatch(cleaned):
+        cleaned = cleaned.replace(".", "")
+    elif THOUSANDS_COMMA.fullmatch(cleaned):
+        cleaned = cleaned.replace(",", "")
+    if not AMOUNT.fullmatch(cleaned):
+        raise ValueError(f"montant « {text[:40]} » : nombre attendu (1200,50)")
+    value = Decimal(cleaned.replace(",", "."))
+    if value.adjusted() >= MAX_DIGITS:
+        raise ValueError(f"montant « {text[:40]} » : 12 chiffres au plus avant la virgule")
+    if cleaned.startswith("-") and not value:
+        raise ValueError(f"montant « {text[:40]} » : zéro négatif")
     return value
 
 
@@ -105,11 +117,28 @@ def name_key(text: str | None) -> str | None:
     return key or None
 
 
+NOISE_WORDS = frozenset(
+    {
+        "sa", "sas", "sasu", "sarl", "eurl", "sci", "snc", "scop", "scp", "selarl", "gie",
+        "ste", "societe", "ets", "etablissement", "etablissements", "et", "and", "cie",
+        "de", "du", "des", "la", "le", "les", "l", "d",
+    }
+)  # fmt: skip
+"""Mots qui ne distinguent pas une entreprise : formes juridiques, « Ets », articles, « et »."""
+
+
+def name_words(text: str | None) -> frozenset[str]:
+    """Mots significatifs d'un nom : sans accents, casse, ponctuation ni mots de `NOISE_WORDS`."""
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    words = re.findall(r"[a-z0-9]+", plain.casefold())
+    return frozenset(w for w in words if w not in NOISE_WORDS)
+
+
 def names_agree(a: str | None, b: str | None) -> bool:
-    """Deux noms désignent la même entreprise quand l'un contient l'autre (« Acme » et
-    « ACME SAS »)."""
-    ka, kb = name_key(a), name_key(b)
-    return ka is not None and kb is not None and (ka in kb or kb in ka)
+    """Deux noms désignent la même entreprise quand les mots significatifs de l'un sont tous
+    dans l'autre (« Ets Martin » et « Martin SAS », « Dupont & Fils » et « Dupont et Fils »)."""
+    wa, wb = name_words(a), name_words(b)
+    return bool(wa) and bool(wb) and (wa <= wb or wb <= wa)
 
 
 # --- Entreprise destinataire ------------------------------------------------------------------
@@ -203,6 +232,15 @@ def _rows(
         raise ImportRejected(["fichier vide : une ligne d'en-tête est attendue"])
     delimiter = max(";,\t", key=lines[0].count)
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    try:
+        return _read_rows(reader, required, known, one_of)
+    except csv.Error as exc:
+        raise ImportRejected([f"ligne {reader.line_num} : CSV illisible ({exc})"]) from exc
+
+
+def _read_rows(
+    reader: Any, required: Iterable[str], known: Iterable[str], one_of: Iterable[str]
+) -> list[tuple[int, dict[str, str]]]:
     names = [_column(h) for h in next(reader)]
     missing = [c for c in required if c not in names]
     options = list(one_of)
@@ -213,7 +251,8 @@ def _rows(
     wanted = set(known)
     rows: list[tuple[int, dict[str, str]]] = []
     errors: list[str] = []
-    for number, cells in enumerate(reader, start=2):
+    for cells in reader:
+        number = reader.line_num
         if not any(c.strip() for c in cells):
             continue
         if len(cells) != len(names):

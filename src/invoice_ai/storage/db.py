@@ -12,6 +12,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -135,6 +136,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     lambda db: _create_exports(db),
     """
     ALTER TABLE documents ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mail_cursors (
+        mailbox TEXT PRIMARY KEY,
+        uidvalidity INTEGER NOT NULL,
+        last_uid INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     """,
     lambda db: _validation_circuit(db),
 )
@@ -271,7 +280,7 @@ DOCUMENT_COLUMNS = [
 
 
 def _validation_circuit(db: sqlite3.Connection) -> None:
-    """Migration 9 (A5) : statut `rejected` avec son motif, table des fournisseurs et de leurs
+    """Migration 10 (A5) : statut `rejected` avec son motif, table des fournisseurs et de leurs
     IBAN importés, bons de commande importés.
 
     SQLite ne modifie pas une contrainte CHECK : la table `documents` est recréée et recopiée
@@ -431,6 +440,11 @@ MAX_ATTEMPTS = 3
 """Un document qui a fait tomber le processus 3 fois n'est plus remis en file."""
 
 
+def has_control(text: str) -> bool:
+    """Caractère de contrôle (NUL, échappement…) : interdit dans un texte gardé au journal."""
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -465,6 +479,8 @@ LOCKED_STATUSES = frozenset({"approved", "rejected"})
 
 MAX_REASON = 1000
 """Caractères d'un motif de rejet."""
+MIN_ORDER_KEY = 4
+"""Longueur minimale d'un n° de commande cherché dans une référence plus longue."""
 
 
 @dataclass(frozen=True)
@@ -667,20 +683,26 @@ class Store:
         storage_dir: Path,
         filename: str | None = None,
         uploaded_by: str | None = None,
+        *,
+        requeue_failed: bool = True,
     ) -> tuple[DocumentRow, bool]:
         """Copie le fichier dans `storage_dir` et le met en file. Renvoie (ligne, nouveau ?).
 
         Le même fichier (même empreinte SHA-256) déposé deux fois n'est pas retraité, sauf s'il
         avait échoué (Ollama indisponible…) : le redéposer le remet en file avec de nouvelles
-        tentatives. `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
+        tentatives (`requeue_failed=False` : jamais, pour la réception automatique).
+        `filename` : nom affiché (celui du dépôt), par défaut le nom du fichier source.
         `uploaded_by` : compte qui a déposé le fichier, gardé dans le document et le journal.
+        Le verrou d'écriture est pris avant la recherche : deux arrivées simultanées du même
+        fichier font un seul document.
         """
         name = filename or source.name
         content = source.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
-            if existing and existing["status"] == "failed":
+            if existing and existing["status"] == "failed" and requeue_failed:
                 existing = db.execute(
                     "UPDATE documents SET status = 'queued', attempts = 0, error = NULL,"
                     " updated_at = ? WHERE id = ? RETURNING *",
@@ -704,6 +726,24 @@ class Store:
             self._event(db, document_id, "queued", _by(name, uploaded_by))
             row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
             return _row(row), True
+
+    def mail_cursor(self, mailbox: str) -> tuple[int, int] | None:
+        """(UIDVALIDITY, dernier UID relevé) d'une boîte IMAP, ou None si jamais relevée."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT uidvalidity, last_uid FROM mail_cursors WHERE mailbox = ?", (mailbox,)
+            ).fetchone()
+        return (int(row["uidvalidity"]), int(row["last_uid"])) if row else None
+
+    def set_mail_cursor(self, mailbox: str, uidvalidity: int, last_uid: int) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO mail_cursors (mailbox, uidvalidity, last_uid, updated_at)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT (mailbox) DO UPDATE SET"
+                " uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid,"
+                " updated_at = excluded.updated_at",
+                (mailbox, uidvalidity, last_uid, now()),
+            )
 
     def claim_next(self) -> DocumentRow | None:
         """Réclame le plus ancien document en file dont l'heure de reprise est passée (atomique)."""
@@ -819,39 +859,71 @@ class Store:
                 by_name.add(other.vendor.iban)
             if vat_key is not None and match_key(other.vendor.vat_id) == vat_key:
                 by_vat.add(other.vendor.iban)
-        own, _ = self._registered_ibans(document_id, invoice)
-        return frozenset((by_name or by_vat) | own) or None
+        own, _, conflict = self._registered_ibans(document_id, invoice)
+        return frozenset((by_name or by_vat) | own | conflict) or None
 
-    def _registered_ibans(self, document_id: int, invoice: Invoice) -> tuple[set[str], set[str]]:
-        """IBAN importés (O15) : (ceux du fournisseur de la facture, ceux des autres).
+    def _registered_ibans(
+        self, document_id: int, invoice: Invoice
+    ) -> tuple[set[str], set[str], set[str]]:
+        """IBAN importés (O15) : (ceux du fournisseur de la facture, ceux des autres
+        fournisseurs, ceux d'un fournisseur au même identifiant mais à un autre nom).
 
-        Le fournisseur se reconnaît à son SIREN ou à son n° de TVA, à condition que les noms
-        s'accordent (une facture au nom d'un fournisseur connu ne lui emprunte pas les IBAN
-        d'un autre) ; à défaut d'identifiant sur la facture, à son nom. Un IBAN importé ne
+        Le fournisseur se reconnaît à son SIREN ou à son n° de TVA, à condition que le nom de
+        la facture soit le sien ; un fournisseur importé sans nom ne se reconnaît que si le nom
+        de la facture n'est pas celui d'un autre fournisseur connu. À défaut d'identifiant sur
+        la facture, il se reconnaît à son nom. Un même identifiant sous un autre nom est un
+        conflit : ses IBAN comptent comme connus (un IBAN nouveau devient `iban_changed`) et
+        comme ceux d'un autre (les reprendre donne `iban_of_other_vendor`). Un IBAN importé ne
         vaut que pour les documents reçus après l'import : un import ne blanchit pas l'IBAN
-        d'une facture déjà reçue. Un fournisseur qui ne partage avec la facture ni identifiant
-        ni nom est un « autre » fournisseur."""
+        d'une facture déjà reçue."""
         vendor = invoice.vendor
         ids = sirens(vendor.siren, vendor.siret, vendor.vat_id)
         vat = compact_id(vendor.vat_id)
-        key = name_key(vendor.name)
         own: set[str] = set()
         others: set[str] = set()
+        conflict: set[str] = set()
         with self.connect() as db:
             rows = db.execute(
-                "SELECT v.name, v.name_key, v.siren, v.vat_id, i.iban, i.after_document"
-                " FROM vendor_ibans i JOIN vendors v ON v.id = i.vendor_id"
+                "SELECT v.id, v.name, v.siren, v.vat_id, i.iban, i.after_document"
+                " FROM vendors v LEFT JOIN vendor_ibans i ON i.vendor_id = v.id"
             ).fetchall()
         for row in rows:
             by_id = row["siren"] in ids or bool(vat and row["vat_id"] == vat)
-            by_name = key is not None and row["name_key"] == key
-            names_ok = row["name"] is None or key is None or names_agree(row["name"], vendor.name)
-            if (by_id and names_ok) or (by_name and not ids and not vat):
+            by_name = names_agree(row["name"], vendor.name)
+            if by_id and row["name"] is not None:
+                same = vendor.name is None or by_name
+            elif by_id:
+                same = not self._name_taken(document_id, invoice, row["id"], rows)
+            else:
+                same = by_name and not ids and not vat
+            if row["iban"] is None:
+                continue
+            if same:
                 if document_id > row["after_document"]:
                     own.add(row["iban"])
-            elif not by_id and not by_name:
+            elif by_id:
+                conflict.add(row["iban"])
+            elif not by_name:
                 others.add(row["iban"])
-        return own, others
+        return own, others, conflict
+
+    def _name_taken(
+        self, document_id: int, invoice: Invoice, vendor_id: int, rows: list[sqlite3.Row]
+    ) -> bool:
+        """Le nom de la facture est-il celui d'un autre fournisseur connu : importé sous un
+        autre numéro, ou déjà approuvé sous un autre SIREN ?"""
+        name = invoice.vendor.name
+        if name is None:
+            return False
+        if any(r["id"] != vendor_id and names_agree(r["name"], name) for r in rows):
+            return True
+        ids = sirens(invoice.vendor.siren, invoice.vendor.siret, invoice.vendor.vat_id)
+        for row in self._approved_invoices(document_id):
+            other = Invoice.model_validate_json(row["invoice_json"]).vendor
+            known = sirens(other.siren, other.siret, other.vat_id)
+            if names_agree(other.name, name) and known and not known & ids:
+                return True
+        return False
 
     def other_vendor_ibans(self, document_id: int, invoice: Invoice) -> frozenset[str]:
         """IBAN des factures approuvées des autres fournisseurs : ni même nom, ni même n° de TVA
@@ -865,8 +937,8 @@ class Store:
             same_vat = vat_key is not None and match_key(other.vendor.vat_id) == vat_key
             if other.vendor.iban and not same_name and not same_vat:
                 found.add(other.vendor.iban)
-        _, registered = self._registered_ibans(document_id, invoice)
-        return frozenset(found | registered)
+        _, registered, conflict = self._registered_ibans(document_id, invoice)
+        return frozenset(found | registered | conflict)
 
     def similar_invoice(
         self, document_id: int, invoice: Invoice, window_days: int = 20
@@ -959,8 +1031,11 @@ class Store:
         approuvée ou déjà rejetée lève `DocumentLocked` ; une facture pas encore lue (en file,
         en cours) lève `ValueError`."""
         reason = reason.strip()
-        if not reason or len(reason) > MAX_REASON:
-            raise ValueError(f"motif du rejet requis ({MAX_REASON} caractères au plus)")
+        if not reason or len(reason) > MAX_REASON or has_control(reason):
+            raise ValueError(
+                f"motif du rejet requis ({MAX_REASON} caractères au plus, sans caractère de"
+                " contrôle)"
+            )
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM documents WHERE id = ?", (document_id,)).fetchone()
@@ -1088,6 +1163,8 @@ class Store:
             return db.execute("SELECT 1 FROM purchase_orders LIMIT 1").fetchone() is not None
 
     def purchase_order(self, number: str) -> PurchaseOrder | None:
+        """Bon de commande de ce numéro ; à défaut, le plus long numéro connu (4 caractères au
+        moins) contenu dans la référence (« PO BC-002 », « BC-002 / lot 2 »)."""
         key = match_key(number)
         if key is None:
             return None
@@ -1095,6 +1172,12 @@ class Store:
             row = db.execute(
                 "SELECT number, amount FROM purchase_orders WHERE number_key = ?", (key,)
             ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT number, amount FROM purchase_orders WHERE length(number_key) >= ?"
+                    " AND instr(?, number_key) > 0 ORDER BY length(number_key) DESC LIMIT 1",
+                    (MIN_ORDER_KEY, key),
+                ).fetchone()
         return PurchaseOrder(row["number"], Decimal(row["amount"])) if row else None
 
     # --- Résultats -----------------------------------------------------------------------

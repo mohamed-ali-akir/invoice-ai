@@ -123,6 +123,7 @@ RULE_CODES = frozenset(
         "vendor_is_company",
         "po_unknown",
         "po_amount_mismatch",
+        "po_partial",
     }
 )
 """Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
@@ -1163,8 +1164,11 @@ def addressed_to_company(inv: Invoice, ctx: RuleContext) -> list[Issue]:
 
 
 def purchase_order_matches(inv: Invoice, ctx: RuleContext) -> list[Issue]:
-    """Rapprochement avec les bons de commande importés (O28) : le numéro existe et le TTC
-    correspond à 1 % près. Sans fichier importé, ou sans n° sur la facture, rien à contrôler."""
+    """Rapprochement avec les bons de commande importés (O28) : le numéro existe (il peut être
+    écrit dans une référence plus longue, « PO BC-002 ») et le TTC, en valeur absolue (un avoir
+    est négatif), ne dépasse pas la commande de plus de 1 %. Une facture inférieure à la
+    commande est une livraison partielle : simple information, les factures partielles ne sont
+    pas cumulées. Sans fichier importé, ou sans n° sur la facture, rien à contrôler."""
     if ctx.purchase_order is None or not inv.purchase_order:
         return []
     order = ctx.purchase_order(inv.purchase_order)
@@ -1180,8 +1184,19 @@ def purchase_order_matches(inv: Invoice, ctx: RuleContext) -> list[Issue]:
     if inv.total is None:
         return []
     tolerance = max(TOLERANCE, abs(order.amount) * PO_TOLERANCE)
-    if abs(inv.total - order.amount) <= tolerance:
+    gap = abs(inv.total) - abs(order.amount)
+    if abs(gap) <= tolerance:
         return []
+    if gap < 0:
+        return [
+            _issue(
+                "po_partial",
+                "total",
+                "info",
+                f"total {inv.total} pour la commande {order.number} de {order.amount} : "
+                "facture partielle ?",
+            )
+        ]
     return [
         _issue(
             "po_amount_mismatch",
