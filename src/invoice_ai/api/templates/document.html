@@ -28,6 +28,12 @@
 </p>
 {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
 {% if doc.error %}<div class="error-box">{{ doc.error }}</div>{% endif %}
+{% if doc.status == "failed" %}
+<form method="post" action="/documents/{{ doc.id }}/retry" class="card">
+  <button type="submit">Relancer</button>
+  <span class="muted">Remet le document en file avec de nouvelles tentatives.</span>
+</form>
+{% endif %}
 
 {% if fields %}
 <div class="layout">
@@ -49,7 +55,7 @@
       {% for i in general_issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.code }} : {{ i.message }}</div>{% endfor %}
     </div>
     {% endif %}
-    <form class="card" method="post" action="/documents/{{ doc.id }}/review">
+    <form class="card" id="review-form" method="post" action="/documents/{{ doc.id }}/review">
       <input type="hidden" name="version" value="{{ doc.version }}">
       {% for f in fields %}
       <div class="field{% if f.flagged %} flagged{% endif %}" data-field="{{ f.path }}">
@@ -83,20 +89,24 @@
       {% endif %}
       <p class="muted" style="margin-bottom:0">* champ principal. Dates au format AAAA-MM-JJ, montants 1234.56.</p>
     </form>
-    {% if doc.invoice and doc.invoice.line_items %}
-    <div class="card"><b>Lignes de la facture</b> <span class="muted">(lecture seule)</span>
+    {% if lines %}
+    <div class="card"><b>Lignes de la facture</b> <span class="muted">(enregistrées avec le formulaire ci-dessus)</span>
       <table class="lines"><tr><th>Désignation</th><th>Qté</th><th>Prix unitaire</th><th>Montant</th></tr>
-      {% for l in doc.invoice.line_items %}<tr><td>{{ l.description or "∅" }}</td><td>{{ l.quantity or "" }}</td><td>{{ l.unit_price or "" }}</td><td>{{ l.amount or "" }}</td></tr>{% endfor %}
+      {% for l in lines %}<tr>
+        {% for attr in ("description", "quantity", "unit_price", "amount") %}{% set c = l[attr] %}
+        <td{% if c.issues %} class="flagged"{% endif %} data-field="{{ c.path }}"><input form="review-form" name="{{ c.path }}" value="{{ c.value }}" aria-label="{{ attr }} ligne {{ loop.index }}">
+          {% for i in c.issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.message }}</div>{% endfor %}</td>
+        {% endfor %}</tr>{% endfor %}
       </table>
     </div>
     {% endif %}
     {% if doc.corrections %}
     <div class="card"><b>Corrections</b>
-      <table>{% for c in doc.corrections %}<tr><td>{{ c.field }}</td><td class="muted">{{ c.old_value or "∅" }} → <b>{{ c.new_value or "∅" }}</b></td><td class="muted">{{ c.reviewer }}</td></tr>{% endfor %}</table>
+      <table>{% for c in doc.corrections %}<tr><td>{{ c.field }}</td><td class="muted">{{ c.old_value or "∅" }} → <b>{{ c.new_value or "∅" }}</b></td><td class="muted">{{ c.reviewer }} · {{ c.created_at|paris }}</td></tr>{% endfor %}</table>
     </div>
     {% endif %}
     <div class="card"><b>Historique</b>
-      <table>{% for e in doc.events %}<tr><td class="muted">{{ e.at }}</td><td>{{ e.action }}</td><td class="muted">{{ e.detail or "" }}</td></tr>{% endfor %}</table>
+      <table>{% for e in doc.events %}<tr><td class="muted">{{ e.at|paris }}</td><td>{{ e.action }}</td><td class="muted">{{ e.detail or "" }}</td></tr>{% endfor %}</table>
     </div>
   </div>
 </div>
