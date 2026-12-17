@@ -16,19 +16,31 @@
 </div>
 <div class="card">
   <h3 style="margin-top:0">{% if status %}Factures : {{ status }} · <a href="/">tout voir</a>{% else %}Dernières factures{% endif %}</h3>
+  <form method="get" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    {% if status and request.url.path == "/" %}<input type="hidden" name="status" value="{{ status }}">{% endif %}
+    <input type="hidden" name="size" value="{{ size }}">
+    <input name="q" value="{{ q }}" placeholder="Fournisseur ou n° de facture" style="max-width:320px">
+    <button type="submit" class="secondary">Rechercher</button>
+    <span class="muted">{{ total }} document(s) · heure de Paris</span>
+  </form>
   <table>
     <tr><th>#</th><th>Fichier</th><th>Statut</th><th>Mis à jour</th><th></th></tr>
     {% for d in documents %}
     <tr>
       <td>{{ d.id }}</td><td>{{ d.filename }}</td>
       <td><span class="badge s-{{ d.status }}">{{ d.status }}</span>{% if d.error %} <span class="muted">{{ d.error }}</span>{% endif %}</td>
-      <td class="muted">{{ d.updated_at }}</td>
+      <td class="muted">{{ d.updated_at|paris }}</td>
       <td><a href="/documents/{{ d.id }}">ouvrir</a></td>
     </tr>
     {% else %}
     <tr><td colspan="5" class="muted">Aucune facture.</td></tr>
     {% endfor %}
   </table>
+  {% if pages > 1 %}
+  <p class="muted" style="margin-bottom:0">
+    {% if previous %}<a href="{{ previous }}">← précédente</a> · {% endif %}Page {{ page }} / {{ pages }}{% if next %} · <a href="{{ next }}">suivante →</a>{% endif %}
+  </p>
+  {% endif %}
 </div>
 {% if counts.get("queued") or counts.get("processing") %}<script>setTimeout(() => location.reload(), 3000)</script>{% endif %}
 {% endblock %}

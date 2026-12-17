@@ -466,6 +466,36 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def cmd_anonymise(args: argparse.Namespace) -> int:
+    from invoice_ai.domain.anonymize import MIN_TERM
+    from invoice_ai.ocr.redact import redact
+
+    for term in args.masquer:
+        if len(term.strip()) < MIN_TERM:
+            print(f"« {term} » ignoré : moins de {MIN_TERM} caractères")
+    out = Path(args.out)
+    table = Path(args.table) if args.table else out.with_name(out.name + "-correspondance.csv")
+    rows, failed = ["origine;lot"], 0
+    for number, name in enumerate(args.files, start=1):
+        target = out / f"lot-{number:03d}.pdf"
+        try:
+            report = redact(Path(name), target, args.masquer)
+        except (OSError, ValueError) as exc:
+            print(f"{target.name} : échec ({type(exc).__name__})")
+            failed += 1
+            continue
+        rows.append(f"{Path(name).name};{target.name}")
+        masked = ", ".join(f"{kind} {n}" for kind, n in report.masked.items()) or "rien"
+        print(f"{target.name} ({report.pages} page(s)) : {masked}")
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    print(f"correspondance : {table} (à garder chez le client, ne sort pas avec le lot)")
+    print(
+        "À relire page par page avant de sortir le lot : un nom sans civilité ni terme donné reste."
+    )
+    return 1 if failed else 0
+
+
 def cmd_backup(args: argparse.Namespace) -> int:
     """Base (copie cohérente) et fichiers déposés. La clé de session n'est pas copiée : une
     sauvegarde volée ne permet pas d'ouvrir une session ; après restauration, il suffit de se
@@ -623,6 +653,22 @@ def build_parser() -> argparse.ArgumentParser:
         parser_.add_argument("--again", action="store_true", help="réexporter les déjà exportées")
         parser_.add_argument("--data", default="data/app")
         parser_.set_defaults(func=cmd_export)
+
+    anonymise = sub.add_parser(
+        "anonymise", help="caviarder de vraies factures pour le lot du pilote (PDF sans texte)"
+    )
+    anonymise.add_argument("files", nargs="+", help="PDF ou images à caviarder")
+    anonymise.add_argument("--out", required=True, help="dossier des PDF caviardés")
+    anonymise.add_argument(
+        "--masquer",
+        action="append",
+        default=[],
+        help="texte à masquer en plus (nom du client, adresse) ; répétable",
+    )
+    anonymise.add_argument(
+        "--table", help="CSV origine -> lot, à garder chez le client (défaut : à côté de --out)"
+    )
+    anonymise.set_defaults(func=cmd_anonymise)
 
     audit = sub.add_parser("audit", help="journal d'audit")
     audit_sub = audit.add_subparsers(dest="audit_command", required=True)

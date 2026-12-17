@@ -26,8 +26,19 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -66,6 +77,8 @@ SIGNATURES: dict[str, tuple[bytes, ...]] = {
     ".xml": (b"<?xml", b"\xef\xbb\xbf<?xml", b"<"),
 }
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+PAGE_SIZE = 50
+MAX_PAGE_SIZE = 200
 
 EDITABLE_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("invoice_number", "N° de facture", "text"),
@@ -77,6 +90,8 @@ EDITABLE_FIELDS: tuple[tuple[str, str, str], ...] = (
     ("vendor.iban", "IBAN", "text"),
     ("vendor.address", "Adresse fournisseur", "text"),
     ("customer.name", "Client", "text"),
+    ("customer.vat_id", "N° TVA client", "text"),
+    ("customer.siren", "SIREN client", "text"),
     ("purchase_order", "Bon de commande", "text"),
     ("subtotal", "Total HT", "amount"),
     ("tax_rate", "Taux de TVA (%)", "amount"),
@@ -133,9 +148,66 @@ def current_user(request: Request) -> User:
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
+PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
+PageSize = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
+
+
+class FieldError(ValueError):
+    pass
+
+
+LINE_FIELDS: dict[str, str] = {
+    "description": "text",
+    "quantity": "amount",
+    "unit_price": "amount",
+    "amount": "amount",
+}
+"""Colonnes d'une ligne de facture modifiables : `line_items.<n>.<colonne>`, n à partir de 0."""
+UPPER_FIELDS = frozenset({"currency", "vendor.vat_id", "vendor.iban", "customer.vat_id"})
+PARIS = ZoneInfo("Europe/Paris")
+
+
+def paris_time(stamp: str | None) -> str:
+    """Horodatage ISO enregistré en UTC, affiché à l'heure de Paris (`31/12/2026 23:30`)."""
+    if not stamp:
+        return ""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return stamp
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(PARIS).strftime("%d/%m/%Y %H:%M")
+
+
+TEMPLATES.env.filters["paris"] = paris_time
+
+
+def line_path(path: str) -> tuple[int, str] | None:
+    """`line_items.2.amount` → (2, "amount") ; `None` si ce n'est pas un champ de ligne."""
+    head, _, rest = path.partition(".")
+    index, _, attr = rest.partition(".")
+    if head != "line_items" or not (index.isascii() and index.isdigit() and len(index) < 6):
+        return None
+    if attr not in LINE_FIELDS:
+        return None
+    return int(index), attr
+
+
+def field_kind(invoice: Invoice, path: str) -> str:
+    kinds = {p: kind for p, _, kind in EDITABLE_FIELDS}
+    if path in kinds:
+        return kinds[path]
+    line = line_path(path)
+    if line is None or line[0] >= len(invoice.line_items):
+        raise FieldError(f"champ non modifiable : {path}")
+    return LINE_FIELDS[line[1]]
 
 
 def get_field(invoice: Invoice, path: str) -> Any:
+    line = line_path(path)
+    if line is not None:
+        return getattr(invoice.line_items[line[0]], line[1])
     head, _, tail = path.partition(".")
     value = getattr(invoice, head)
     return getattr(value, tail) if tail else value
@@ -157,11 +229,11 @@ class ReviewIn(BaseModel):
     """Version vue à l'ouverture (`GET /api/documents/{id}`) : 409 si la facture a changé depuis."""
 
 
-class FieldError(ValueError):
-    pass
-
-
 Change = tuple[str | None, str | None]
+
+
+MAX_DIGITS = 12
+"""Chiffres avant la virgule d'un montant saisi : au-delà, ce n'est pas une facture."""
 
 
 def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dict[str, Change]]:
@@ -171,31 +243,36 @@ def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dic
     """
     data = invoice.model_dump()
     changes: dict[str, Change] = {}
-    kinds = {path: kind for path, _, kind in EDITABLE_FIELDS}
     for path, text in values.items():
-        if path not in kinds:
-            raise FieldError(f"champ non modifiable : {path}")
+        kind = field_kind(invoice, path)
         text = text.strip()
         new: Any
+        line = line_path(path)
+        if not text and line is not None and kind == "amount":
+            raise FieldError(f"{path} : une ligne ne se vide pas, corriger sa valeur")
         if not text:
             new = None
-        elif kinds[path] == "date":
+        elif kind == "date":
             try:
                 new = date.fromisoformat(text)
             except ValueError as exc:
                 raise FieldError(f"{path} : date attendue AAAA-MM-JJ, reçu « {text} »") from exc
-        elif kinds[path] == "amount":
+        elif kind == "amount":
             try:
                 new = Decimal(text.replace(",", "."))
             except InvalidOperation as exc:
                 raise FieldError(f"{path} : montant attendu (1234.56), reçu « {text} »") from exc
+            if not new.is_finite() or new.adjusted() > MAX_DIGITS:
+                raise FieldError(f"{path} : montant attendu (1234.56), reçu « {text} »")
         else:
-            new = text.upper() if path in ("currency", "vendor.vat_id", "vendor.iban") else text
+            new = text.upper() if path in UPPER_FIELDS else text
         old = get_field(invoice, path)
         if as_text(old) != as_text(new):
             changes[path] = (as_text(old) or None, as_text(new) or None)
             head, _, tail = path.partition(".")
-            if tail:
+            if line is not None:
+                data["line_items"][line[0]][line[1]] = new
+            elif tail:
                 data[head][tail] = new
             else:
                 data[head] = new
@@ -335,6 +412,13 @@ def create_app(config: AppConfig) -> FastAPI:
         out["events"] = store.events(row.id)
         return out
 
+    def retry(document_id: int, user: User) -> DocumentRow:
+        document_or_404(document_id)
+        row = store.retry_failed(document_id, user.username)
+        if row is None:
+            raise HTTPException(409, "seul un document en échec peut être relancé")
+        return row
+
     def rule_issues(invoice: Invoice, document_id: int) -> list[Issue]:
         context = store.rule_context(document_id, config.today(), config.worker.auto_approve_max)
         return validate(invoice, context)
@@ -465,10 +549,20 @@ def create_app(config: AppConfig) -> FastAPI:
     # --- API JSON ------------------------------------------------------------------------
 
     @app.get("/api/documents")
-    def api_list(_: CurrentUser, status: str | None = None) -> list[dict[str, Any]]:
+    def api_list(
+        _: CurrentUser,
+        response: Response,
+        status: str | None = None,
+        q: str | None = None,
+        page: PageNumber = 1,
+        size: PageSize = PAGE_SIZE,
+    ) -> list[dict[str, Any]]:
+        """Liste paginée ; le nombre total de documents trouvés est dans `X-Total-Count`."""
+        response.headers["X-Total-Count"] = str(store.count_documents(status, search=q))
+        rows = store.documents(status, size, offset=(page - 1) * size, search=q)
         return [
             {"id": r.id, "filename": r.filename, "status": r.status, "updated_at": r.updated_at}
-            for r in store.documents(status)
+            for r in rows
         ]
 
     @app.post("/api/documents", status_code=201)
@@ -486,6 +580,10 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.get("/api/documents/{document_id}")
     def api_detail(_: CurrentUser, document_id: int) -> dict[str, Any]:
         return detail(document_or_404(document_id))
+
+    @app.post("/api/documents/{document_id}/retry")
+    def api_retry(user: CurrentUser, document_id: int) -> dict[str, Any]:
+        return detail(retry(document_id, user))
 
     @app.post("/api/documents/{document_id}/review")
     def api_review(user: CurrentUser, document_id: int, body: ReviewIn) -> dict[str, Any]:
@@ -553,18 +651,50 @@ def create_app(config: AppConfig) -> FastAPI:
 
     # --- Pages web -----------------------------------------------------------------------
 
-    @app.get("/", response_class=HTMLResponse)
-    def dashboard(user: CurrentUser, request: Request, status: str | None = None) -> HTMLResponse:
+    def document_list(
+        user: User,
+        request: Request,
+        status: str | None,
+        q: str | None,
+        page: int,
+        size: int,
+    ) -> HTMLResponse:
+        total = store.count_documents(status, search=q)
+        pages = max(1, -(-total // size))
+
+        def link(number: int) -> str:
+            params = {"status": status, "q": q, "size": size, "page": number}
+            query = urlencode({k: v for k, v in params.items() if v})
+            return f"{request.url.path}?{query}"
+
         return TEMPLATES.TemplateResponse(
             request,
             "dashboard.html",
             {
                 "user": user,
                 "counts": store.counts(),
-                "documents": store.documents(status),
+                "documents": store.documents(status, size, offset=(page - 1) * size, search=q),
                 "status": status,
+                "q": q or "",
+                "size": size,
+                "page": page,
+                "pages": pages,
+                "total": total,
+                "previous": link(page - 1) if page > 1 else None,
+                "next": link(page + 1) if page < pages else None,
             },
         )
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard(
+        user: CurrentUser,
+        request: Request,
+        status: str | None = None,
+        q: str | None = None,
+        page: PageNumber = 1,
+        size: PageSize = PAGE_SIZE,
+    ) -> HTMLResponse:
+        return document_list(user, request, status, q, page, size)
 
     @app.post("/upload")
     def upload_form(
@@ -576,8 +706,14 @@ def create_app(config: AppConfig) -> FastAPI:
         return RedirectResponse("/", status_code=303)
 
     @app.get("/review", response_class=HTMLResponse)
-    def review_queue(user: CurrentUser, request: Request) -> HTMLResponse:
-        return dashboard(user, request, status="needs_review")
+    def review_queue(
+        user: CurrentUser,
+        request: Request,
+        q: str | None = None,
+        page: PageNumber = 1,
+        size: PageSize = PAGE_SIZE,
+    ) -> HTMLResponse:
+        return document_list(user, request, "needs_review", q, page, size)
 
     @app.get("/documents/{document_id}", response_class=HTMLResponse)
     def document_page(
@@ -586,12 +722,11 @@ def create_app(config: AppConfig) -> FastAPI:
         row = document_or_404(document_id)
         data = detail(row)
         fields = []
+        stored = store.extraction(row.id)
         issues_by_field: dict[str | None, list[dict[str, Any]]] = {}
         for issue in data.get("issues", []):
             issues_by_field.setdefault(issue["field"], []).append(issue)
-        if "invoice" in data:
-            stored = store.extraction(row.id)
-            assert stored is not None
+        if stored is not None:
             for path, label, kind in EDITABLE_FIELDS:
                 field_issues = issues_by_field.get(path, [])
                 blocking = [i for i in field_issues if i["severity"] in ("error", "warning")]
@@ -611,9 +746,22 @@ def create_app(config: AppConfig) -> FastAPI:
         general = [
             i
             for path, items in issues_by_field.items()
-            if path not in {p for p, _, _ in EDITABLE_FIELDS}
+            if path not in {p for p, _, _ in EDITABLE_FIELDS} and line_path(path or "") is None
             for i in items
         ]
+        lines = []
+        if stored is not None:
+            for n, item in enumerate(stored.invoice.line_items):
+                lines.append(
+                    {
+                        attr: {
+                            "path": f"line_items.{n}.{attr}",
+                            "value": as_text(getattr(item, attr)),
+                            "issues": issues_by_field.get(f"line_items.{n}.{attr}", []),
+                        }
+                        for attr in LINE_FIELDS
+                    }
+                )
         boxes = [
             {
                 "field": path,
@@ -631,6 +779,7 @@ def create_app(config: AppConfig) -> FastAPI:
                 "user": user,
                 "doc": data,
                 "fields": fields,
+                "lines": lines,
                 "general_issues": general,
                 "boxes": boxes,
                 "error": error,
@@ -644,7 +793,12 @@ def create_app(config: AppConfig) -> FastAPI:
         form = await request.form()
         approve = form.get("action") == "approve"
         reason = str(form.get("override_reason", "")) or None
-        values = {path: str(form.get(path, "")) for path, _, _ in EDITABLE_FIELDS if path in form}
+        editable = {path for path, _, _ in EDITABLE_FIELDS}
+        values = {
+            path: str(value)
+            for path, value in form.items()
+            if path in editable or line_path(path) is not None
+        }
         seen = str(form.get("version", ""))
         try:
             review(
@@ -653,6 +807,11 @@ def create_app(config: AppConfig) -> FastAPI:
         except HTTPException as exc:
             query = urlencode({"error": str(exc.detail)})
             return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)
+        return RedirectResponse(f"/documents/{document_id}", status_code=303)
+
+    @app.post("/documents/{document_id}/retry")
+    def retry_form(user: CurrentUser, document_id: int) -> RedirectResponse:
+        retry(document_id, user)
         return RedirectResponse(f"/documents/{document_id}", status_code=303)
 
     return app

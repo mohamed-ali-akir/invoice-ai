@@ -645,18 +645,60 @@ class Store:
             row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
             return _row(row) if row else None
 
-    def documents(self, status: str | None = None, limit: int = 200) -> list[DocumentRow]:
+    def documents(
+        self,
+        status: str | None = None,
+        limit: int = 200,
+        *,
+        offset: int = 0,
+        search: str | None = None,
+    ) -> list[DocumentRow]:
+        """Documents du plus récent au plus ancien. `search` : fournisseur ou n° de facture,
+        comparés sans casse, espaces ni ponctuation (comme pour les doublons)."""
+        where, params = self._filter(status, search)
         with self.connect() as db:
-            if status:
-                rows = db.execute(
-                    "SELECT * FROM documents WHERE status = ? ORDER BY id DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT * FROM documents ORDER BY id DESC LIMIT ?", (limit,)
-                ).fetchall()
+            rows = db.execute(
+                f"SELECT * FROM documents{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
             return [_row(r) for r in rows]
+
+    def count_documents(self, status: str | None = None, *, search: str | None = None) -> int:
+        where, params = self._filter(status, search)
+        with self.connect() as db:
+            return int(db.execute(f"SELECT COUNT(*) FROM documents{where}", params).fetchone()[0])
+
+    @staticmethod
+    def _filter(status: str | None, search: str | None) -> tuple[str, tuple[str, ...]]:
+        clauses: list[str] = []
+        params: list[str] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if search and search.strip():
+            key = match_key(search)
+            if key is None:
+                clauses.append("0")
+            else:
+                clauses.append("(instr(vendor_key, ?) > 0 OR instr(number_key, ?) > 0)")
+                params += [key, key]
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, tuple(params)
+
+    def retry_failed(self, document_id: int, username: str) -> DocumentRow | None:
+        """Relance manuelle d'un document en échec : remis en file avec toutes ses tentatives.
+        Renvoie `None` si le document n'est pas en échec."""
+        with self.connect() as db:
+            row = db.execute(
+                "UPDATE documents SET status = 'queued', attempts = 0, error = NULL,"
+                " retry_after = NULL, updated_at = ? WHERE id = ? AND status = 'failed'"
+                " RETURNING *",
+                (now(), document_id),
+            ).fetchone()
+            if row is None:
+                return None
+            self._event(db, document_id, "requeued", _by("relance manuelle", username))
+            return _row(row)
 
     def counts(self) -> dict[str, int]:
         with self.connect() as db:

@@ -88,6 +88,8 @@ WRITE_ROLES = {
     ("POST", "/api/documents"): "reviewer",
     ("POST", "/api/documents/{document_id}/review"): "approver",
     ("POST", "/documents/{document_id}/review"): "approver",
+    ("POST", "/api/documents/{document_id}/retry"): "reviewer",
+    ("POST", "/documents/{document_id}/retry"): "reviewer",
 }
 """Rôle minimal de chaque route d'écriture (« approver » : seulement pour approuver). Une route
 d'écriture ajoutée sans entrée ici fait échouer le test."""
