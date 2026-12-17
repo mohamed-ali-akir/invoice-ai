@@ -40,6 +40,52 @@ docker compose exec app invoice-ai user add daf --role approver --data /data
 Le mot de passe est demandé au clavier. Le client le tape lui-même : le vendeur ne le connaît
 jamais.
 
+## Réception automatique (facultatif)
+
+Désactivée par défaut. Elle se règle par des variables d'environnement du service `app`
+(bloc `environment:` de `compose.yaml`) ; aucun fichier `.env` n'est lu. Redémarrez le service
+après un changement (`docker compose up -d`).
+
+Dossier surveillé (dossier du scanner ou partage réseau, monté dans le conteneur) :
+
+```yaml
+    volumes:
+      - invoice-data:/data
+      - /srv/scanner/factures:/depot        # dossier du client
+    environment:
+      INVOICE_AI_WATCH_DIR: /depot
+```
+
+Un fichier est pris quand sa taille n'a pas bougé entre deux passages, puis rangé dans
+`/depot/traités/` ou `/depot/refusés/` (type non accepté, contenu qui ne correspond pas à
+l'extension, plus de 25 Mo). Les fichiers `.part`, `.tmp`, `~$…` sont laissés en place.
+
+Boîte IMAP (une adresse dédiée aux factures, par exemple `factures@client.fr`) :
+
+```yaml
+    environment:
+      INVOICE_AI_IMAP_HOST: imap.client.fr
+      INVOICE_AI_IMAP_USER: factures@client.fr
+      INVOICE_AI_IMAP_PASSWORD: ${INVOICE_AI_IMAP_PASSWORD}   # tapé par le client, jamais écrit ici
+      # INVOICE_AI_IMAP_SECURITY: tls        # tls (IMAPS, port 993, défaut) ou starttls (port 143)
+      # INVOICE_AI_IMAP_PORT: "993"
+      # INVOICE_AI_IMAP_FOLDER: INBOX
+      # INVOICE_AI_IMAP_CA_FILE: /data/ca-interne.pem   # serveur à certificat interne
+      # INVOICE_AI_RECEPTION_INTERVAL: "60"            # secondes entre deux relèves
+```
+
+- TLS obligatoire : toute autre valeur de `INVOICE_AI_IMAP_SECURITY` fait refuser le démarrage.
+  Le certificat et le nom d'hôte du serveur sont vérifiés.
+- La boîte est lue sans être modifiée (aucun courriel marqué lu, déplacé ni supprimé). Le
+  dernier courriel relevé est noté en base : un courriel n'est lu qu'une fois.
+- Pièces acceptées : PDF, PNG, JPEG, TIFF, BMP, XML (Factur-X, UBL, CII). Un courriel sans pièce
+  valide est ignoré ; le journal ne garde que son numéro (UID), ni sujet, ni expéditeur.
+- Le même fichier reçu deux fois (courriel, dossier, dépôt) ne fait qu'un document.
+- Mot de passe : ni en base, ni au journal. Utilisez un mot de passe d'application si le
+  fournisseur de messagerie en propose. Un mot de passe refusé apparaît au journal comme
+  « identifiants IMAP refusés par le serveur », retenté avec un délai croissant (15 min au plus).
+- Les comptes Microsoft 365 et Gmail qui exigent OAuth2 ne sont pas pris en charge.
+
 ## Vérifier avant de partir
 
 1. `http://127.0.0.1:8000` affiche la page de connexion.

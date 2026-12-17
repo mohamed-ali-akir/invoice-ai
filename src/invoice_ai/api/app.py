@@ -60,23 +60,14 @@ from invoice_ai.api.auth import (
 from invoice_ai.domain.approval import approvals_needed
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, validate
+from invoice_ai.reception import MAX_BYTES, SIGNATURES, Poller
 from invoice_ai.retention import RetentionPolicy, RetentionWorker
 from invoice_ai.storage.db import DocumentChanged, DocumentLocked, DocumentRow, Store, User
 from invoice_ai.worker import Worker, local_today, page_image_path
 
 log = logging.getLogger(__name__)
 TEMPLATES = Jinja2Templates(directory=Path(__file__).parent / "templates")
-_TIFF = (b"II*\x00", b"MM\x00*")
-SIGNATURES: dict[str, tuple[bytes, ...]] = {
-    ".pdf": (b"%PDF-",),
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".tif": _TIFF,
-    ".tiff": _TIFF,
-    ".xml": (b"<?xml", b"\xef\xbb\xbf<?xml", b"<"),
-}
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_BYTES = MAX_BYTES
 PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 
@@ -129,6 +120,8 @@ class AppConfig:
     """Jeton porteur de `/metrics` ; sans jeton, la route reste fermée (403)."""
     data_notice: str | None = None
     """Bandeau sur chaque page quand les factures sortent du réseau du client (Mistral)."""
+    receivers: tuple[Poller, ...] = ()
+    """Réception automatique (dossier surveillé, boîte IMAP) : un fil de fond chacune."""
 
 
 class NotAuthenticated(Exception):
@@ -301,7 +294,12 @@ def create_app(config: AppConfig) -> FastAPI:
         if config.retention is not None:
             retention = RetentionWorker(config.store, config.files_dir, config.retention)
             retention.start()
+        receiving = [receiver.start() for receiver in config.receivers]
         yield
+        for receiver in config.receivers:
+            receiver.stop.set()
+        for thread in receiving:
+            thread.join(timeout=config.shutdown_timeout)
         if monitor is not None:
             monitor.stop.set()
         if retention is not None:
