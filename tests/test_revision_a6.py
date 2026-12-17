@@ -100,10 +100,29 @@ def test_unknown_line_or_bad_amount_is_refused(
         {"line_items.0.discount": "1"},
         {"line_items.x.amount": "1"},
         {"line_items.0.amount": "douze"},
+        # Relecture du diff : vider une ligne ferait taire ses contrôles.
+        {"line_items.0.amount": ""},
+        {"line_items.0.quantity": " "},
+        {"line_items.0.unit_price": ""},
+        {"line_items.².amount": "1"},
+        {"line_items." + "9" * 5000 + ".amount": "1"},
+        {"line_items.0.amount": "NaN"},
+        {"line_items.0.quantity": "1e999999999"},
+        {"line_items.0.unit_price": "-Infinity"},
+        {"total": "Infinity"},
     ):
         response = client.post(url, json={"values": values, "approve": False})
         assert response.status_code == 422, values
     assert client.get(f"/api/documents/{doc_id}").json()["corrections"] == []
+
+
+@pytest.mark.grille("A6", "pagination_recherche_fuseau")
+def test_absurd_page_numbers_are_refused_not_crashing(
+    app_parts: tuple[TestClient, Worker],  # noqa: F811
+) -> None:
+    client, _ = app_parts
+    for url in ("/?page=" + "9" * 30, "/api/documents?page=9223372036854775808", "/review?page=0"):
+        assert client.get(url).status_code == 422, url
 
 
 def failed_document(client: TestClient, path: Path) -> int:

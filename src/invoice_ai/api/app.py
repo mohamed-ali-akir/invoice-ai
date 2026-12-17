@@ -146,7 +146,7 @@ def current_user(request: Request) -> User:
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
-PageNumber = Annotated[int, Query(ge=1)]
+PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
 PageSize = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 
 
@@ -185,7 +185,9 @@ def line_path(path: str) -> tuple[int, str] | None:
     """`line_items.2.amount` → (2, "amount") ; `None` si ce n'est pas un champ de ligne."""
     head, _, rest = path.partition(".")
     index, _, attr = rest.partition(".")
-    if head != "line_items" or not index.isdigit() or attr not in LINE_FIELDS:
+    if head != "line_items" or not (index.isascii() and index.isdigit() and len(index) < 6):
+        return None
+    if attr not in LINE_FIELDS:
         return None
     return int(index), attr
 
@@ -228,6 +230,10 @@ class ReviewIn(BaseModel):
 Change = tuple[str | None, str | None]
 
 
+MAX_DIGITS = 12
+"""Chiffres avant la virgule d'un montant saisi : au-delà, ce n'est pas une facture."""
+
+
 def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dict[str, Change]]:
     """Applique les valeurs saisies (format normalisé : dates ISO, montants `1234.56`).
 
@@ -239,6 +245,9 @@ def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dic
         kind = field_kind(invoice, path)
         text = text.strip()
         new: Any
+        line = line_path(path)
+        if not text and line is not None and kind == "amount":
+            raise FieldError(f"{path} : une ligne ne se vide pas, corriger sa valeur")
         if not text:
             new = None
         elif kind == "date":
@@ -251,12 +260,13 @@ def apply_values(invoice: Invoice, values: dict[str, str]) -> tuple[Invoice, dic
                 new = Decimal(text.replace(",", "."))
             except InvalidOperation as exc:
                 raise FieldError(f"{path} : montant attendu (1234.56), reçu « {text} »") from exc
+            if not new.is_finite() or new.adjusted() > MAX_DIGITS:
+                raise FieldError(f"{path} : montant attendu (1234.56), reçu « {text} »")
         else:
             new = text.upper() if path in UPPER_FIELDS else text
         old = get_field(invoice, path)
         if as_text(old) != as_text(new):
             changes[path] = (as_text(old) or None, as_text(new) or None)
-            line = line_path(path)
             head, _, tail = path.partition(".")
             if line is not None:
                 data["line_items"][line[0]][line[1]] = new
