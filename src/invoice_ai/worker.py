@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import traceback
 from collections.abc import Callable
@@ -27,6 +28,15 @@ def local_today() -> date:
 def page_image_path(files_dir: Path, document_id: int, page: int) -> Path:
     """Image de la page telle que vue par l'OCR (même repère que les boîtes des mots)."""
     return files_dir / f"{document_id}-p{page}.jpg"
+
+
+BEARER = re.compile(r"(?i)\b(bearer|api[-_ ]?key|authorization)\b(\s*[:=]?\s*)\S+")
+
+
+def redact_secrets(text: str) -> str:
+    """Message d'erreur gardé pour le diagnostic (« disque plein »), sans le jeton d'un en-tête
+    d'autorisation qu'une exception d'encodage ou de transport peut recopier."""
+    return BEARER.sub(r"\1\2***", text)
 
 
 @dataclass
@@ -92,7 +102,8 @@ class Worker:
             log.error(
                 "document %s : erreur inattendue %s\n%s", document_id, type(exc).__name__, stack
             )
-            self.store.mark_failed(document_id, f"erreur inattendue : {type(exc).__name__}")
+            detail = f"{type(exc).__name__} : {redact_secrets(str(exc))[:200]}"
+            self.store.mark_failed(document_id, f"erreur inattendue : {detail}")
             return True
         log.info("document %s : %s", document_id, status)
         return True
