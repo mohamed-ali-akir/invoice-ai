@@ -34,6 +34,7 @@ from invoice_ai.domain.circuit import (
     PurchaseOrder,
     VendorRow,
     name_key,
+    names_conflict,
     order_in_reference,
     same_vendor_name,
     sirens,
@@ -893,7 +894,9 @@ class Store:
             by_id = row["siren"] in ids or bool(vat and row["vat_id"] == vat)
             by_name = same_vendor_name(row["name"], vendor.name)
             if by_id and row["name"] is not None:
-                same = vendor.name is None or by_name
+                # L'identifiant prouve l'entité : le nom ne la dément que s'il n'a rien de commun
+                # (« Martin Informatique » sous le SIREN de « Martin » reste Martin).
+                same = not names_conflict(row["name"], vendor.name)
             elif by_id:
                 same = not self._name_taken(document_id, invoice, row["id"], rows)
             else:

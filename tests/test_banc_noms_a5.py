@@ -38,6 +38,15 @@ EQUAL = [
     ("Ets Martin", "Martin SAS"),
     ("Dupont & Fils", "Dupont et Fils"),
     ("Société Générale du Bâtiment", "Societe Generale du Batiment"),
+    ("Martin SARL", "S.A.R.L. Martin"),
+    ("Martin S.A.S.", "Ets Martin"),
+    ("Martin Œuvres", "Martin Oeuvres"),
+]
+SAME_SIREN_LONGER_NAME = [
+    ("Martin", "Martin Informatique"),
+    ("Durand SARL", "Boulangerie Durand"),
+    ("Leroy Merlin", "Leroy Merlin France"),
+    ("Orange SA", "Orange"),
 ]
 DIFFERENT = [
     ("Martin", "Martin Informatique"),
@@ -70,13 +79,31 @@ def test_same_vendor_written_differently_keeps_its_imported_iban(
     assert bank_codes(env, imported, printed, S1) == set()
 
 
+@pytest.mark.parametrize("vendor_siren", [S2, None])
 @pytest.mark.parametrize(("imported", "printed"), DIFFERENT + [(b, a) for a, b in DIFFERENT])
 def test_another_vendor_name_does_not_borrow_the_imported_iban(
     env: Env,
     imported: str,
     printed: str,
+    vendor_siren: str | None,
 ) -> None:
-    assert "iban_of_other_vendor" in bank_codes(env, imported, printed, S1)
+    assert "iban_of_other_vendor" in bank_codes(env, imported, printed, vendor_siren)
+
+
+@pytest.mark.parametrize(
+    ("imported", "printed"),
+    SAME_SIREN_LONGER_NAME + [(b, a) for a, b in SAME_SIREN_LONGER_NAME],
+)
+def test_same_siren_with_a_longer_or_shorter_name_keeps_its_imported_iban(
+    env: Env,
+    imported: str,
+    printed: str,
+) -> None:
+    assert bank_codes(env, imported, printed, S1) == set()
+
+
+def test_same_siren_with_an_unrelated_name_is_still_a_bank_signal(env: Env) -> None:
+    assert bank_codes(env, "Acme", "Etablissements Durand", S1) & BANK_ERRORS
 
 
 @pytest.mark.parametrize("vendor_siren", [S2, None])
@@ -89,7 +116,7 @@ def test_martin_informatique_paid_on_the_account_of_martin_is_a_fraud_sign(
 
 
 def test_a_non_latin_vendor_name_never_proves_an_identity(env: Env) -> None:
-    assert "iban_of_other_vendor" in bank_codes(env, "株式会社", "株式会社 東京", S1)
+    assert "iban_of_other_vendor" in bank_codes(env, "株式会社 東京", "株式会社 東京", None)
 
 
 # --- (a) Nom du client : inclusion tolérée, aucun mot latin = pas de conclusion -----------------
@@ -106,7 +133,8 @@ def mismatch(printed: str, company: str) -> bool:
     EQUAL
     + [(b, a) for a, b in EQUAL]
     + [("Martin", "Martin Informatique"), ("Total Energies", "Total")]
-    + [("株式会社", "Acme France"), ("Acme France", "株式会社"), ("SARL", "Acme")],
+    + [("株式会社", "Acme France"), ("Acme France", "株式会社"), ("SARL", "Acme")]
+    + [("E.D.F.", "EDF"), ("EDF", "E.D.F.")],
 )
 def test_customer_name_is_tolerant(printed: str, company: str) -> None:
     assert not mismatch(printed, company)
@@ -166,6 +194,7 @@ def test_order_number_must_stand_alone_in_the_reference(
         ("1.234.567", "1234567"),
         ("1,234,567", "1234567"),
         ("12 EUR", "12"),
+        ("0,125", "0.125"),
     ],
 )
 def test_usual_amounts_are_read(env: Env, amount: str, value: str) -> None:

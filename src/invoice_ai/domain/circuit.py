@@ -77,9 +77,9 @@ def parse_iban(text: str) -> str:
 
 
 AMOUNT = re.compile(r"-?\d+([.,]\d+)?")
-AMBIGUOUS = re.compile(r"-?\d{1,3}[.,]\d{3}")
-THOUSANDS_DOT = re.compile(r"-?\d{1,3}(\.\d{3})+(,\d+)?")
-THOUSANDS_COMMA = re.compile(r"-?\d{1,3}(,\d{3})+(\.\d+)?")
+AMBIGUOUS = re.compile(r"-?[1-9]\d{0,2}[.,]\d{3}")  # « 0,125 » n'est pas un nombre de milliers
+THOUSANDS_DOT = re.compile(r"-?[1-9]\d{0,2}(\.\d{3})+(,\d+)?")
+THOUSANDS_COMMA = re.compile(r"-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?")
 CURRENCY = re.compile(r"^(€|eur)\s*|\s*(€|eur)$", re.IGNORECASE)
 
 
@@ -136,7 +136,11 @@ NOISE_WORDS = frozenset(
 
 def name_words(text: str | None) -> frozenset[str]:
     """Mots significatifs d'un nom : sans accents, casse, ponctuation ni mots de `NOISE_WORDS`."""
-    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    spelled = (
+        (text or "").replace("œ", "oe").replace("Œ", "OE").replace("æ", "ae").replace("Æ", "AE")
+    )
+    plain = unicodedata.normalize("NFKD", spelled).encode("ascii", "ignore").decode()
+    plain = re.sub(r"(?<=[A-Za-z])\.(?=[A-Za-z])", "", plain)  # « S.A.R.L. » = « SARL »
     words = re.findall(r"[a-z0-9]+", plain.casefold())
     return frozenset(w for w in words if w not in NOISE_WORDS)
 
@@ -149,9 +153,11 @@ def same_vendor_name(a: str | None, b: str | None) -> bool:
     return bool(wa) and wa == name_words(b)
 
 
-def customer_name_differs(a: str | None, b: str | None) -> bool:
-    """Nom du client autre que celui de l'entreprise : tolérant, les mots de l'un peuvent
-    n'être qu'une partie de ceux de l'autre. Sans mot latin d'un côté, on ne conclut pas."""
+def names_conflict(a: str | None, b: str | None) -> bool:
+    """Deux noms d'une même entité (même SIREN, ou client et entreprise paramétrée) qui ne
+    peuvent pas la désigner : tolérant, les mots de l'un peuvent n'être qu'une partie de ceux
+    de l'autre (enseigne, « Informatique », « France »). Sans mot latin d'un côté, on ne
+    conclut pas."""
     wa, wb = name_words(a), name_words(b)
     return bool(wa) and bool(wb) and not (wa <= wb or wb <= wa)
 
