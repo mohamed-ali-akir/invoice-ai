@@ -18,7 +18,17 @@ from stdnum.exceptions import InvalidComponent, ValidationError
 from stdnum.fr import siren as fr_siren
 from stdnum.fr import siret as fr_siret
 
-from invoice_ai.domain.models import Invoice, Issue, Severity
+from invoice_ai.domain.circuit import (
+    PO_TOLERANCE,
+    ApprovalLevels,
+    Company,
+    PurchaseOrder,
+    name_key,
+    names_agree,
+    sirens,
+)
+from invoice_ai.domain.circuit import compact as compact_id
+from invoice_ai.domain.models import Invoice, Issue, Party, Severity
 from invoice_ai.domain.normalize import ISO_CURRENCIES
 
 TOLERANCE = Decimal("0.02")
@@ -34,6 +44,9 @@ SimilarLookup = Callable[[Invoice], str | None]
 """Description d'une facture déjà reçue du même fournisseur, même total, date proche, autre
 numéro ; None s'il n'y en a pas."""
 
+OrderLookup = Callable[[str], PurchaseOrder | None]
+"""Bon de commande importé portant ce numéro (comparé sans casse ni ponctuation)."""
+
 
 @dataclass(frozen=True)
 class RuleContext:
@@ -46,6 +59,12 @@ class RuleContext:
     max_age_days: int = 365
     auto_approve_max: Decimal | None = None
     """Au-delà de ce total, un humain regarde toujours, même si tout est juste."""
+    approval_levels: ApprovalLevels = ()
+    """Seuils de montant à plusieurs approbateurs ; le premier impose aussi un humain."""
+    company: Company | None = None
+    """Entreprise destinataire des factures ; sans elle, le destinataire n'est pas contrôlé."""
+    purchase_order: OrderLookup | None = None
+    """Bons de commande importés ; None tant qu'aucun fichier n'a été importé."""
 
 
 Rule = Callable[[Invoice, RuleContext], list[Issue]]
@@ -99,6 +118,11 @@ RULE_CODES = frozenset(
         "recovery_fee_not_40",
         "missing_reform_mention",
         "vat_on_debits_goods",
+        "wrong_customer",
+        "customer_name_mismatch",
+        "vendor_is_company",
+        "po_unknown",
+        "po_amount_mismatch",
     }
 )
 """Codes produits par les règles : ils dépendent seulement de la facture (et du registre des
@@ -345,14 +369,19 @@ def tax_rate_legal(inv: Invoice, _: RuleContext) -> list[Issue]:
 
 
 def amount_under_threshold(inv: Invoice, ctx: RuleContext) -> list[Issue]:
-    if ctx.auto_approve_max is None or inv.total is None or inv.total <= ctx.auto_approve_max:
+    """Au-delà du plafond d'approbation automatique, ou du premier seuil à plusieurs
+    approbateurs, un humain approuve toujours."""
+    limits = [threshold for threshold, _ in ctx.approval_levels]
+    if ctx.auto_approve_max is not None:
+        limits.append(ctx.auto_approve_max)
+    if not limits or inv.total is None or inv.total <= min(limits):
         return []
     return [
         _issue(
             "amount_over_threshold",
             "total",
             "warning",
-            f"total {inv.total} au-delà du seuil d'approbation seule ({ctx.auto_approve_max})",
+            f"total {inv.total} au-delà du seuil d'approbation seule ({min(limits)})",
         )
     ]
 
@@ -1077,6 +1106,93 @@ def reform_mentions(inv: Invoice, _: RuleContext) -> list[Issue]:
     return issues
 
 
+def _identifies(company: Company, party: Party) -> bool:
+    vat = compact_id(party.vat_id)
+    same_vat = bool(vat) and vat == compact_id(company.vat_id)
+    return same_vat or bool(sirens(party.siren, party.siret, party.vat_id) & company.sirens)
+
+
+def _has_ids(party: Party) -> bool:
+    return bool(sirens(party.siren, party.siret, party.vat_id) or compact_id(party.vat_id))
+
+
+def addressed_to_company(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    """La facture est adressée à l'entreprise paramétrée (O8) : SIREN, SIRET ou n° de TVA du
+    client, sinon son nom. Une facture dont le fournisseur est l'entreprise elle-même trahit un
+    fournisseur et un client intervertis."""
+    company = ctx.company
+    if company is None:
+        return []
+    issues: list[Issue] = []
+    vendor_name = name_key(inv.vendor.name)
+    if _identifies(company, inv.vendor) or (
+        vendor_name is not None and vendor_name == name_key(company.name)
+    ):
+        issues.append(
+            _issue(
+                "vendor_is_company",
+                "vendor.name",
+                "error",
+                "le fournisseur lu est votre entreprise : fournisseur et client intervertis ?",
+            )
+        )
+    customer = inv.customer
+    if _has_ids(customer):
+        if not _identifies(company, customer):
+            shown = customer.siren or customer.siret or customer.vat_id
+            issues.append(
+                _issue(
+                    "wrong_customer",
+                    "customer.siren" if customer.siren else "customer.vat_id",
+                    "error",
+                    f"facture adressée à {customer.name or 'une autre entreprise'} ({shown}), "
+                    "pas à votre entreprise",
+                )
+            )
+    elif customer.name and company.name and not names_agree(customer.name, company.name):
+        issues.append(
+            _issue(
+                "customer_name_mismatch",
+                "customer.name",
+                "warning",
+                f"client « {customer.name} » : ce n'est pas le nom de votre entreprise "
+                f"({company.name})",
+            )
+        )
+    return issues
+
+
+def purchase_order_matches(inv: Invoice, ctx: RuleContext) -> list[Issue]:
+    """Rapprochement avec les bons de commande importés (O28) : le numéro existe et le TTC
+    correspond à 1 % près. Sans fichier importé, ou sans n° sur la facture, rien à contrôler."""
+    if ctx.purchase_order is None or not inv.purchase_order:
+        return []
+    order = ctx.purchase_order(inv.purchase_order)
+    if order is None:
+        return [
+            _issue(
+                "po_unknown",
+                "purchase_order",
+                "warning",
+                f"bon de commande {inv.purchase_order} absent du fichier des commandes",
+            )
+        ]
+    if inv.total is None:
+        return []
+    tolerance = max(TOLERANCE, abs(order.amount) * PO_TOLERANCE)
+    if abs(inv.total - order.amount) <= tolerance:
+        return []
+    return [
+        _issue(
+            "po_amount_mismatch",
+            "total",
+            "error",
+            f"total {inv.total} pour la commande {order.number} de {order.amount} "
+            f"(écart toléré {tolerance.quantize(Decimal('0.01'))})",
+        )
+    ]
+
+
 RULES: tuple[Rule, ...] = (
     required_fields,
     totals_consistent,
@@ -1109,6 +1225,8 @@ RULES: tuple[Rule, ...] = (
     company_ids_valid,
     legal_mentions,
     reform_mentions,
+    addressed_to_company,
+    purchase_order_matches,
 )
 
 

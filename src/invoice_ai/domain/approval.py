@@ -33,8 +33,26 @@ def fraud_flags(issues: Iterable[Issue], corrected_fields: Iterable[str] = ()) -
     return frozenset(flags)
 
 
+LEVEL_FLAG = "seuil:"
+"""Marque d'un seuil de montant franchi (`seuil:3` : trois approbateurs distincts). Comme les
+signes de fraude, elle reste acquise : baisser le total à la main ne la retire pas."""
+
+
+def level_flags(required: int) -> frozenset[str]:
+    """Marque du nombre d'approbateurs exigé par le montant (aucune s'il en faut un seul)."""
+    return frozenset({f"{LEVEL_FLAG}{required}"}) if required > 1 else frozenset()
+
+
 def approvals_needed(flags: Iterable[str]) -> int:
-    return 2 if any(True for _ in flags) else 1
+    """Deux approbateurs sur tout signe de fraude ; davantage si un seuil de montant l'exige."""
+    needed = 1
+    for flag in flags:
+        count = flag.removeprefix(LEVEL_FLAG)
+        if count != flag and count.isascii() and count.isdigit():
+            needed = max(needed, int(count))
+        else:
+            needed = max(needed, 2)
+    return needed
 
 
 def approval_complete(flags: Iterable[str], approvers: set[str], editors: set[str]) -> bool:

@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import sys
 from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from invoice_ai.doctor import Environment
+    from invoice_ai.domain.circuit import ApprovalLevels, Company
     from invoice_ai.storage.db import Store
 
 
@@ -229,6 +231,11 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
             "refusé : corriger les points BLOQUANT ci-dessus (invoice-ai doctor)", file=sys.stderr
         )
         return 1
+    try:
+        company = company_from_env(os.environ)
+    except ValueError as exc:
+        print(f"refusé : INVOICE_AI_COMPANY_* : {exc}", file=sys.stderr)
+        return 1
     configure_logging(data / "invoice-ai.log")
     log = logging.getLogger(__name__)
     if client.data_notice:
@@ -246,6 +253,8 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         extractor=LlmExtractor(client=client),
         model=client.model,
         auto_approve_max=args.auto_approve_max,
+        approval_levels=args.approval_levels,
+        company=company,
     )
     config = AppConfig(
         store=store,
@@ -316,6 +325,58 @@ def cmd_user(args: argparse.Namespace) -> int:
     else:
         print(f"{args.username} : {args.user_command} fait ; ses sessions ouvertes sont fermées")
     return 0
+
+
+COMPANY_ENV = ("INVOICE_AI_COMPANY_SIREN", "INVOICE_AI_COMPANY_VAT", "INVOICE_AI_COMPANY_NAME")
+
+
+def company_from_env(environ: Mapping[str, str]) -> Company | None:
+    """Entreprise destinataire imposée par l'environnement (elle prime sur `invoice-ai company
+    set`) ; None si aucune variable n'est posée. Lève `ValueError` sur une clé fausse."""
+    from invoice_ai.domain.circuit import parse_company
+
+    siren, vat, name = (environ.get(key, "").strip() or None for key in COMPANY_ENV)
+    if siren is None and vat is None and name is None:
+        return None
+    return parse_company(siren, vat, name)
+
+
+def cmd_company(args: argparse.Namespace) -> int:
+    """Entreprise à qui les factures doivent être adressées (O8)."""
+    from invoice_ai.domain.circuit import parse_company
+
+    store = _store(args)
+    if args.company_command == "show":
+        company = store.company()
+        if company is None:
+            print("aucune entreprise réglée : le destinataire des factures n'est pas contrôlé")
+        else:
+            print(
+                f"SIREN {company.siren or '-'} · TVA {company.vat_id or '-'} · {company.name or '-'}"
+            )
+        return 0
+    if args.company_command == "clear":
+        store.set_company(None, args.par)
+        print("entreprise effacée : le destinataire des factures n'est plus contrôlé")
+        return 0
+    try:
+        company = parse_company(args.siren, args.vat, args.name)
+    except ValueError as exc:
+        print(f"refusé : {exc}", file=sys.stderr)
+        return 1
+    store.set_company(company, args.par)
+    print(f"entreprise réglée : SIREN {company.siren} · TVA {company.vat_id or '-'}")
+    return 0
+
+
+def approval_levels(text: str) -> ApprovalLevels:
+    """Type argparse de `--approval-levels` : une erreur devient un message d'usage."""
+    from invoice_ai.domain.circuit import parse_levels
+
+    try:
+        return parse_levels(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def doctor_environment(args: argparse.Namespace) -> Environment:
@@ -574,6 +635,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=Decimal(10000),
         help="total au-delà duquel un humain approuve toujours (défaut : 10000)",
     )
+    serve.add_argument(
+        "--approval-levels",
+        type=approval_levels,
+        default=(),
+        help="seuils TTC à plusieurs approbateurs distincts, ex. 5000:2,20000:3",
+    )
     serve.set_defaults(func=cmd_serve)
 
     user = sub.add_parser("user", help="gérer les comptes")
@@ -601,6 +668,19 @@ def build_parser() -> argparse.ArgumentParser:
             )
         action.add_argument("--data", default="data/app", help="dossier de la base")
         action.set_defaults(func=cmd_user)
+
+    company = sub.add_parser("company", help="entreprise destinataire des factures (SIREN, TVA)")
+    company_sub = company.add_subparsers(dest="company_command", required=True)
+    company_set = company_sub.add_parser("set", help="régler l'entreprise (SIREN ou n° de TVA)")
+    company_set.add_argument("--siren")
+    company_set.add_argument("--vat", help="n° de TVA intracommunautaire")
+    company_set.add_argument("--name", help="raison sociale")
+    company_sub.add_parser("show", help="afficher le réglage")
+    company_sub.add_parser("clear", help="ne plus contrôler le destinataire")
+    for action in company_sub.choices.values():
+        action.add_argument("--par", default="ligne de commande", help="qui fait le réglage")
+        action.add_argument("--data", default="data/app")
+        action.set_defaults(func=cmd_company)
 
     purge_cmd = sub.add_parser("purge", help="appliquer la durée de rétention maintenant (RGPD)")
     purge_cmd.add_argument("--data", default="data/app")

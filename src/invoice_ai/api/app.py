@@ -41,7 +41,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictStr
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from invoice_ai.alerts import AlertMonitor
@@ -57,11 +57,25 @@ from invoice_ai.api.auth import (
     same_origin,
     sign_session,
 )
-from invoice_ai.domain.approval import approvals_needed
+from invoice_ai.domain.approval import approvals_needed, level_flags
+from invoice_ai.domain.circuit import (
+    ImportRejected,
+    parse_order_file,
+    parse_vendor_file,
+    required_approvals,
+)
 from invoice_ai.domain.models import CORE_FIELDS, Invoice, Issue
 from invoice_ai.domain.rules import RULE_CODES, validate
 from invoice_ai.retention import RetentionPolicy, RetentionWorker
-from invoice_ai.storage.db import DocumentChanged, DocumentLocked, DocumentRow, Store, User
+from invoice_ai.storage.db import (
+    LOCKED_STATUSES,
+    MAX_REASON,
+    DocumentChanged,
+    DocumentLocked,
+    DocumentRow,
+    Store,
+    User,
+)
 from invoice_ai.worker import Worker, local_today, page_image_path
 
 log = logging.getLogger(__name__)
@@ -77,6 +91,8 @@ SIGNATURES: dict[str, tuple[bytes, ...]] = {
     ".xml": (b"<?xml", b"\xef\xbb\xbf<?xml", b"<"),
 }
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_IMPORT_BYTES = 2 * 1024 * 1024
+"""Fichier de fournisseurs ou de commandes : au-delà, ce n'est pas un export de PME."""
 PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 
@@ -219,6 +235,11 @@ def as_text(value: Any) -> str:
     if isinstance(value, Decimal):
         return format(value, "f")
     return str(value)
+
+
+class RejectIn(BaseModel):
+    reason: StrictStr = Field(max_length=MAX_REASON)
+    """Motif du rejet, obligatoire, gardé au journal."""
 
 
 class ReviewIn(BaseModel):
@@ -389,6 +410,7 @@ def create_app(config: AppConfig) -> FastAPI:
             "error": row.error,
             "reviewed_by": row.reviewed_by,
             "version": row.version,
+            "rejection_reason": row.rejection_reason,
             "approvals": store.approvals(row.id),
             "approvals_needed": approvals_needed(store.flags(row.id)),
             "flags": sorted(store.flags(row.id)),
@@ -420,8 +442,36 @@ def create_app(config: AppConfig) -> FastAPI:
         return row
 
     def rule_issues(invoice: Invoice, document_id: int) -> list[Issue]:
-        context = store.rule_context(document_id, config.today(), config.worker.auto_approve_max)
+        worker = config.worker
+        context = store.rule_context(
+            document_id,
+            config.today(),
+            worker.auto_approve_max,
+            approval_levels=worker.approval_levels,
+            company=worker.company,
+        )
         return validate(invoice, context)
+
+    def reject(document_id: int, user: User, reason: str) -> DocumentRow:
+        document_or_404(document_id)
+        if not user.can_approve:
+            raise HTTPException(403, "seul un approbateur peut rejeter une facture")
+        if not reason.strip():
+            raise HTTPException(422, "motif du rejet requis")
+        try:
+            return store.reject(document_id, user.username, reason)
+        except DocumentLocked as exc:
+            raise HTTPException(409, "facture déjà approuvée ou rejetée : verrouillée") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def read_import(upload: UploadFile, user: User) -> bytes:
+        if not user.can_approve:
+            raise HTTPException(403, "seul un approbateur importe un fichier de référence")
+        content = upload.file.read(MAX_IMPORT_BYTES + 1)
+        if len(content) > MAX_IMPORT_BYTES:
+            raise HTTPException(413, "fichier trop gros (2 Mo au plus)")
+        return content
 
     def review(
         document_id: int,
@@ -443,8 +493,8 @@ def create_app(config: AppConfig) -> FastAPI:
         stored = store.extraction(row.id)
         if stored is None:
             raise HTTPException(409, "pas encore d'extraction pour ce document")
-        if row.status == "approved":
-            raise HTTPException(409, "facture approuvée : elle est verrouillée")
+        if row.status in LOCKED_STATUSES:
+            raise HTTPException(409, "facture approuvée ou rejetée : elle est verrouillée")
         if approve and not user.can_approve:
             raise HTTPException(403, "seul un approbateur peut approuver une facture")
         try:
@@ -482,9 +532,12 @@ def create_app(config: AppConfig) -> FastAPI:
                 approve=approve,
                 override_reason=reason if approve and errors else None,
                 expected_version=version,
+                extra_flags=level_flags(
+                    required_approvals(invoice.total, config.worker.approval_levels)
+                ),
             )
         except DocumentLocked as exc:
-            raise HTTPException(409, "facture approuvée : elle est verrouillée") from exc
+            raise HTTPException(409, "facture approuvée ou rejetée : elle est verrouillée") from exc
         except DocumentChanged as exc:
             raise HTTPException(
                 409, "facture modifiée entre-temps par quelqu'un d'autre : rechargez-la"
@@ -590,6 +643,43 @@ def create_app(config: AppConfig) -> FastAPI:
         review(document_id, body.values, user, body.approve, body.override_reason, body.version)
         return detail(document_or_404(document_id))
 
+    @app.post("/api/documents/{document_id}/reject")
+    def api_reject(user: CurrentUser, document_id: int, body: RejectIn) -> dict[str, Any]:
+        return detail(reject(document_id, user, body.reason))
+
+    @app.get("/api/vendors")
+    def api_vendors(_: CurrentUser) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": v.id,
+                "name": v.name,
+                "siren": v.siren,
+                "vat_id": v.vat_id,
+                "ibans": list(v.ibans),
+            }
+            for v in store.vendors()
+        ]
+
+    @app.post("/api/vendors/import")
+    def api_import_vendors(
+        user: CurrentUser, file: Annotated[UploadFile, File()]
+    ) -> dict[str, int]:
+        """CSV `nom;siren;tva;iban` : tout ou rien, chaque ligne fausse est nommée."""
+        try:
+            rows = parse_vendor_file(read_import(file, user))
+            return store.import_vendors(rows, user.username)
+        except ImportRejected as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/purchase-orders/import")
+    def api_import_orders(user: CurrentUser, file: Annotated[UploadFile, File()]) -> dict[str, int]:
+        """CSV `numero;montant_ttc` : tout ou rien, chaque ligne fausse est nommée."""
+        try:
+            orders = parse_order_file(read_import(file, user))
+        except ImportRejected as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"orders": store.import_purchase_orders(orders, user.username)}
+
     @app.get("/api/stats")
     def api_stats(_: CurrentUser) -> dict[str, int]:
         return store.counts()
@@ -634,7 +724,7 @@ def create_app(config: AppConfig) -> FastAPI:
             return Response("jeton requis", status_code=401, headers={"WWW-Authenticate": "Bearer"})
         counts = store.counts()
         lines = ["# TYPE invoice_ai_documents gauge"]
-        for status in ("queued", "processing", "needs_review", "approved", "failed"):
+        for status in ("queued", "processing", "needs_review", "approved", "failed", "rejected"):
             lines.append(f'invoice_ai_documents{{status="{status}"}} {counts.get(status, 0)}')
         lines.append("# TYPE invoice_ai_step_seconds_avg gauge")
         for step, average in sorted(store.step_durations().items()):
@@ -808,6 +898,27 @@ def create_app(config: AppConfig) -> FastAPI:
             query = urlencode({"error": str(exc.detail)})
             return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)
         return RedirectResponse(f"/documents/{document_id}", status_code=303)
+
+    @app.post("/documents/{document_id}/reject")
+    async def reject_form(
+        user: CurrentUser, request: Request, document_id: int
+    ) -> RedirectResponse:
+        form = await request.form()
+        reason = str(form.get("reason", ""))
+        try:
+            if len(reason) > MAX_REASON:
+                raise HTTPException(422, f"motif trop long ({MAX_REASON} caractères au plus)")
+            reject(document_id, user, reason)
+        except HTTPException as exc:
+            query = urlencode({"error": str(exc.detail)})
+            return RedirectResponse(f"/documents/{document_id}?{query}", status_code=303)
+        return RedirectResponse(f"/documents/{document_id}", status_code=303)
+
+    @app.get("/vendors", response_class=HTMLResponse)
+    def vendors_page(user: CurrentUser, request: Request) -> HTMLResponse:
+        return TEMPLATES.TemplateResponse(
+            request, "vendors.html", {"user": user, "vendors": store.vendors()}
+        )
 
     @app.post("/documents/{document_id}/retry")
     def retry_form(user: CurrentUser, document_id: int) -> RedirectResponse:

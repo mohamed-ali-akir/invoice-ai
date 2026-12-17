@@ -28,6 +28,15 @@
 </p>
 {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
 {% if doc.error %}<div class="error-box">{{ doc.error }}</div>{% endif %}
+{% if doc.status == "rejected" %}
+<div class="error-box">Facture rejetée par {{ doc.reviewed_by }} : {{ doc.rejection_reason }}. Elle est verrouillée et ne part pas à l'export.</div>
+{% endif %}
+{% if doc.status in ("needs_review", "failed") and user.can_approve %}
+<form method="post" action="/documents/{{ doc.id }}/reject" class="card" style="display:flex;gap:8px;align-items:center">
+  <input name="reason" maxlength="1000" required placeholder="Motif du rejet (obligatoire)" style="max-width:420px">
+  <button type="submit" class="secondary">Rejeter la facture</button>
+</form>
+{% endif %}
 {% if doc.status == "failed" %}
 <form method="post" action="/documents/{{ doc.id }}/retry" class="card">
   <button type="submit">Relancer</button>
@@ -71,12 +80,12 @@
         {% for i in f.issues %}<div class="issue {{ i.severity }}">[{{ i.severity }}] {{ i.message }}</div>{% endfor %}
       </div>
       {% endfor %}
-      {% if doc.status == "approved" %}
-      <p class="muted">Facture approuvée : elle est verrouillée.</p>
+      {% if doc.status in ("approved", "rejected") %}
+      <p class="muted">Facture {{ "approuvée" if doc.status == "approved" else "rejetée" }} : elle est verrouillée.</p>
       {% else %}
       {% if doc.approvals_needed > 1 %}
-      <p class="error-box">Signe de fraude ({{ doc.flags|join(", ") }}) : deux approbateurs
-        distincts sont nécessaires. Approbations : {{ doc.approvals|join(", ") or "aucune" }}
+      <p class="error-box">Signe de fraude ou seuil de montant ({{ doc.flags|join(", ") }}) :
+        {{ doc.approvals_needed }} approbateurs distincts sont nécessaires. Approbations : {{ doc.approvals|join(", ") or "aucune" }}
         ({{ doc.approvals|length }}/{{ doc.approvals_needed }}). Toute correction les efface.</p>
       {% endif %}
       <div style="display:flex;gap:8px;align-items:center;margin-top:12px">

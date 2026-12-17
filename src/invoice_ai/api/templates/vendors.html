@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Fournisseurs · invoice-ai{% endblock %}
+{% block content %}
+<div class="card">
+  <h3 style="margin-top:0">Fournisseurs connus</h3>
+  <p class="muted">Identifiés par SIREN ou n° de TVA. Import : <code>POST /api/vendors/import</code>
+    (CSV <code>nom;siren;tva;iban</code>, approbateur). Un IBAN importé ne vaut que pour les
+    factures reçues après l'import.</p>
+  <table>
+    <tr><th>Nom</th><th>SIREN</th><th>N° TVA</th><th>IBAN importés</th></tr>
+    {% for v in vendors %}
+    <tr>
+      <td>{{ v.name or "" }}</td><td>{{ v.siren or "" }}</td><td>{{ v.vat_id or "" }}</td>
+      <td>{% for i in v.ibans %}<div>{{ i.iban }} <span class="muted">· {{ i.imported_by }}, {{ i.imported_at|paris }}</span></div>{% endfor %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="4" class="muted">Aucun fournisseur importé.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

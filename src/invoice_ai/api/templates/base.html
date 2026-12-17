@@ -22,7 +22,7 @@
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }
   .s-approved { background:var(--ok-bg); color:var(--ok); }
   .s-needs_review { background:var(--warn-bg); color:var(--warn); }
-  .s-failed { background:var(--err-bg); color:var(--err); }
+  .s-failed, .s-rejected { background:var(--err-bg); color:var(--err); }
   .s-queued, .s-processing { background:#eef2ff; color:var(--accent); }
   .stats { display:flex; gap:12px; flex-wrap:wrap; }
   .stat { flex:1; min-width:140px; }
@@ -40,6 +40,7 @@
   {% if user %}
   <a href="/">Tableau de bord</a>
   <a href="/review">À revoir</a>
+  <a href="/vendors">Fournisseurs</a>
   <span style="margin-left:auto" class="muted">{{ user.username }} ({{ "approbateur" if user.can_approve else "réviseur" }})</span>
   <form method="post" action="/logout" style="margin:0"><button class="secondary" type="submit">Déconnexion</button></form>
   {% endif %}
