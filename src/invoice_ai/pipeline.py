@@ -33,7 +33,7 @@ from invoice_ai.domain.rules import RuleContext, validate
 from invoice_ai.domain.structured import document_type_issues, xml_visible_issues
 from invoice_ai.einvoice import EInvoiceError, embedded_xml, read_einvoice, read_xml_file
 from invoice_ai.extraction.extractor import ExtractionError, Extractor
-from invoice_ai.extraction.ollama import OllamaError
+from invoice_ai.extraction.port import ModelError
 
 Loader = Callable[[Path], OcrDocument]
 
@@ -153,14 +153,14 @@ def process_document(
 
     try:
         raw = timed("extraction", lambda: extractor.extract(document))
-    except (ExtractionError, OllamaError) as exc:
+    except (ExtractionError, ModelError) as exc:
         return Result(
             source,
             "failed",
             document=document,
             timings=timings,
             error=f"extraction : {exc}",
-            retryable=isinstance(exc, OllamaError),
+            retryable=isinstance(exc, ModelError),
         )
 
     raw, filled = fill_missing_ids(raw, document.text)

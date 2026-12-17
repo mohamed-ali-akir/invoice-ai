@@ -44,6 +44,9 @@
   <form method="post" action="/logout" style="margin:0"><button class="secondary" type="submit">Déconnexion</button></form>
   {% endif %}
 </header>
+{% if request.app.state.data_notice %}
+<div class="data-notice" role="alert" style="background:var(--warn-bg);color:var(--warn);padding:10px 24px;font-weight:600">{{ request.app.state.data_notice }}</div>
+{% endif %}
 <main>{% block content %}{% endblock %}</main>
 </body>
 </html>
