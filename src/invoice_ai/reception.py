@@ -111,11 +111,21 @@ def safe_filename(name: str | None, default: str = "piece-jointe") -> str:
     return text
 
 
+def sniffed_suffix(content: bytes) -> str:
+    """Extension d'après la signature binaire (PDF, images), pour une pièce jointe sans extension
+    ni type MIME utile (`application/octet-stream`) ; chaîne vide si rien ne correspond. Le XML
+    n'est pas deviné : son début (« < ») est trop commun."""
+    for suffix, signatures in SIGNATURES.items():
+        if suffix != ".xml" and content.startswith(signatures):
+            return suffix
+    return ""
+
+
 def refusal(name: str, content: bytes) -> str | None:
     """Raison du refus d'un fichier reçu, ou None s'il est accepté."""
     suffix = Path(name).suffix.lower()
     if suffix not in SIGNATURES:
-        return f"type non accepté ({suffix or 'sans extension'})"
+        return "type non accepté"  # sans le suffixe : il vient du nom choisi par l'expéditeur
     if len(content) > MAX_BYTES:
         return f"fichier trop gros (max {MAX_BYTES // (1024 * 1024)} Mo)"
     if not content.startswith(SIGNATURES[suffix]):
@@ -435,6 +445,8 @@ class MailboxPoller(Poller):
             name = safe_filename(filename)
             if Path(name).suffix.lower() not in SIGNATURES and mime in MIME_SUFFIXES:
                 name += MIME_SUFFIXES[mime]
+            if Path(name).suffix.lower() not in SIGNATURES:
+                name += sniffed_suffix(content)
             reason = refusal(name, content)
             if reason is not None:
                 log.info("courriel %s : pièce jointe ignorée, %s", uid, reason)

@@ -219,6 +219,10 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
     from invoice_ai.storage.db import MAX_ATTEMPTS, Store
     from invoice_ai.worker import Worker
 
+    # Lu une fois, avant tout sous-processus (Tesseract de startup_report compris) : aucun
+    # n'hérite du mot de passe IMAP.
+    environment = dict(os.environ)
+    os.environ.pop("INVOICE_AI_IMAP_PASSWORD", None)
     try:
         client = model_config.model_client(os.environ)
     except ValueError as exc:
@@ -243,12 +247,10 @@ def _serve(args: argparse.Namespace, data: Path) -> int:
         log.warning("%s", client.data_notice)
     store = Store(data / "invoice-ai.sqlite3")
     try:
-        receivers = reception.receivers(os.environ, store, data / "files")
+        receivers = reception.receivers(environment, store, data / "files")
     except (ValueError, OSError) as exc:
         print(f"refusé : réception automatique, {exc}", file=sys.stderr)
         return 1
-    # Lu une fois : les sous-processus (Tesseract) n'héritent pas du mot de passe IMAP.
-    os.environ.pop("INVOICE_AI_IMAP_PASSWORD", None)
     for receiver in receivers:
         log.info("réception automatique : %s activée", receiver.label)
     if not client.is_available():
