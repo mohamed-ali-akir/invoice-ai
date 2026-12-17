@@ -92,7 +92,7 @@ class Worker:
             log.error(
                 "document %s : erreur inattendue %s\n%s", document_id, type(exc).__name__, stack
             )
-            self.store.mark_failed(document_id, f"erreur inattendue : {exc!r}")
+            self.store.mark_failed(document_id, f"erreur inattendue : {type(exc).__name__}")
             return True
         log.info("document %s : %s", document_id, status)
         return True

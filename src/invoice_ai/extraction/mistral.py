@@ -65,8 +65,8 @@ class MistralClient:
                 response = http.post("/chat/completions", json=body)
         except httpx.TimeoutException as exc:
             raise ModelTimeout(f"Mistral : délai de {self.timeout:g} s dépassé") from exc
-        except httpx.HTTPError as exc:
-            raise ModelError(f"Mistral injoignable ({type(exc).__name__})") from exc
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+            raise ModelError(f"Mistral injoignable ({type(exc).__name__})") from None
         if response.status_code == 429:
             retry_after = retry_after_seconds(response.headers.get("retry-after"))
             raise ModelRateLimited("Mistral", retry_after)
@@ -88,7 +88,7 @@ class MistralClient:
         try:
             with self._http(3) as http:
                 response = http.get("/models")
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
             return f"Mistral injoignable ({type(exc).__name__})"
         if response.status_code in (401, 403):
             return "clé Mistral refusée (INVOICE_AI_MISTRAL_API_KEY)"

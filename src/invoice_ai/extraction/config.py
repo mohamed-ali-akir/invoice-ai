@@ -48,5 +48,10 @@ def model_client(
     key = environ.get(MISTRAL_KEY_VAR, "").strip()
     if not key:
         raise ValueError(missing_key_message())
+    if not (key.isascii() and key.isprintable()):
+        # Jamais la clé dans le message : il finit au journal et à l'écran.
+        raise ValueError(
+            f"{MISTRAL_KEY_VAR} contient un caractère non ASCII ou invisible : recopier la clé"
+        )
     model = environ.get(MISTRAL_MODEL_VAR, "").strip() or DEFAULT_MODEL
     return MistralClient(api_key=key, model=model, transport=transport)

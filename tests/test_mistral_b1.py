@@ -372,3 +372,48 @@ def test_timeout_quota_and_outage_are_the_same_typed_errors_as_ollama(
         dump = "\n".join(db.iterdump())
     assert "F-1" in dump and KEY not in dump
     assert KEY not in caplog.text
+
+
+# Relecture du diff : une clé non ASCII faisait lever UnicodeEncodeError, dont le repr (avec la clé)
+# finissait en base comme message d'échec du document.
+ODD_KEY = "clé-SECRETE-b1-0123456789"
+
+
+@pytest.mark.grille("B1", "pannes_quota")
+def test_non_ascii_key_never_leaks() -> None:
+    with pytest.raises(ValueError) as refused:
+        model_client({"INVOICE_AI_EXTRACTOR": "mistral", "INVOICE_AI_MISTRAL_API_KEY": ODD_KEY})
+    assert "SECRETE" not in str(refused.value)
+    client = MistralClient(
+        api_key=ODD_KEY, transport=httpx.MockTransport(lambda r: chat_reply("{}"))
+    )
+    with pytest.raises(ModelError) as failed:
+        client.chat([], {})
+    assert "SECRETE" not in str(failed.value) and "SECRETE" not in repr(failed.value)
+    assert "SECRETE" not in client.status()
+
+
+@pytest.mark.grille("B1", "pannes_quota")
+def test_unexpected_worker_error_stores_its_type_not_its_text(
+    tmp_path: Path,
+    invoice: tuple[SynthInvoice, Path],  # noqa: F811
+) -> None:
+    class Leaky:
+        def extract(self, document: Any) -> RawInvoice:
+            raise RuntimeError("Bearer SECRETE-0123456789")
+
+    store = Store(tmp_path / "db.sqlite3")
+    row, _ = store.add_document(invoice[1], tmp_path / "files")
+    worker = Worker(store=store, loader=load_document_with_images, extractor=Leaky(), model="fake")
+    assert worker.process_one()
+    stored = store.get(row.id)
+    assert stored is not None and stored.status == "failed"
+    assert "RuntimeError" in (stored.error or "") and "SECRETE" not in (stored.error or "")
+
+
+@pytest.mark.grille("B1", "pannes_quota")
+@pytest.mark.parametrize("value", ["inf", "Infinity", "nan", "-5", "Wed, 21 Oct 2026 07:28:00 GMT"])
+def test_unusable_retry_after_is_ignored(value: str) -> None:
+    from invoice_ai.extraction.port import retry_after_seconds
+
+    assert retry_after_seconds(value) is None

@@ -189,7 +189,7 @@ def _mistral(env: Environment) -> tuple[Check, ...]:
         response = env.http_get(
             f"{API_URL}/models", headers={"Authorization": f"Bearer {key}"}, timeout=3
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
         check = Check("mistral", False, f"injoignable à {API_URL} ({type(exc).__name__})")
     else:
         if response.status_code in (401, 403):

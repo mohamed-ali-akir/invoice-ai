@@ -7,6 +7,7 @@ des adaptateurs sont toutes des `ModelError` : la file les retente sans savoir d
 
 from __future__ import annotations
 
+import math
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
 
@@ -34,7 +35,9 @@ def retry_after_seconds(value: str | None) -> float | None:
         seconds = float(value) if value is not None else None
     except ValueError:
         return None
-    return seconds if seconds is not None and seconds >= 0 else None
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
 
 
 class ChatClient(Protocol):
