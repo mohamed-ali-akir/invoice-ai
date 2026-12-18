@@ -271,17 +271,27 @@ PRINTED_AMOUNT = re.compile(
 def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvoice, list[Issue]]:
     """Quantité et prix unitaire lus qui ne tombent pas juste (le modèle a pris la valeur d'une
     autre ligne, l'a inventée, ou a collé la quantité au prix : « 2 879,13 » lu 1 × 2 879,13)
-    alors que la rangée de la ligne imprime le montant et un seul couple quantité q, prix v tel
-    que q × v = montant : ce couple est retenu. Seulement si la somme des lignes est recoupée par
-    le sous-total, comme pour le retrait des remises."""
+    alors que la rangée de la ligne imprime son montant et un seul couple quantité q, prix v tel
+    que q × v = montant : ce couple est retenu.
+
+    La rangée d'une ligne n'est jamais devinée : elle doit décrire cette ligne strictement mieux
+    que toute autre ligne de la facture, porter le montant lu, rester dans sa page, et les rangées
+    retenues doivent suivre l'ordre des lignes. Deux montants permutés mènent chacun à la rangée
+    de l'autre ligne : rien n'est réparé, le contrôle de la ligne les envoie en révision.
+    Seulement si le sous-total est lu et que toutes les lignes ont un montant (somme recoupée)."""
     if not raw.subtotal or not all(line.amount for line in raw.line_items):
         return raw, []
+    rows = [row for page in document.pages for row in page.lines()]
+    owned = _owned_rows(raw.line_items, rows)
+    rates = _vat_rates(raw)
     language = raw.language
-    words = document.words
     issues: list[Issue] = []
     lines = []
-    for number, line in enumerate(raw.line_items, start=1):
-        found = _printed_quantity_and_price(line, words, language)
+    for k, line in enumerate(raw.line_items):
+        found = None
+        row = owned[k]
+        if row is not None and _in_order(owned, k):
+            found = _printed_quantity_and_price(line, rows[row], language, rates)
         if found is None:
             lines.append(line)
             continue
@@ -290,9 +300,9 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
         issues.append(
             Issue(
                 code="unit_price_from_row",
-                field=f"line_items.{number - 1}.unit_price",
+                field=f"line_items.{k}.unit_price",
                 severity="info",
-                message=f"ligne {number} : {line.quantity} × {line.unit_price} ne tombe pas "
+                message=f"ligne {k + 1} : {line.quantity} × {line.unit_price} ne tombe pas "
                 f"juste ; {quantity} × {price} imprimés sur la rangée = montant, retenus",
             )
         )
@@ -302,51 +312,108 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
 
 
 QUANTITY_TOKEN = re.compile(r"\d{1,4}")
+DESCRIPTION_WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def _description_words(text: str | None) -> set[str]:
+    return {w.casefold() for w in DESCRIPTION_WORD.findall(text or "")}
+
+
+def _owned_rows(items: list[RawLineItem], rows: list[list[OcrWord]]) -> list[int | None]:
+    """Pour chaque ligne, l'unique rangée qui porte son montant et la décrit strictement mieux
+    que toute autre ligne (au moins la moitié de ses mots) ; None sinon."""
+    wanted = [_description_words(item.description) for item in items]
+    owned: list[int | None] = []
+    for k, item in enumerate(items):
+        hits = []
+        for r, row in enumerate(rows):
+            present = {w for word in row for w in _description_words(word.text)}
+            score = len(wanted[k] & present)
+            if not wanted[k] or 2 * score < len(wanted[k]):
+                continue
+            if any(len(wanted[j] & present) >= score for j in range(len(items)) if j != k):
+                continue
+            if item.amount and locate_all(item.amount, row)[0] >= 1.0:
+                hits.append(r)
+        owned.append(hits[0] if len(hits) == 1 else None)
+    return owned
+
+
+def _in_order(owned: list[int | None], k: int) -> bool:
+    """La rangée de la ligne k vient après celles des lignes d'avant et avant celles d'après."""
+    row = owned[k]
+    assert row is not None
+    return all(
+        other is None or (j < k and other < row) or (j > k and other > row)
+        for j, other in enumerate(owned)
+        if j != k
+    )
+
+
+def _percent(text: str | None) -> Decimal | None:
+    """« 20 % », « 2,1% » → 20, 2.1 ; tout autre texte → None."""
+    match = re.fullmatch(r"\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*%\s*", text or "")
+    return Decimal(match.group(1).replace(",", ".")) if match else None
+
+
+def _vat_rates(raw: RawInvoice) -> set[Decimal]:
+    rates = {_percent(v.rate) for v in raw.vat_breakdown} | {_percent(raw.tax_rate)}
+    rates |= {Decimal(v.rate.replace(",", ".")) for v in raw.vat_breakdown
+              if v.rate and re.fullmatch(r"\d{1,2}(?:[.,]\d{1,2})?", v.rate)}  # fmt: skip
+    return {r for r in rates if r is not None}
 
 
 def _printed_quantity_and_price(
-    line: RawLineItem, words: list[OcrWord], language: Language | None
+    line: RawLineItem,
+    row: list[OcrWord],
+    language: Language | None,
+    rates: set[Decimal],
 ) -> tuple[str, str] | None:
+    """(quantité, prix) imprimés sur la rangée de la ligne, ou None."""
+
     def num(text: str | None) -> Decimal | None:
         return parse_amount(text, language).value if text else None
 
+    # Une remise ou une charge en montant (vraie ou inventée) : la ligne n'est jamais réécrite.
+    # Seule exception : une « remise » en % égale à un taux de TVA de la facture, la colonne Taux
+    # recopiée ; elle n'est retirée ensuite que si la ligne tombe juste sans elle.
+    for adjustment in (line.discount, line.charge):
+        if adjustment and not _is_zero(adjustment) and _percent(adjustment) not in rates:
+            return None
     quantity, price, amount = num(line.quantity), num(line.unit_price), num(line.amount)
     if amount is None or line.amount is None:
         return None
-    if (
-        quantity is not None
-        and price is not None
-        and abs(quantity * price - abs(amount)) <= Decimal("0.01")
-    ):
-        return None
-    score, windows = locate_all(line.amount, words)
-    if score < 1.0:
-        return None
-    position = {id(w): i for i, w in enumerate(words)}
+    if quantity is not None and price is not None:
+        gross = quantity * price
+        share = _percent(line.discount)
+        net = gross * (1 - share / 100) if share is not None else gross
+        if min(abs(gross - abs(amount)), abs(net - abs(amount))) <= Decimal("0.01"):
+            # Déjà juste, avec ou sans sa remise en % : rien à réparer.
+            return None
+    window = locate_all(line.amount, row)[1][0]
+    described = _description_words(line.description)
+    first = next((i for i, w in enumerate(row) if _description_words(w.text) & described), len(row))
+    # Seuls les mots après le début de la description : le n° de ligne en tête n'est pas une
+    # quantité.
+    rest = [w.text.rstrip("€$£") for w in row[first:] if w not in window]
+    percent = {j for j in range(len(rest) - 1) if rest[j + 1].startswith("%")}
     candidates: set[tuple[str, str]] = set()
-    for window in windows:
-        start = end = position[id(window[0])]
-        while start > 0 and words[start - 1].line == window[0].line:
-            start -= 1
-        while end + 1 < len(words) and words[end + 1].line == window[0].line:
-            end += 1
-        rest = [w.text.rstrip("€$£") for w in words[start : end + 1] if w not in window]
-        # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul,
-        # n'importe où ailleurs dans la rangée. Seul un couple unique qui tombe juste est retenu.
-        for i in range(len(rest)):
-            for size in (1, 2, 3):
-                piece = " ".join(rest[i : i + size]).strip()
-                if i + size > len(rest) or not PRINTED_AMOUNT.fullmatch(piece):
+    # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul, ailleurs
+    # dans la rangée, jamais suivi de « % ». Seul un couple unique qui tombe juste est retenu.
+    for i in range(len(rest)):
+        for size in (1, 2, 3):
+            piece = " ".join(rest[i : i + size]).strip()
+            if i + size > len(rest) or not PRINTED_AMOUNT.fullmatch(piece):
+                continue
+            value = num(piece)
+            if value is None:
+                continue
+            for j, token in enumerate(rest):
+                if i <= j < i + size or j in percent or not QUANTITY_TOKEN.fullmatch(token):
                     continue
-                value = num(piece)
-                if value is None:
-                    continue
-                for j, token in enumerate(rest):
-                    if i <= j < i + size or not QUANTITY_TOKEN.fullmatch(token):
-                        continue
-                    q = Decimal(token)
-                    if q > 0 and abs(q * value - abs(amount)) <= Decimal("0.01"):
-                        candidates.add((token, piece))
+                q = Decimal(token)
+                if q > 0 and abs(q * value - abs(amount)) <= Decimal("0.01"):
+                    candidates.add((token, piece))
     return candidates.pop() if len(candidates) == 1 else None
 
 

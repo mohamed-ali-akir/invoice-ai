@@ -173,11 +173,16 @@ def process_document(
         )
 
     raw, filled = fill_missing_ids(raw, document.text)
-    raw, repriced = unit_price_from_row(raw, document)
-    filled += repriced
+    # Remises absentes de la page d'abord : une remise imprimée bloque ensuite toute réécriture
+    # de la quantité ou du prix de sa ligne.
     raw, unwritten = drop_unwritten_line_adjustments(raw, document)
+    raw, repriced = unit_price_from_row(raw, document)
+    if repriced:
+        # Prix réparé : le taux recopié en remise tombe s'il est désormais inutile.
+        raw, unused = drop_unwritten_line_adjustments(raw, document)
+        repriced += unused
     raw, tax_total = tax_total_from_breakdown(raw, document)
-    filled += unwritten + tax_total
+    filled += unwritten + repriced + tax_total
     normalized = normalize(raw)
     evidence = ground(raw, document)
     issues = (
