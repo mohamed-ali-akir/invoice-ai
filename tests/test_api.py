@@ -4,7 +4,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -340,7 +340,7 @@ class LockedStore(Store):
         self.calls = 0
         self.stop_event = stop
 
-    def claim_next(self) -> DocumentRow | None:
+    def claim_next(self, at: datetime | None = None) -> DocumentRow | None:
         self.calls += 1
         if self.calls >= 2:
             self.stop_event.set()

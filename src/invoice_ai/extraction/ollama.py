@@ -15,14 +15,18 @@ from urllib.parse import urlsplit
 import httpx
 
 from invoice_ai.extraction.port import (
+    UNAVAILABLE_STATUSES,
     ModelError,
     ModelRateLimited,
     ModelTimeout,
+    ModelUnavailable,
     retry_after_seconds,
 )
 
 DEFAULT_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:7b"
+SEED = 42
+"""Graine fixe : avec la température 0, le même texte donne la même extraction (B4)."""
 
 
 OllamaError = ModelError
@@ -52,6 +56,16 @@ def check_url(url: str) -> str:
     )
 
 
+def _with_tag(name: str) -> str:
+    """Nom Ollama complet : sans étiquette, Ollama sert le modèle sous `:latest`."""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def served(model: str, names: set[str]) -> bool:
+    """`model` figure parmi les modèles servis, l'étiquette implicite `:latest` comprise."""
+    return _with_tag(model) in {_with_tag(n) for n in names}
+
+
 @dataclass
 class OllamaClient:
     base_url: str = field(
@@ -73,20 +87,29 @@ class OllamaClient:
             "messages": messages,
             "format": schema,
             "stream": False,
-            # Température 0 : l'extraction doit être reproductible, pas créative.
-            "options": {"temperature": 0, "num_ctx": self.num_ctx},
+            # Température 0 et graine fixe : l'extraction doit être reproductible, pas créative.
+            "options": {"temperature": 0, "seed": SEED, "num_ctx": self.num_ctx},
         }
         try:
             response = httpx.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
+        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # Pas de connexion du tout (hôte muet, pare-feu, veille) : une panne, pas le document.
+            raise ModelUnavailable(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         except httpx.TimeoutException as exc:
             raise ModelTimeout(
                 f"Ollama injoignable sur {self.base_url} : délai de {self.timeout:g} s dépassé"
             ) from exc
+        except httpx.TransportError as exc:
+            raise ModelUnavailable(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         except httpx.HTTPError as exc:
             raise OllamaError(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         if response.status_code == 429:
             retry_after = retry_after_seconds(response.headers.get("retry-after"))
             raise ModelRateLimited("Ollama", retry_after)
+        if response.status_code in UNAVAILABLE_STATUSES:
+            raise ModelUnavailable(
+                f"Ollama indisponible sur {self.base_url} ({response.status_code})"
+            )
         if response.status_code != 200:
             # Le corps peut recopier la requête (texte de la facture) : jamais dans le message.
             raise OllamaError(f"Ollama a répondu {response.status_code}")
@@ -109,7 +132,7 @@ class OllamaClient:
             names = {m["name"] for m in response.json().get("models", [])}
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return f"Ollama injoignable à {self.base_url}"
-        return "ok" if self.model in names else f"modèle absent : ollama pull {self.model}"
+        return "ok" if served(self.model, names) else f"modèle absent : ollama pull {self.model}"
 
     def is_available(self) -> bool:
         try:
@@ -119,4 +142,4 @@ class OllamaClient:
             names = {m["name"] for m in response.json().get("models", [])}
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return False
-        return self.model in names
+        return served(self.model, names)

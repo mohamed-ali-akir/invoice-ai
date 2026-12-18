@@ -452,6 +452,11 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _stamp(at: datetime) -> str:
+    """Horodatage comparable à `now()` (UTC, à la seconde) ; une heure naïve est locale."""
+    return at.astimezone(UTC).isoformat(timespec="seconds")
+
+
 def match_key(text: str | None) -> str | None:
     """Clé de rapprochement pour les doublons : sans casse, espaces ni ponctuation."""
     if not text:
@@ -748,9 +753,10 @@ class Store:
                 (mailbox, uidvalidity, last_uid, now()),
             )
 
-    def claim_next(self) -> DocumentRow | None:
-        """Réclame le plus ancien document en file dont l'heure de reprise est passée (atomique)."""
-        stamp = now()
+    def claim_next(self, at: datetime | None = None) -> DocumentRow | None:
+        """Réclame le plus ancien document en file dont l'heure de reprise est passée (atomique).
+        `at` : heure de la réclamation (horloge du travailleur), maintenant par défaut."""
+        stamp = _stamp(at) if at is not None else now()
         with self.connect() as db:
             row = db.execute(
                 "UPDATE documents SET status = 'processing', attempts = attempts + 1,"
@@ -1270,10 +1276,29 @@ class Store:
             self._event(db, document_id, status, f"{len(issues)} problème(s)")
         return status
 
-    def retry_or_fail(self, document_id: int, error: str, delay: timedelta = timedelta()) -> str:
+    def release(self, document_id: int, error: str, retry_at: datetime) -> None:
+        """Le modèle n'a pas servi la requête (O33) : le document repart en file sans perdre la
+        tentative que `claim_next` lui avait comptée ; il sera repris à partir de `retry_at`."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE documents SET status = 'queued', attempts = MAX(attempts - 1, 0),"
+                " error = ?, retry_after = ?, updated_at = ? WHERE id = ?",
+                (error, _stamp(retry_at), now(), document_id),
+            )
+            self._event(db, document_id, "retry", error)
+
+    def retry_or_fail(
+        self,
+        document_id: int,
+        error: str,
+        delay: timedelta = timedelta(),
+        *,
+        since: datetime | None = None,
+    ) -> str:
         """Échec passager : remet le document en file tant qu'il lui reste des tentatives. Il ne
-        sera repris qu'après `delay` ; les autres documents passent entre-temps."""
-        retry_at = (datetime.now(UTC) + delay).isoformat(timespec="seconds")
+        sera repris qu'après `delay`, compté depuis `since` (maintenant par défaut) ; les autres
+        documents passent entre-temps."""
+        retry_at = _stamp((since or datetime.now(UTC)) + delay)
         with self.connect() as db:
             row = db.execute(
                 "UPDATE documents SET status = 'queued', error = ?, retry_after = ?, updated_at = ?"

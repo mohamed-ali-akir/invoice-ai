@@ -73,6 +73,7 @@ Rule = Callable[[Invoice, RuleContext], list[Issue]]
 RULE_CODES = frozenset(
     {
         "missing_field",
+        "invoice_number_suspect",
         "total_mismatch",
         "total_unverified",
         "line_amount_mismatch",
@@ -493,6 +494,57 @@ def distinct_parties(inv: Invoice, _: RuleContext) -> list[Issue]:
             "vendor.name",
             "error",
             f"fournisseur et client portent le même nom ({inv.vendor.name})",
+        )
+    ]
+
+
+TOKEN_EDGE = r"\s:;,()"
+"""Ce qui isole un jeton : blanc, « : », « ; », « , », parenthèses (ou le début, la fin)."""
+
+
+def _copied_id(number: str, party_id: str) -> bool:
+    """`party_id` (blancs tolérés à l'intérieur : « FR 61 710 562 620 ») figure dans `number`
+    comme jeton isolé. Collé par « - », « / », « . » ou « _ » à d'autres caractères
+    (« FA-710562620-01 »), c'est un vrai numéro bâti sur l'identifiant. Aucune liste de mots :
+    les libellés réels (« Identifiant TVA : », « Tax ID: », « RCS Paris ») sont trop variés."""
+    body = r"\s*".join(re.escape(ch) for ch in party_id)
+    pattern = rf"(?:^|(?<=[{TOKEN_EDGE}])){body}(?=$|[{TOKEN_EDGE}])"
+    return re.search(pattern, number, re.I) is not None
+
+
+def _party_ids(inv: Invoice) -> set[str]:
+    """N° de TVA, IBAN, SIREN et SIRET imprimés pour le fournisseur et le client, compactés ; le
+    SIREN se lit aussi dans un n° de TVA français (FR + clé à 2 chiffres + SIREN)."""
+    ids: set[str] = set()
+    for party in (inv.vendor, inv.customer):
+        for value in (party.vat_id, party.iban, party.siren, party.siret):
+            key = _compact(value)
+            if key is None or len(key) < 8:
+                continue
+            ids.add(key)
+            if key.startswith("fr") and len(key) == 13 and key[4:].isdigit():
+                ids.add(key[4:])
+    return ids
+
+
+def invoice_number_plausible(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Numéro de facture qui est en fait un autre identifiant : le modèle a recopié la ligne
+    « N° TVA : FR61710562620 » faute de numéro lisible (inv-0050, eval-4). La valeur figure telle
+    quelle dans le document, si bien que l'ancrage ne la signale pas. L'identifiant doit être
+    recopié comme jeton isolé (blancs, « : », « ; », « , », parenthèses autour) : « TVA-2026-01 »
+    ou « FA-710562620-01 » sont de vrais numéros."""
+    number = inv.invoice_number
+    if not number:
+        return []
+    if not any(_copied_id(number, party_id) for party_id in _party_ids(inv)):
+        return []
+    return [
+        _issue(
+            "invoice_number_suspect",
+            "invoice_number",
+            "error",
+            f"numéro de facture « {number} » : c'est un autre identifiant (TVA, IBAN, SIRET…), "
+            "le vrai numéro est peut-être illisible",
         )
     ]
 
@@ -1210,6 +1262,7 @@ def purchase_order_matches(inv: Invoice, ctx: RuleContext) -> list[Issue]:
 
 RULES: tuple[Rule, ...] = (
     required_fields,
+    invoice_number_plausible,
     totals_consistent,
     lines_consistent,
     tax_rate_consistent,
