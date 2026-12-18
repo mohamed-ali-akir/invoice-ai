@@ -141,7 +141,23 @@ def cmd_process(args: argparse.Namespace) -> int:
     return 0
 
 
+def _git_sha() -> str | None:
+    """Commit du code mesuré, s'il tourne depuis un dépôt git ; None sinon."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
+    import json
+
     from invoice_ai.evaluation import Case, evaluate
     from invoice_ai.extraction.extractor import LlmExtractor
     from invoice_ai.extraction.ollama import OllamaClient
@@ -172,6 +188,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     out.write_text(report.markdown(title), encoding="utf-8", newline="\n")
     print(report.markdown(title))
     print(f"rapport : {out}")
+    if args.json:
+        raw: dict[str, object] = {"cases": report.cases_json()}
+        if args.seed is not None:
+            raw["seed"] = args.seed
+        sha = _git_sha()
+        if sha:
+            raw["sha"] = sha
+        json_out = Path(args.json)
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8", newline="\n")
+        print(f"résultats bruts : {json_out}")
     summary = report.summary()
     return 0 if summary["silent_errors"] == 0 else 1
 
@@ -620,6 +647,10 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--limit", type=int)
     ev.add_argument("--model", help="modèle Ollama (défaut : INVOICE_AI_MODEL ou qwen2.5:7b)")
     ev.add_argument("--out", help="fichier du rapport (défaut : reports/eval-<date>.md)")
+    ev.add_argument(
+        "--json", help="écrit aussi le résultat brut par document (nom, statut, champs, motifs)"
+    )
+    ev.add_argument("--seed", type=int, help="graine du lot, recopiée dans le JSON")
     ev.set_defaults(func=cmd_eval)
 
     serve = sub.add_parser("serve", help="lancer l'API et l'interface de révision")
