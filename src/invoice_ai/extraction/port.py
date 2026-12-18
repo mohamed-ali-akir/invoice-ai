@@ -16,11 +16,20 @@ class ModelError(RuntimeError):
     document est remis en file. Le message ne recopie jamais la requête ni une clé."""
 
 
-class ModelTimeout(ModelError):
+class ModelUnavailable(ModelError):
+    """Le serveur du modèle n'a pas servi la requête (connexion refusée, délai dépassé, 429, 502,
+    503, 504) : la panne ne vient pas du document, qui ne perd pas de tentative (O33)."""
+
+
+UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
+"""Réponses HTTP d'un serveur de modèle qui ne sert pas (passerelle, chargement, surcharge)."""
+
+
+class ModelTimeout(ModelUnavailable):
     """Le modèle n'a pas répondu dans le délai."""
 
 
-class ModelRateLimited(ModelError):
+class ModelRateLimited(ModelUnavailable):
     """Quota dépassé (HTTP 429) ; `retry_after` en secondes si le serveur l'a indiqué."""
 
     def __init__(self, provider: str, retry_after: float | None) -> None:

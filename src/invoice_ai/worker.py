@@ -8,7 +8,7 @@ import threading
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,6 +21,18 @@ from invoice_ai.pipeline import process_document
 from invoice_ai.storage.db import Store
 
 log = logging.getLogger(__name__)
+
+
+def backoff_delay(n: int, base: float, cap: float) -> float:
+    """Attente avant le n-ième nouvel essai (n ≥ 1) : `base`, puis double à chaque essai,
+    jamais plus de `cap` (C10)."""
+    if n < 1 or base <= 0:
+        return 0.0
+    return min(cap, base * float(2 ** min(n - 1, 32)))
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def local_today() -> date:
@@ -55,12 +67,24 @@ class Worker:
     company: Company | None = None
     """Entreprise destinataire imposée (variables d'environnement) ; sinon celle de la base."""
     retry_delay: float = 10.0
-    """Secondes (× tentative) avant qu'un document repris après une panne du modèle repasse."""
+    """Première attente (s) avant qu'un document repris après une panne du modèle repasse ;
+    elle double à chaque nouvel essai (`backoff_delay`)."""
+    retry_max_delay: float = 300.0
+    """Plafond de cette attente (s)."""
+    clock: Callable[[], datetime] = utc_now
+    """Horloge des heures de reprise (injectée par les tests)."""
+    sleep: Callable[[float], object] | None = None
+    """Attente entre deux tours de `run` ; par défaut `stop.wait`, interrompue par l'arrêt."""
     stop: threading.Event = field(default_factory=threading.Event)
+    outages: int = 0
+    """Pannes consécutives du serveur du modèle : règle l'attente avant le prochain essai."""
+
+    def backoff(self, n: int) -> float:
+        return backoff_delay(n, self.retry_delay, self.retry_max_delay)
 
     def process_one(self) -> bool:
         """Traite un document s'il y en a un en file. Renvoie False si la file est vide."""
-        row = self.store.claim_next()
+        row = self.store.claim_next(at=self.clock())
         if row is None:
             return False
         document_id = row.id
@@ -81,11 +105,24 @@ class Worker:
             result = process_document(
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )
-            if result.retryable:
+            if not result.model_unavailable:
+                self.outages = 0  # le modèle a répondu
+            if result.model_unavailable:
+                # O33 : le serveur du modèle n'a pas servi ; le document n'y est pour rien et
+                # ne perd pas de tentative. L'attente croît avec les pannes consécutives.
+                self.outages += 1
+                self.store.release(
+                    document_id,
+                    result.error or "modèle injoignable",
+                    retry_at=self.clock() + timedelta(seconds=self.backoff(self.outages)),
+                )
+                status = "queued"
+            elif result.retryable:
                 status = self.store.retry_or_fail(
                     document_id,
                     result.error or "panne passagère",
-                    delay=timedelta(seconds=self.retry_delay * row.attempts),
+                    delay=timedelta(seconds=self.backoff(row.attempts)),
+                    since=self.clock(),
                 )
             elif result.status == "failed" or result.raw is None or result.invoice is None:
                 self.store.mark_failed(document_id, result.error or "échec sans message")
@@ -133,7 +170,7 @@ class Worker:
                 log.exception("travailleur : erreur de la base, nouvel essai")
                 busy = False
             if not busy:
-                self.stop.wait(poll_seconds)
+                (self.sleep or self.stop.wait)(poll_seconds)
 
     def start(self) -> threading.Thread:
         thread = threading.Thread(target=self.run, name="invoice-worker", daemon=True)

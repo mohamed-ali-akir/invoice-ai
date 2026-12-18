@@ -16,9 +16,11 @@ from typing import Any, ClassVar
 import httpx
 
 from invoice_ai.extraction.port import (
+    UNAVAILABLE_STATUSES,
     ModelError,
     ModelRateLimited,
     ModelTimeout,
+    ModelUnavailable,
     retry_after_seconds,
 )
 
@@ -65,11 +67,15 @@ class MistralClient:
                 response = http.post("/chat/completions", json=body)
         except httpx.TimeoutException as exc:
             raise ModelTimeout(f"Mistral : délai de {self.timeout:g} s dépassé") from exc
+        except httpx.TransportError as exc:
+            raise ModelUnavailable(f"Mistral injoignable ({type(exc).__name__})") from None
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
             raise ModelError(f"Mistral injoignable ({type(exc).__name__})") from None
         if response.status_code == 429:
             retry_after = retry_after_seconds(response.headers.get("retry-after"))
             raise ModelRateLimited("Mistral", retry_after)
+        if response.status_code in UNAVAILABLE_STATUSES:
+            raise ModelUnavailable(f"Mistral indisponible ({response.status_code})")
         if response.status_code != 200:
             # Le corps peut recopier la requête (texte de la facture) : jamais dans le message.
             raise ModelError(f"Mistral a répondu {response.status_code}")

@@ -73,6 +73,7 @@ Rule = Callable[[Invoice, RuleContext], list[Issue]]
 RULE_CODES = frozenset(
     {
         "missing_field",
+        "invoice_number_suspect",
         "total_mismatch",
         "total_unverified",
         "line_amount_mismatch",
@@ -493,6 +494,38 @@ def distinct_parties(inv: Invoice, _: RuleContext) -> list[Issue]:
             "vendor.name",
             "error",
             f"fournisseur et client portent le même nom ({inv.vendor.name})",
+        )
+    ]
+
+
+OTHER_ID_LABEL = re.compile(
+    r"\b(?:t\.?\s*v\.?\s*a|vat|iban|bic|swift|siren|siret|rcs|ust-?id\w*)\b", re.I
+)
+"""Étiquette d'un autre identifiant que le numéro de facture."""
+
+
+def invoice_number_plausible(inv: Invoice, _: RuleContext) -> list[Issue]:
+    """Numéro de facture qui est en fait un autre identifiant : le modèle a recopié la ligne
+    « N° TVA : FR61710562620 » faute de numéro lisible (inv-0050, eval-4). La valeur figure telle
+    quelle dans le document, si bien que l'ancrage ne la signale pas."""
+    number = inv.invoice_number
+    key = _compact(number)
+    if number is None or key is None:
+        return []
+    others = (inv.vendor.vat_id, inv.vendor.iban, inv.customer.vat_id, inv.customer.iban)
+    borrowed = any(
+        other_key is not None and len(other_key) >= 8 and other_key in key
+        for other_key in map(_compact, others)
+    )
+    if not borrowed and not OTHER_ID_LABEL.search(number):
+        return []
+    return [
+        _issue(
+            "invoice_number_suspect",
+            "invoice_number",
+            "error",
+            f"numéro de facture « {number} » : c'est un autre identifiant (TVA, IBAN, SIRET…), "
+            "le vrai numéro est peut-être illisible",
         )
     ]
 
@@ -1210,6 +1243,7 @@ def purchase_order_matches(inv: Invoice, ctx: RuleContext) -> list[Issue]:
 
 RULES: tuple[Rule, ...] = (
     required_fields,
+    invoice_number_plausible,
     totals_consistent,
     lines_consistent,
     tax_rate_consistent,

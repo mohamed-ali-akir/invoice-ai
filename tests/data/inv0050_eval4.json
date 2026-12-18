@@ -1,0 +1,803 @@
+{
+ "origine": "eval-4 rejouée le 18/12/2026 sur fd37985 (code de l'eval-4, lancée à 13:27 le 10/12), lot data/heldout (synth --n 60 --seed 2027, 10/12/2026), 50 premiers documents dans l'ordre, modèles Tesseract du dépôt (.tessdata), qwen2.5:7b : inv-0050 approuvée, comme dans eval-4",
+ "verite_invoice_number": "F03065",
+ "ref_date": "2026-12-10",
+ "ibans_deja_payes": [
+  "FR7058077485544425009897161"
+ ],
+ "sortie_brute_du_modele": "{\n  \"language\": \"fr\",\n  \"invoice_number\": \"N° TVA : FR61710562620\",\n  \"invoice_date\": \"24/10/2026\",\n  \"due_date\": \"23/11/2026\",\n  \"currency\": \"€\",\n  \"vendor\": {\n    \"name\": \"Dijoux Turpin SA\",\n    \"address\": \"chemin Zacharie Ollivier\\n78191 Leclercq\",\n    \"vat_id\": \"FR61710562620\",\n    \"iban\": null\n  },\n  \"customer\": {\n    \"name\": \"Marty et Fils\",\n    \"address\": \"187, boulevard Hubert, 26651 Blanc\",\n    \"vat_id\": null,\n    \"iban\": null\n  },\n  \"subtotal\": \"2053,22€\",\n  \"tax_rate\": \"20 %\",\n  \"tax_amount\": \"410,64 €\",\n  \"total\": \"2 463,86 €\",\n  \"purchase_order\": null,\n  \"line_items\": [\n    {\n      \"description\": \"Audit de sécurité\",\n      \"quantity\": \"3\",\n      \"unit_price\": \"653,34 €\",\n      \"amount\": \"1 960,02 €\"\n    },\n    {\n      \"description\": \"Prestation de conseil\",\n      \"quantity\": \"1\",\n      \"unit_price\": \"93,20€\",\n      \"amount\": \"93,20€\"\n    }\n  ]\n}",
+ "document": {
+  "source": "inv-0050.png",
+  "kind": "ocr",
+  "pages": [
+   {
+    "number": 1,
+    "width": 1247,
+    "height": 1758,
+    "words": [
+     {
+      "text": "Dijoux",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 109,
+       "top": 69,
+       "width": 81,
+       "height": 26
+      },
+      "line": 0
+     },
+     {
+      "text": "Turpin",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 198,
+       "top": 69,
+       "width": 82,
+       "height": 26
+      },
+      "line": 0
+     },
+     {
+      "text": "SA",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 290,
+       "top": 69,
+       "width": 37,
+       "height": 20
+      },
+      "line": 0
+     },
+     {
+      "text": "FACTU",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 694,
+       "top": 66,
+       "width": 149,
+       "height": 35
+      },
+      "line": 0
+     },
+     {
+      "text": "RE",
+      "confidence": 0.97,
+      "bbox": {
+       "left": 850,
+       "top": 67,
+       "width": 58,
+       "height": 33
+      },
+      "line": 0
+     },
+     {
+      "text": "chemin",
+      "confidence": 0.93,
+      "bbox": {
+       "left": 108,
+       "top": 104,
+       "width": 59,
+       "height": 14
+      },
+      "line": 1
+     },
+     {
+      "text": "Zacharie",
+      "confidence": 0.93,
+      "bbox": {
+       "left": 173,
+       "top": 104,
+       "width": 72,
+       "height": 14
+      },
+      "line": 1
+     },
+     {
+      "text": "Ollivier",
+      "confidence": 0.9,
+      "bbox": {
+       "left": 252,
+       "top": 104,
+       "width": 57,
+       "height": 14
+      },
+      "line": 1
+     },
+     {
+      "text": "78191",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 108,
+       "top": 127,
+       "width": 48,
+       "height": 14
+      },
+      "line": 2
+     },
+     {
+      "text": "Leclercq",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 166,
+       "top": 127,
+       "width": 69,
+       "height": 18
+      },
+      "line": 2
+     },
+     {
+      "text": "0",
+      "confidence": 0.5,
+      "bbox": {
+       "left": 707,
+       "top": 137,
+       "width": 6,
+       "height": 5
+      },
+      "line": 2
+     },
+     {
+      "text": "=",
+      "confidence": 0.08,
+      "bbox": {
+       "left": 820,
+       "top": 141,
+       "width": 3,
+       "height": 2
+      },
+      "line": 2
+     },
+     {
+      "text": "N°",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 108,
+       "top": 150,
+       "width": 19,
+       "height": 14
+      },
+      "line": 3
+     },
+     {
+      "text": "TVA",
+      "confidence": 0.93,
+      "bbox": {
+       "left": 134,
+       "top": 150,
+       "width": 36,
+       "height": 14
+      },
+      "line": 3
+     },
+     {
+      "text": ":",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 177,
+       "top": 154,
+       "width": 2,
+       "height": 10
+      },
+      "line": 3
+     },
+     {
+      "text": "FR61710562620",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 187,
+       "top": 150,
+       "width": 137,
+       "height": 14
+      },
+      "line": 3
+     },
+     {
+      "text": "Ne",
+      "confidence": 0.23,
+      "bbox": {
+       "left": 692,
+       "top": 137,
+       "width": 120,
+       "height": 15
+      },
+      "line": 3
+     },
+     {
+      "text": "ES",
+      "confidence": 0.16,
+      "bbox": {
+       "left": 832,
+       "top": 137,
+       "width": 68,
+       "height": 16
+      },
+      "line": 3
+     },
+     {
+      "text": "Date",
+      "confidence": 0.93,
+      "bbox": {
+       "left": 692,
+       "top": 166,
+       "width": 43,
+       "height": 15
+      },
+      "line": 4
+     },
+     {
+      "text": ":",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 743,
+       "top": 170,
+       "width": 2,
+       "height": 11
+      },
+      "line": 4
+     },
+     {
+      "text": "24/10/2026",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 753,
+       "top": 166,
+       "width": 103,
+       "height": 16
+      },
+      "line": 4
+     },
+     {
+      "text": "Échéance",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 692,
+       "top": 191,
+       "width": 91,
+       "height": 19
+      },
+      "line": 5
+     },
+     {
+      "text": ":",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 791,
+       "top": 199,
+       "width": 3,
+       "height": 11
+      },
+      "line": 5
+     },
+     {
+      "text": "23/11/2026",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 802,
+       "top": 195,
+       "width": 103,
+       "height": 16
+      },
+      "line": 5
+     },
+     {
+      "text": "Facturé",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 108,
+       "top": 365,
+       "width": 74,
+       "height": 16
+      },
+      "line": 6
+     },
+     {
+      "text": "à",
+      "confidence": 0.97,
+      "bbox": {
+       "left": 189,
+       "top": 365,
+       "width": 10,
+       "height": 16
+      },
+      "line": 6
+     },
+     {
+      "text": "Marty",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 108,
+       "top": 395,
+       "width": 51,
+       "height": 20
+      },
+      "line": 7
+     },
+     {
+      "text": "et",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 166,
+       "top": 396,
+       "width": 16,
+       "height": 14
+      },
+      "line": 7
+     },
+     {
+      "text": "Fils",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 190,
+       "top": 395,
+       "width": 30,
+       "height": 15
+      },
+      "line": 7
+     },
+     {
+      "text": "187,",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 109,
+       "top": 422,
+       "width": 37,
+       "height": 18
+      },
+      "line": 8
+     },
+     {
+      "text": "boulevard",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 155,
+       "top": 422,
+       "width": 89,
+       "height": 15
+      },
+      "line": 8
+     },
+     {
+      "text": "Hubert,",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 252,
+       "top": 422,
+       "width": 66,
+       "height": 17
+      },
+      "line": 8
+     },
+     {
+      "text": "26651",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 326,
+       "top": 422,
+       "width": 53,
+       "height": 15
+      },
+      "line": 8
+     },
+     {
+      "text": "Blanc",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 390,
+       "top": 422,
+       "width": 51,
+       "height": 15
+      },
+      "line": 8
+     },
+     {
+      "text": "Désignation",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 108,
+       "top": 507,
+       "width": 117,
+       "height": 30
+      },
+      "line": 9
+     },
+     {
+      "text": "Qté",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 629,
+       "top": 512,
+       "width": 33,
+       "height": 16
+      },
+      "line": 9
+     },
+     {
+      "text": "Prix",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 755,
+       "top": 512,
+       "width": 37,
+       "height": 15
+      },
+      "line": 9
+     },
+     {
+      "text": "unitaire",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 800,
+       "top": 512,
+       "width": 73,
+       "height": 16
+      },
+      "line": 9
+     },
+     {
+      "text": "Montant",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 963,
+       "top": 512,
+       "width": 80,
+       "height": 16
+      },
+      "line": 9
+     },
+     {
+      "text": "HT",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 1050,
+       "top": 512,
+       "width": 26,
+       "height": 15
+      },
+      "line": 9
+     },
+     {
+      "text": "Audit",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 107,
+       "top": 553,
+       "width": 47,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "de",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 161,
+       "top": 553,
+       "width": 22,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "sécurité",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 190,
+       "top": 553,
+       "width": 72,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "3",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 629,
+       "top": 553,
+       "width": 10,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "653,34",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 754,
+       "top": 553,
+       "width": 62,
+       "height": 18
+      },
+      "line": 10
+     },
+     {
+      "text": "€",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 823,
+       "top": 553,
+       "width": 11,
+       "height": 16
+      },
+      "line": 10
+     },
+     {
+      "text": "1",
+      "confidence": 0.0,
+      "bbox": {
+       "left": 964,
+       "top": 553,
+       "width": 6,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "960,02",
+      "confidence": 0.83,
+      "bbox": {
+       "left": 980,
+       "top": 553,
+       "width": 62,
+       "height": 18
+      },
+      "line": 10
+     },
+     {
+      "text": "€",
+      "confidence": 0.82,
+      "bbox": {
+       "left": 1049,
+       "top": 553,
+       "width": 11,
+       "height": 15
+      },
+      "line": 10
+     },
+     {
+      "text": "Prestation",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 108,
+       "top": 591,
+       "width": 92,
+       "height": 15
+      },
+      "line": 11
+     },
+     {
+      "text": "de",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 207,
+       "top": 591,
+       "width": 22,
+       "height": 15
+      },
+      "line": 11
+     },
+     {
+      "text": "conseil",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 236,
+       "top": 591,
+       "width": 63,
+       "height": 15
+      },
+      "line": 11
+     },
+     {
+      "text": "1",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 630,
+       "top": 591,
+       "width": 6,
+       "height": 15
+      },
+      "line": 11
+     },
+     {
+      "text": "93,20€",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 754,
+       "top": 591,
+       "width": 69,
+       "height": 18
+      },
+      "line": 11
+     },
+     {
+      "text": "93,20€",
+      "confidence": 0.93,
+      "bbox": {
+       "left": 962,
+       "top": 591,
+       "width": 69,
+       "height": 18
+      },
+      "line": 11
+     },
+     {
+      "text": "Total",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 712,
+       "top": 670,
+       "width": 45,
+       "height": 15
+      },
+      "line": 12
+     },
+     {
+      "text": "HT",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 765,
+       "top": 670,
+       "width": 26,
+       "height": 15
+      },
+      "line": 12
+     },
+     {
+      "text": "2053,22€",
+      "confidence": 0.86,
+      "bbox": {
+       "left": 1041,
+       "top": 670,
+       "width": 98,
+       "height": 18
+      },
+      "line": 12
+     },
+     {
+      "text": "TVA",
+      "confidence": 0.94,
+      "bbox": {
+       "left": 712,
+       "top": 708,
+       "width": 40,
+       "height": 15
+      },
+      "line": 13
+     },
+     {
+      "text": "20",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 759,
+       "top": 708,
+       "width": 21,
+       "height": 16
+      },
+      "line": 13
+     },
+     {
+      "text": "%",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 788,
+       "top": 707,
+       "width": 17,
+       "height": 16
+      },
+      "line": 13
+     },
+     {
+      "text": "410,64",
+      "confidence": 0.94,
+      "bbox": {
+       "left": 1058,
+       "top": 708,
+       "width": 63,
+       "height": 18
+      },
+      "line": 13
+     },
+     {
+      "text": "€",
+      "confidence": 0.94,
+      "bbox": {
+       "left": 1127,
+       "top": 708,
+       "width": 12,
+       "height": 16
+      },
+      "line": 13
+     },
+     {
+      "text": "Total",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 712,
+       "top": 743,
+       "width": 53,
+       "height": 17
+      },
+      "line": 14
+     },
+     {
+      "text": "TTC",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 773,
+       "top": 743,
+       "width": 43,
+       "height": 17
+      },
+      "line": 14
+     },
+     {
+      "text": "2",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 1031,
+       "top": 743,
+       "width": 12,
+       "height": 17
+      },
+      "line": 14
+     },
+     {
+      "text": "463,86",
+      "confidence": 0.95,
+      "bbox": {
+       "left": 1050,
+       "top": 743,
+       "width": 69,
+       "height": 21
+      },
+      "line": 14
+     },
+     {
+      "text": "€",
+      "confidence": 0.96,
+      "bbox": {
+       "left": 1126,
+       "top": 743,
+       "width": 12,
+       "height": 18
+      },
+      "line": 14
+     },
+     {
+      "text": "IBAN",
+      "confidence": 0.89,
+      "bbox": {
+       "left": 108,
+       "top": 1575,
+       "width": 41,
+       "height": 14
+      },
+      "line": 15
+     },
+     {
+      "text": ":",
+      "confidence": 0.92,
+      "bbox": {
+       "left": 157,
+       "top": 1579,
+       "width": 3,
+       "height": 10
+      },
+      "line": 15
+     },
+     {
+      "text": "FR7058077485544425009897161",
+      "confidence": 0.91,
+      "bbox": {
+       "left": 168,
+       "top": 1575,
+       "width": 281,
+       "height": 15
+      },
+      "line": 15
+     }
+    ]
+   }
+  ]
+ }
+}
