@@ -55,7 +55,7 @@ INVENTED = [
 def test_line_discount_written_nowhere_is_dropped_and_said() -> None:
     cleaned, issues = drop_unwritten_line_adjustments(raw(INVENTED), document())
     assert [line.discount for line in cleaned.line_items] == [None, None]
-    assert [i.code for i in issues] == ["line_adjustment_unwritten"] * 2
+    assert [i.code for i in issues] == ["line_adjustment_unused"] * 2
     assert {i.severity for i in issues} == {"info"}
     assert issues[0].field == "line_items.0.discount"
 
@@ -83,6 +83,31 @@ def test_dropping_never_hides_a_wrong_line_amount() -> None:
                           discount="11 %", amount="1 329,48")  # fmt: skip
     cleaned, issues = drop_unwritten_line_adjustments(raw([misread]), document())
     assert cleaned.line_items[0].discount is None and issues
+    found = validate(normalize(cleaned).invoice, RuleContext(today=date(2026, 4, 1)))
+    assert "line_amount_mismatch" in {i.code for i in found}
+
+
+def test_vat_rate_copied_as_discount_is_dropped_when_the_line_is_right_without_it() -> None:
+    """Mesure du 18/12/2026, doc-0001 : « 20 % » de la colonne Taux recopié en remise ; il figure
+    bien dans la rangée, mais 3 × 407,31 = 1 221,93 sans remise."""
+    line = RawLineItem(description="Hébergement serveur mensuel", quantity="3",
+                       unit_price="407,31 €", discount="20 %", amount="1 221,93 €")  # fmt: skip
+    cleaned, issues = drop_unwritten_line_adjustments(raw([line]), document())
+    assert cleaned.line_items[0].discount is None
+    assert [i.code for i in issues] == ["line_adjustment_unused"]
+    found = validate(normalize(cleaned).invoice, RuleContext(today=date(2026, 4, 1)))
+    assert "line_amount_mismatch" not in {i.code for i in found}
+
+
+def test_without_a_printed_subtotal_the_line_arithmetic_alone_never_drops_a_discount() -> None:
+    """Vraie remise de 20 % et montant brut recopié au lieu du net : sans sous-total, aucune
+    somme ne recouperait la ligne ; la remise reste et la ligne part en révision."""
+    line = RawLineItem(description="Hébergement serveur mensuel", quantity="3",
+                       unit_price="407,31 €", discount="20 %", amount="1 221,93 €")  # fmt: skip
+    invoice = raw([line]).model_copy(update={"subtotal": None})
+    cleaned, issues = drop_unwritten_line_adjustments(invoice, document())
+    assert cleaned.line_items[0].discount == "20 %"
+    assert issues == []
     found = validate(normalize(cleaned).invoice, RuleContext(today=date(2026, 4, 1)))
     assert "line_amount_mismatch" in {i.code for i in found}
 
