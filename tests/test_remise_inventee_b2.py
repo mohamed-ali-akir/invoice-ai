@@ -87,6 +87,31 @@ def test_dropping_never_hides_a_wrong_line_amount() -> None:
     assert "line_amount_mismatch" in {i.code for i in found}
 
 
+def test_discount_written_with_another_sign_or_spacing_is_kept() -> None:
+    for written in ("-10 %", "10%", "−10%"):
+        line = RawLineItem(description="Câbles réseau RJ45 3 m", quantity="12",
+                           unit_price="123,10", discount=written, amount="1 329,48")  # fmt: skip
+        cleaned, issues = drop_unwritten_line_adjustments(raw([line]), document())
+        assert cleaned.line_items[0].discount == written, written
+        assert issues == [], written
+
+
+def test_zero_discount_is_dropped_without_noise() -> None:
+    line = RawLineItem(description="Hébergement serveur mensuel", quantity="3",
+                       unit_price="407,31", discount="0,00", amount="1 221,93")  # fmt: skip
+    cleaned, issues = drop_unwritten_line_adjustments(raw([line]), document())
+    assert cleaned.line_items[0].discount is None
+    assert issues == []
+
+
+def test_line_without_amount_keeps_its_discount_for_the_line_check() -> None:
+    line = RawLineItem(description="Hébergement serveur mensuel", quantity="3",
+                       unit_price="407,31", discount="244,39")  # fmt: skip
+    cleaned, issues = drop_unwritten_line_adjustments(raw([line]), document())
+    assert cleaned.line_items[0].discount == "244,39"
+    assert issues == []
+
+
 def test_charge_written_nowhere_is_dropped_too() -> None:
     line = RawLineItem(description="Formation utilisateurs (1 jour)", quantity="5",
                        unit_price="111,15", charge="12,00", amount="555,75")  # fmt: skip

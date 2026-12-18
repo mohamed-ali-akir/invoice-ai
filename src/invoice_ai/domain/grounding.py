@@ -203,12 +203,19 @@ def drop_unwritten_line_adjustments(
     de ligne absent de la page) : rien n'est retiré, le contrôle de la ligne décide seul."""
     issues: list[Issue] = []
     lines = []
+    words = document.words
     for number, line in enumerate(raw.line_items, start=1):
         updates: dict[str, None] = {}
-        rows = _line_rows(line, document.words)
+        if not (line.discount or line.charge):
+            lines.append(line)
+            continue
+        rows = _line_rows(line, words)
         for name in ("discount", "charge"):
             value = getattr(line, name)
-            if value and rows and all(locate_all(value, row)[0] < 1.0 for row in rows):
+            if value and _is_zero(value):
+                updates[name] = None
+                continue
+            if value and rows and not any(_written_in(value, row) for row in rows):
                 updates[name] = None
                 issues.append(
                     Issue(
@@ -219,9 +226,22 @@ def drop_unwritten_line_adjustments(
                     )
                 )
         lines.append(line.model_copy(update=updates) if updates else line)
-    if not issues:
+    if all(new is old for new, old in zip(lines, raw.line_items, strict=True)):
         return raw, []
     return raw.model_copy(update={"line_items": lines}), issues
+
+
+def _is_zero(value: str) -> bool:
+    """« 0,00 », « 0 % », « - » : le modèle écrit ainsi l'absence de remise."""
+    return not re.sub(r"[\s0.,%€$£+\-−]", "", value)
+
+
+def _written_in(value: str, row: list[OcrWord]) -> bool:
+    """Valeur présente dans la rangée, au signe, au symbole et à l'espace du « % » près
+    (« -10 % » pour « 10 % », « 10% » pour « 10 % », « 244,39 € » pour « 244,39 »)."""
+    bare = re.sub(r"\s*%", " %", value.strip().lstrip("-−+").replace("€", "").strip())
+    variants = {value, bare, bare.replace(" %", "%")}
+    return any(v and locate_all(v, row)[0] >= 1.0 for v in variants)
 
 
 def _line_rows(line: RawLineItem, words: list[OcrWord]) -> list[list[OcrWord]]:
