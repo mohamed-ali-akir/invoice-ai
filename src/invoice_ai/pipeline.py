@@ -24,6 +24,7 @@ from invoice_ai.domain.grounding import (
     label_issues,
     reverse_charge_text_issues,
     sign_issues,
+    tax_total_from_breakdown,
     title_issues,
     unread_mentions,
 )
@@ -172,7 +173,8 @@ def process_document(
 
     raw, filled = fill_missing_ids(raw, document.text)
     raw, unwritten = drop_unwritten_line_adjustments(raw, document)
-    filled += unwritten
+    raw, tax_total = tax_total_from_breakdown(raw, document)
+    filled += unwritten + tax_total
     normalized = normalize(raw)
     evidence = ground(raw, document)
     issues = (

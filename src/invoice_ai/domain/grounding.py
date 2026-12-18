@@ -256,6 +256,52 @@ def drop_unwritten_line_adjustments(
     return raw.model_copy(update={"line_items": lines}), issues
 
 
+PRINTED_AMOUNT = re.compile(r"(?<![\d/.,])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/])")
+
+
+def tax_total_from_breakdown(
+    raw: RawInvoice, document: OcrDocument
+) -> tuple[RawInvoice, list[Issue]]:
+    """TVA totale lue égale à la TVA d'un seul taux d'une ventilation à plusieurs taux (le modèle
+    a pris la première ligne du tableau). Remplacée par la somme des TVA par taux seulement si
+    tout recoupe : somme des bases = HT, HT + somme des TVA = TTC, et cette somme est imprimée
+    sur la page. Sinon rien ne change et les contrôles de la ventilation tranchent."""
+    if len(raw.vat_breakdown) < 2:
+        return raw, []
+    language = raw.language
+
+    def num(text: str | None) -> Decimal | None:
+        return parse_amount(text, language).value if text else None
+
+    amounts = [num(v.amount) for v in raw.vat_breakdown]
+    bases = [num(v.base) for v in raw.vat_breakdown]
+    read, subtotal, total = num(raw.tax_amount), num(raw.subtotal), num(raw.total)
+    if None in amounts or None in bases or read is None or subtotal is None or total is None:
+        return raw, []
+    tax = sum(a for a in amounts if a is not None)
+    if (
+        read == tax
+        or read not in amounts
+        or abs(sum(b for b in bases if b is not None) - subtotal) > Decimal("0.02")
+        or abs(subtotal + tax - total) > Decimal("0.02")
+    ):
+        return raw, []
+    printed = next(
+        (m.group(0) for m in PRINTED_AMOUNT.finditer(document.text) if num(m.group(0)) == tax),
+        None,
+    )
+    if printed is None:
+        return raw, []
+    issue = Issue(
+        code="tax_total_from_breakdown",
+        field="tax_amount",
+        severity="info",
+        message=f"TVA totale lue {raw.tax_amount} = TVA d'un seul taux ; somme des taux "
+        f"{printed} imprimée sur la page et cohérente avec HT et TTC, retenue",
+    )
+    return raw.model_copy(update={"tax_amount": printed}), [issue]
+
+
 def _gross_matches(line: RawLineItem) -> bool:
     """Quantité × prix unitaire = montant imprimé, au centime près."""
     quantity = parse_amount(line.quantity).value if line.quantity else None
