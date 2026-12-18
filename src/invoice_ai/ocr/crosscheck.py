@@ -29,6 +29,13 @@ OCR_CONFUSIONS = frozenset(
     for pair in ("0O", "0D", "0Q", "1I", "1L", "2Z", "5S", "9S", "6G", "8B", "OD", "OQ", "IL")
 )
 _IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
+_BARE_VAT = re.compile(
+    r"\b(?=((?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI)"
+    r"[ \t]?[0-9A-Z](?:[ \t.-]?[0-9A-Z]){7,13}))"
+)
+"""N° de TVA intracommunautaire sans étiquette : code pays d'un État membre puis 8 à 14 caractères,
+groupés ou non. Seul un n° de clé juste compte ; un SIREN ou un SIRET nu n'a pas de code pays. Les
+correspondances se chevauchent (anticipation) : « FR40303265045 FR03552081317 » donne les deux."""
 _MIN_IBAN = 15
 _MIN_VAT = 8
 
@@ -81,14 +88,27 @@ def _vat_ids(line: str) -> list[str]:
     return found
 
 
+def _bare_vat_ids(line: str, ibans: Iterable[str]) -> list[str]:
+    """N° de TVA de clé juste écrits sans « TVA » ni « VAT » devant. Un n° pris dans un IBAN de la
+    ligne n'en est pas un (le début « FR76 3000 6000 0… » peut avoir une clé de TVA juste)."""
+    found: list[str] = []
+    for match in _BARE_VAT.finditer(line.upper()):
+        value = _longest_valid_prefix(compact(match.group(1)), std_vat.is_valid, _MIN_VAT)
+        if value is not None and not any(value in iban for iban in ibans):
+            found.append(value)
+    return found
+
+
 def identifiers(text: str) -> tuple[str, ...]:
-    """IBAN et n° de TVA du texte, ligne par ligne, sans doublon, dans l'ordre de lecture. Un IBAN
+    """IBAN et n° de TVA du texte (étiquetés ou non), ligne par ligne, sans doublon, dans l'ordre
+    de lecture. Un IBAN
     coupé sur deux lignes est cherché dans leur réunion, seulement si aucune des deux n'en porte
     déjà un (sinon la suite de la ligne pourrait former un faux IBAN de clé juste)."""
     found: dict[str, None] = {}
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        values = [*_ibans(line), *_vat_ids(line)]
+        ibans = _ibans(line)
+        values = [*ibans, *_vat_ids(line), *_bare_vat_ids(line, ibans)]
         following = lines[index + 1] if index + 1 < len(lines) else ""
         if following and not _ibans(line) and not _ibans(following):
             values += _ibans(line + following)
@@ -101,10 +121,22 @@ def _confusable(a: str, b: str) -> bool:
     return frozenset((a, b)) in OCR_CONFUSIONS
 
 
+def _is_identifier(value: str) -> bool:
+    return std_iban.is_valid(value) or std_vat.is_valid(value)
+
+
 def is_read(identifier: str, ocr_text: str) -> bool:
     """Vrai si un passage du texte OCR compacté de même longueur ne diffère de l'identifiant que
     par `MAX_EDITS` confusions d'OCR au plus. Ni ajout ni retrait : un caractère manquant ou en
-    trop n'est pas une lecture de cet identifiant."""
+    trop n'est pas une lecture de cet identifiant.
+
+    Un passage différent qui est lui-même un IBAN ou un n° de TVA de clé juste n'est pas une
+    lecture : c'est un autre identifiant dessiné sur la page. Un fraudeur peut choisir un IBAN de
+    clé juste qui ne diffère du légitime que par des caractères que l'OCR confond (« …7890143 »
+    et « …7890I43 ») ; une faute de lecture, elle, casse presque toujours la clé (mod 97 : une
+    à deux substitutions la gardent juste environ une fois sur 97). Limite : si Tesseract lit
+    mal l'IBAN dessiné, le passage n'a plus de clé juste et un IBAN proche de la couche texte
+    passe de nouveau pour une faute de lecture."""
     text = compact(ocr_text)
     if identifier in text:
         return True
@@ -112,7 +144,11 @@ def is_read(identifier: str, ocr_text: str) -> bool:
     for start in range(len(text) - size + 1):
         window = text[start : start + size]
         pairs = [(a, b) for a, b in zip(identifier, window, strict=True) if a != b]
-        if len(pairs) <= MAX_EDITS and all(_confusable(a, b) for a, b in pairs):
+        if (
+            len(pairs) <= MAX_EDITS
+            and all(_confusable(a, b) for a, b in pairs)
+            and not _is_identifier(window)
+        ):
             return True
     return False
 

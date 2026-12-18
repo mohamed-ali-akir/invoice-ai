@@ -28,11 +28,14 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
   mauvaise étiquette, n'est pas « ancrée » et part en révision. Le client, les lignes, le taux et
   la devise ne sont pas ancrés.
 - **Écarte le texte invisible des PDF** (blanc sur blanc, hors page, microscopique) et signale la
-  facture : c'est une technique de fraude à l'IBAN. Un IBAN, ou un n° de TVA précédé de son
-  étiquette (« TVA », « VAT No »…), lu dans la couche texte est aussi relu sur l'image de la page :
-  s'il n'y figure pas, à deux confusions d'OCR près (0/O, 1/I, 5/S…), la facture est signalée ; un
-  chiffre changé suffit (testé, `tests/test_sondes_juge.py`). Un n° de TVA sans étiquette n'est pas
-  relu.
+  facture : c'est une technique de fraude à l'IBAN. Un IBAN ou un n° de TVA intracommunautaire,
+  avec ou sans étiquette, lu dans la couche texte est aussi relu sur l'image de la page : s'il n'y
+  figure pas, à deux confusions d'OCR près (0/O, 1/I, 5/S…), la facture est signalée ; un chiffre
+  changé suffit (testé, `tests/test_sondes_juge.py`). Si l'image porte un autre identifiant de clé
+  juste à 1 ou 2 caractères près, même confondables, c'est signalé aussi : une faute de lecture
+  casse la clé (testé, `tests/test_antifraude_c4.py`). Limites : un SIREN ou SIRET nu n'est pas
+  relu ; si Tesseract lit mal l'IBAN dessiné (clé fausse), un IBAN de la couche texte à deux
+  confusions près passe encore.
 - **Approuve seule une facture qui passe toutes les règles et dont les champs clés sont ancrés**,
   et envoie les autres en révision avec la raison. La page de révision montre le document,
   surligne les champs signalés et garde l'historique des corrections.
