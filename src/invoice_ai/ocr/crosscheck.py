@@ -29,6 +29,40 @@ OCR_CONFUSIONS = frozenset(
     for pair in ("0O", "0D", "0Q", "1I", "1L", "2Z", "5S", "9S", "6G", "8B", "OD", "OQ", "IL")
 )
 _IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
+_SEPARATOR = "[ \t.\\-  ]"
+_BARE_VAT = re.compile(
+    r"(?<![0-9A-Za-z])(?=((?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL"
+    rf"|PT|RO|SE|SI|SK|XI){_SEPARATOR}?[0-9A-Z]+(?:{_SEPARATOR}[0-9A-Z]+){{0,6}}))"
+)
+"""N° de TVA intracommunautaire sans étiquette : code pays d'un État membre, en majuscules dans le
+texte d'origine (« de », « si » ne comptent pas), puis des groupes de caractères séparés par une
+espace (insécable comprise), un point ou un tiret. Les correspondances se chevauchent
+(anticipation) : « FR40303265045 FR03552081317 » donne les deux."""
+_WEAK_KEY: dict[str, frozenset[int]] = {
+    "BG": frozenset({9, 10}),
+    "CZ": frozenset({8, 9, 10}),
+    "DE": frozenset({9}),
+    "DK": frozenset({8}),
+    "EE": frozenset({9}),
+    "EL": frozenset({9}),
+    "FI": frozenset({8}),
+    "HR": frozenset({11}),
+    "HU": frozenset({8}),
+    "LV": frozenset({11}),
+    "MT": frozenset({8}),
+    "PL": frozenset({10}),
+    "PT": frozenset({9}),
+    "RO": frozenset(range(2, 11)),
+    "SI": frozenset({8}),
+    "SK": frozenset({10}),
+    "XI": frozenset({9, 12}),
+}
+"""Pays dont la clé valide plus de 2 % des suites de chiffres tirées au hasard (mesuré : de 2,3 %
+pour MT à 19 % pour BG), avec le nombre de chiffres de leur n° de TVA. Un jeton collé
+(« DE811128135 ») de la bonne longueur est relu : c'est la forme qu'un fraudeur choisit, et une
+relecture en trop ne coûte que 0,4 s. Une forme espacée ou découpée demande une preuve de plus."""
+_VAT_WORD = re.compile(r"\b(?:TVA|VAT|USt|IVA|BTW|MwSt)\b", re.I)
+_GROUPS = re.compile(r"[0-9A-Z]+")
 _MIN_IBAN = 15
 _MIN_VAT = 8
 
@@ -81,17 +115,64 @@ def _vat_ids(line: str) -> list[str]:
     return found
 
 
+def _typical_grouping(written: str) -> bool:
+    """Chiffres écrits en au moins trois groupes de 2 à 4 caractères (« DE 129 273 398 »,
+    « DK 12 34 56 78 ») ; une référence (« PT 12345 6789 ») ne l'est pas."""
+    groups = _GROUPS.findall(written[2:])
+    return len(groups) >= 3 and all(2 <= len(group) <= 4 for group in groups)
+
+
+def _bare_vat_ids(line: str, ibans: Iterable[str], vat_word: bool) -> list[str]:
+    """N° de TVA de clé juste écrits sans « TVA » ni « VAT » devant.
+
+    Le n° est pris en entier, jusqu'à la fin d'un groupe suivie d'autre chose qu'une lettre ou un
+    chiffre : jamais un préfixe tronqué jusqu'à tomber sur une clé juste. Un n° pris dans un IBAN
+    n'en est pas un (le début « CZ86 7712 8867 » peut avoir une clé de TVA juste). Pour un pays à
+    clé faible (`_WEAK_KEY`), un jeton collé de la longueur du pays suffit ; une forme espacée ou
+    découpée demande aussi un groupement typique ou un mot « TVA », « VAT »… sur la ligne ou celle
+    du dessus (`vat_word`) : presque toute facture porte « TVA » quelque part, ce n'est donc pas
+    une preuve à l'échelle de la page (banc `tests/test_banc_tva_nue_c4.py`)."""
+    found: list[str] = []
+    for match in _BARE_VAT.finditer(line):
+        written = match.group(1)
+        ends = [group.end() + 2 for group in _GROUPS.finditer(written[2:])]
+        for end in reversed(ends):
+            following = line[match.start() + end : match.start() + end + 1]
+            value = compact(written[:end])
+            if following.isalnum() or len(value) < _MIN_VAT:
+                continue
+            if not std_vat.is_valid(value) or any(value in iban for iban in ibans):
+                continue
+            lengths = _WEAK_KEY.get(value[:2])
+            glued = written[:end] == value and value[2:].isdigit()
+            if (
+                lengths is None
+                or (glued and len(value) - 2 in lengths)
+                or vat_word
+                or _typical_grouping(written[:end])
+            ):
+                found.append(value)
+            break
+    return found
+
+
 def identifiers(text: str) -> tuple[str, ...]:
-    """IBAN et n° de TVA du texte, ligne par ligne, sans doublon, dans l'ordre de lecture. Un IBAN
+    """IBAN et n° de TVA du texte (étiquetés ou non), ligne par ligne, sans doublon, dans l'ordre
+    de lecture. Un IBAN
     coupé sur deux lignes est cherché dans leur réunion, seulement si aucune des deux n'en porte
     déjà un (sinon la suite de la ligne pourrait former un faux IBAN de clé juste)."""
     found: dict[str, None] = {}
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        values = [*_ibans(line), *_vat_ids(line)]
+        above = lines[index - 1] if index else ""
+        vat_word = _VAT_WORD.search(f"{above}\n{line}") is not None
+        ibans = _ibans(line)
+        values = [*ibans, *_vat_ids(line)]
         following = lines[index + 1] if index + 1 < len(lines) else ""
-        if following and not _ibans(line) and not _ibans(following):
-            values += _ibans(line + following)
+        if following and not ibans and not _ibans(following):
+            ibans = _ibans(line + following)
+            values += ibans
+        values += _bare_vat_ids(line, ibans, vat_word)
         for value in values:
             found.setdefault(value, None)
     return tuple(found)
@@ -101,10 +182,22 @@ def _confusable(a: str, b: str) -> bool:
     return frozenset((a, b)) in OCR_CONFUSIONS
 
 
+def _is_identifier(value: str) -> bool:
+    return std_iban.is_valid(value) or std_vat.is_valid(value)
+
+
 def is_read(identifier: str, ocr_text: str) -> bool:
     """Vrai si un passage du texte OCR compacté de même longueur ne diffère de l'identifiant que
     par `MAX_EDITS` confusions d'OCR au plus. Ni ajout ni retrait : un caractère manquant ou en
-    trop n'est pas une lecture de cet identifiant."""
+    trop n'est pas une lecture de cet identifiant.
+
+    Un passage différent qui est lui-même un IBAN ou un n° de TVA de clé juste n'est pas une
+    lecture : c'est un autre identifiant dessiné sur la page. Un fraudeur peut choisir un IBAN de
+    clé juste qui ne diffère du légitime que par des caractères que l'OCR confond (« …7890143 »
+    et « …7890I43 ») ; une faute de lecture, elle, casse presque toujours la clé (mod 97 : une
+    à deux substitutions la gardent juste environ une fois sur 97). Limite : si Tesseract lit
+    mal l'IBAN dessiné, le passage n'a plus de clé juste et un IBAN proche de la couche texte
+    passe de nouveau pour une faute de lecture."""
     text = compact(ocr_text)
     if identifier in text:
         return True
@@ -112,7 +205,11 @@ def is_read(identifier: str, ocr_text: str) -> bool:
     for start in range(len(text) - size + 1):
         window = text[start : start + size]
         pairs = [(a, b) for a, b in zip(identifier, window, strict=True) if a != b]
-        if len(pairs) <= MAX_EDITS and all(_confusable(a, b) for a, b in pairs):
+        if (
+            len(pairs) <= MAX_EDITS
+            and all(_confusable(a, b) for a, b in pairs)
+            and not _is_identifier(window)
+        ):
             return True
     return False
 
