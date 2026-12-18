@@ -77,10 +77,26 @@ class Worker:
     """Attente entre deux tours de `run` ; par défaut `stop.wait`, interrompue par l'arrêt."""
     stop: threading.Event = field(default_factory=threading.Event)
     outages: int = 0
-    """Pannes consécutives du serveur du modèle : règle l'attente avant le prochain essai."""
+    """Essais consécutifs refusés par le serveur du modèle (panne en cours) : règle l'attente avant
+    le prochain essai. Une panne qui use une tentative attend selon les tentatives du document."""
+
+    model_available: Callable[[], bool] | None = None
+    """Sonde courte du modèle après un délai dépassé ; par défaut `is_available` du client de
+    l'extracteur. Sans sonde possible, le délai est imputé au document."""
 
     def backoff(self, n: int) -> float:
         return backoff_delay(n, self.retry_delay, self.retry_max_delay)
+
+    def model_is_available(self) -> bool:
+        probe = self.model_available or getattr(
+            getattr(self.extractor, "client", None), "is_available", None
+        )
+        if probe is None:
+            return True
+        try:
+            return bool(probe())
+        except Exception:  # une sonde qui casse ne dit pas que le modèle répond
+            return False
 
     def process_one(self) -> bool:
         """Traite un document s'il y en a un en file. Renvoie False si la file est vide."""
@@ -105,9 +121,14 @@ class Worker:
             result = process_document(
                 Path(row.path), loader=load, extractor=self.extractor, context=context
             )
-            if not result.model_unavailable:
-                self.outages = 0  # le modèle a répondu
-            if result.model_unavailable:
+            # Délai dépassé : panne du modèle (il ne répond plus à la sonde) ou document trop
+            # lourd (il répond) ; seul le second use une tentative.
+            unavailable = result.model_unavailable or (
+                result.model_timeout and not self.model_is_available()
+            )
+            if not unavailable:
+                self.outages = 0  # pas de panne du modèle en cours
+            if unavailable:
                 # O33 : le serveur du modèle n'a pas servi ; le document n'y est pour rien et
                 # ne perd pas de tentative. L'attente croît avec les pannes consécutives.
                 self.outages += 1

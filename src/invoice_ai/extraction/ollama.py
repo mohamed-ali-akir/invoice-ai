@@ -82,6 +82,9 @@ class OllamaClient:
         }
         try:
             response = httpx.post(f"{self.base_url}/api/chat", json=body, timeout=self.timeout)
+        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # Pas de connexion du tout (hôte muet, pare-feu, veille) : une panne, pas le document.
+            raise ModelUnavailable(f"Ollama injoignable sur {self.base_url} : {exc}") from exc
         except httpx.TimeoutException as exc:
             raise ModelTimeout(
                 f"Ollama injoignable sur {self.base_url} : délai de {self.timeout:g} s dépassé"

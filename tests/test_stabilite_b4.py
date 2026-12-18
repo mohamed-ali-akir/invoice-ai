@@ -1,6 +1,6 @@
 """B4 : stabilité de l'extraction et tenue aux pannes du modèle.
 
-- O33 : un modèle injoignable (connexion refusée, délai dépassé, 503) ne consomme pas de tentative ;
+- O33 : un modèle injoignable (connexion refusée, 429, 502 à 504) ne consomme pas de tentative ;
   le document reste en file et repart quand le modèle revient.
 - C10 : l'attente entre deux essais croît (exponentielle bornée), mesurée avec une horloge et un
   sommeil injectés, sans dormir.
@@ -52,7 +52,14 @@ def route_ollama(monkeypatch: pytest.MonkeyPatch, handler: Handler) -> list[http
         with httpx.Client(transport=httpx.MockTransport(recording)) as client:
             return client.post(url, **kwargs)
 
+    def get(url: str, **kwargs: Any) -> httpx.Response:
+        """Sonde de disponibilité (`/api/tags`) : même faux serveur, non comptée dans `seen`."""
+        kwargs.pop("timeout", None)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return client.get(url, **kwargs)
+
     monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "get", get)
     return seen
 
 
@@ -74,17 +81,43 @@ def connection_refused(request: httpx.Request) -> httpx.Response:
 
 
 def timed_out(request: httpx.Request) -> httpx.Response:
+    """Le modèle répond à la sonde, mais ce document dépasse le délai : trop lourd."""
+    if request.url.path == "/api/tags":
+        return httpx.Response(200, json={"models": [{"name": "qwen2.5:7b"}]})
     raise httpx.ReadTimeout("délai dépassé", request=request)
+
+
+def silent_model(request: httpx.Request) -> httpx.Response:
+    """Plus rien ne répond, sonde comprise : une panne, pas le document."""
+    raise httpx.ReadTimeout("modèle muet", request=request)
+
+
+def connect_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectTimeout("hôte muet", request=request)
 
 
 def unavailable(request: httpx.Request) -> httpx.Response:
     return httpx.Response(503, text="model is loading")
 
 
+def rate_limited(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(429, headers={"Retry-After": "30"})
+
+
 OUTAGES: dict[str, Handler] = {
     "connexion refusée": connection_refused,
-    "délai dépassé": timed_out,
     "503": unavailable,
+    "429": rate_limited,
+    "connexion sans réponse": connect_timeout,
+    "délai dépassé, modèle muet": silent_model,
+}
+"""Le serveur ne sert pas : pas de tentative consommée. Un délai dépassé alors que le modèle
+répond à la sonde n'en fait pas partie (relecture de #61) : un gros scan trop lent tournerait
+sans fin et affamerait la file."""
+
+ANSWER_FAILURES: dict[str, Handler] = {
+    "réponse illisible": lambda r: httpx.Response(200, text="pas du JSON"),
+    "délai dépassé": timed_out,
 }
 
 
@@ -157,19 +190,21 @@ def test_invalid_model_output_still_consumes_an_attempt(
 
 
 @pytest.mark.grille("B4", "injoignable_sans_tentative")
-def test_unreadable_model_answer_counts_and_ends_in_failure(
+@pytest.mark.parametrize("failure", list(ANSWER_FAILURES))
+def test_unreadable_answer_or_timeout_counts_and_ends_in_failure(
+    failure: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     invoice: tuple[SynthInvoice, Path],  # noqa: F811
 ) -> None:
-    """Une réponse illisible (le modèle a répondu, mais mal) n'est pas une panne du réseau : elle
-    use une tentative, et le document finit en échec au lieu de tourner sans fin."""
+    """Une réponse illisible ou un délai dépassé n'est pas une panne du réseau : le document use
+    une tentative, et finit en échec au lieu de tourner sans fin."""
     _, path = invoice
     store = Store(tmp_path / "db.sqlite3")
     row, _ = store.add_document(path, tmp_path / "files")
     clock = Clock()
     worker = make_worker(store, clock)
-    route_ollama(monkeypatch, lambda r: httpx.Response(200, text="pas du JSON"))
+    route_ollama(monkeypatch, ANSWER_FAILURES[failure])
     for _ in range(MAX_ATTEMPTS):
         assert worker.process_one()
         clock.advance(3600)

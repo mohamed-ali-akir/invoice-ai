@@ -33,7 +33,7 @@ from invoice_ai.domain.rules import RuleContext, validate
 from invoice_ai.domain.structured import document_type_issues, xml_visible_issues
 from invoice_ai.einvoice import EInvoiceError, embedded_xml, read_einvoice, read_xml_file
 from invoice_ai.extraction.extractor import ExtractionError, Extractor
-from invoice_ai.extraction.port import ModelError, ModelUnavailable
+from invoice_ai.extraction.port import ModelError, ModelTimeout, ModelUnavailable
 
 Loader = Callable[[Path], OcrDocument]
 
@@ -53,6 +53,8 @@ class Result:
     """Échec passager (serveur du modèle injoignable) : le document peut repartir en file."""
     model_unavailable: bool = False
     """Le serveur du modèle n'a pas servi la requête : la panne ne vient pas du document (O33)."""
+    model_timeout: bool = False
+    """Pas de réponse dans le délai : panne ou document trop lourd, le travailleur sonde le modèle."""
     structured: str | None = None
     """Facture lue dans son XML (`xml:factur-x/en16931`, `xml:ubl/en16931`) : aucun LLM."""
 
@@ -164,6 +166,7 @@ def process_document(
             error=f"extraction : {exc}",
             retryable=isinstance(exc, ModelError),
             model_unavailable=isinstance(exc, ModelUnavailable),
+            model_timeout=isinstance(exc, ModelTimeout),
         )
 
     raw, filled = fill_missing_ids(raw, document.text)

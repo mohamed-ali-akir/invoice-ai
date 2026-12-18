@@ -65,6 +65,8 @@ class MistralClient:
         try:
             with self._http(self.timeout) as http:
                 response = http.post("/chat/completions", json=body)
+        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise ModelUnavailable(f"Mistral injoignable ({type(exc).__name__})") from None
         except httpx.TimeoutException as exc:
             raise ModelTimeout(f"Mistral : délai de {self.timeout:g} s dépassé") from exc
         except httpx.TransportError as exc:

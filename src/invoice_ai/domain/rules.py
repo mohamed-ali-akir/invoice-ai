@@ -498,26 +498,79 @@ def distinct_parties(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
-OTHER_ID_LABEL = re.compile(
-    r"\b(?:t\.?\s*v\.?\s*a|vat|iban|bic|swift|siren|siret|rcs|ust-?id\w*)\b", re.I
+ID_LABEL_WORDS = frozenset(
+    [
+        "numéro",
+        "numero",
+        "num",
+        "number",
+        "n",
+        "no",
+        "nº",
+        "code",
+        "id",
+        "tva",
+        "vat",
+        "intra",
+        "intracom",
+        "intracommunautaire",
+        "iban",
+        "siren",
+        "siret",
+        "de",
+        "du",
+    ]
 )
-"""Étiquette d'un autre identifiant que le numéro de facture."""
+"""Mots d'étiquette qui peuvent entourer un identifiant recopié (« Numéro de TVA intracom : »)."""
+REFERENCE_SUFFIX = re.compile(r"\s*/\s*[^\W_][\w-]{0,10}\s*|\s+[^\W_][\w-]{0,10}\s*")
+"""Petit suffixe de référence séparé par une barre ou un blanc (« / FA-12 ») ; « -1 », collé
+par un tiret, fait partie du numéro (« FR61710562620-1 »)."""
+
+
+def _only_label(text: str) -> bool:
+    return all(word.casefold() in ID_LABEL_WORDS for word in re.findall(r"[^\W_]+", text))
+
+
+def _copied_id(number: str, party_id: str) -> bool:
+    """`number` est `party_id` (séparateurs libres), entouré seulement de mots d'étiquette et de
+    ponctuation, avec au plus un petit suffixe de référence."""
+    pattern = r"[\s.\-]*".join(re.escape(ch) for ch in party_id)
+    for match in re.finditer(pattern, number, re.I):
+        before, after = number[: match.start()], number[match.end() :]
+        if match.start() > 0 and number[match.start() - 1].isalnum():
+            continue
+        if match.end() < len(number) and number[match.end()].isalnum():
+            continue
+        if _only_label(before) and (_only_label(after) or REFERENCE_SUFFIX.fullmatch(after)):
+            return True
+    return False
+
+
+def _party_ids(inv: Invoice) -> set[str]:
+    """N° de TVA, IBAN, SIREN et SIRET imprimés pour le fournisseur et le client, compactés ; le
+    SIREN se lit aussi dans un n° de TVA français (FR + clé à 2 chiffres + SIREN)."""
+    ids: set[str] = set()
+    for party in (inv.vendor, inv.customer):
+        for value in (party.vat_id, party.iban, party.siren, party.siret):
+            key = _compact(value)
+            if key is None or len(key) < 8:
+                continue
+            ids.add(key)
+            if key.startswith("fr") and len(key) == 13 and key[4:].isdigit():
+                ids.add(key[4:])
+    return ids
 
 
 def invoice_number_plausible(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Numéro de facture qui est en fait un autre identifiant : le modèle a recopié la ligne
     « N° TVA : FR61710562620 » faute de numéro lisible (inv-0050, eval-4). La valeur figure telle
-    quelle dans le document, si bien que l'ancrage ne la signale pas."""
+    quelle dans le document, si bien que l'ancrage ne la signale pas. L'identifiant doit être
+    recopié tel quel, entouré seulement de son étiquette : « TVA-2026-01 » ou « FA-710562620-01 »
+    sont de vrais numéros."""
     number = inv.invoice_number
-    key = _compact(number)
-    if number is None or key is None:
+    if not number:
         return []
-    others = (inv.vendor.vat_id, inv.vendor.iban, inv.customer.vat_id, inv.customer.iban)
-    borrowed = any(
-        other_key is not None and len(other_key) >= 8 and other_key in key
-        for other_key in map(_compact, others)
-    )
-    if not borrowed and not OTHER_ID_LABEL.search(number):
+    if not any(_copied_id(number, party_id) for party_id in _party_ids(inv)):
         return []
     return [
         _issue(

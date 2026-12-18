@@ -17,16 +17,17 @@ class ModelError(RuntimeError):
 
 
 class ModelUnavailable(ModelError):
-    """Le serveur du modèle n'a pas servi la requête (connexion refusée, délai dépassé, 429, 502,
-    503, 504) : la panne ne vient pas du document, qui ne perd pas de tentative (O33)."""
+    """Le serveur du modèle n'a pas servi la requête (connexion refusée, 429, 502, 503, 504) : la
+    panne ne vient pas du document, qui ne perd pas de tentative (O33). Un délai dépassé n'en est
+    pas une : le modèle a peut-être reçu un document trop lourd, qui doit finir en échec."""
 
 
 UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 """Réponses HTTP d'un serveur de modèle qui ne sert pas (passerelle, chargement, surcharge)."""
 
 
-class ModelTimeout(ModelUnavailable):
-    """Le modèle n'a pas répondu dans le délai."""
+class ModelTimeout(ModelError):
+    """Le modèle n'a pas répondu dans le délai : consomme une tentative (document trop lourd ?)."""
 
 
 class ModelRateLimited(ModelUnavailable):
