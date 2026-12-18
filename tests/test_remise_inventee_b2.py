@@ -99,6 +99,19 @@ def test_vat_rate_copied_as_discount_is_dropped_when_the_line_is_right_without_i
     assert "line_amount_mismatch" not in {i.code for i in found}
 
 
+def test_without_a_printed_subtotal_the_line_arithmetic_alone_never_drops_a_discount() -> None:
+    """Vraie remise de 20 % et montant brut recopié au lieu du net : sans sous-total, aucune
+    somme ne recouperait la ligne ; la remise reste et la ligne part en révision."""
+    line = RawLineItem(description="Hébergement serveur mensuel", quantity="3",
+                       unit_price="407,31 €", discount="20 %", amount="1 221,93 €")  # fmt: skip
+    invoice = raw([line]).model_copy(update={"subtotal": None})
+    cleaned, issues = drop_unwritten_line_adjustments(invoice, document())
+    assert cleaned.line_items[0].discount == "20 %"
+    assert issues == []
+    found = validate(normalize(cleaned).invoice, RuleContext(today=date(2026, 4, 1)))
+    assert "line_amount_mismatch" in {i.code for i in found}
+
+
 def test_discount_written_with_another_sign_or_spacing_is_kept() -> None:
     for written in ("-10 %", "10%", "−10%"):
         line = RawLineItem(description="Câbles réseau RJ45 3 m", quantity="12",

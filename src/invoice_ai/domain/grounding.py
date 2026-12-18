@@ -204,6 +204,10 @@ def drop_unwritten_line_adjustments(
     issues: list[Issue] = []
     lines = []
     words = document.words
+    # Retirer une remise sur la seule arithmétique de la ligne n'est sûr que si la somme des
+    # lignes est ensuite recoupée avec le sous-total : un montant brut recopié à la place du net
+    # d'une vraie remise y fait apparaître l'écart (`line_sum_mismatch`).
+    sum_checked = bool(raw.subtotal) and all(line.amount for line in raw.line_items)
     for number, line in enumerate(raw.line_items, start=1):
         updates: dict[str, None] = {}
         if not (line.discount or line.charge):
@@ -213,7 +217,7 @@ def drop_unwritten_line_adjustments(
             value = getattr(line, name)
             if value and _is_zero(value):
                 updates[name] = None
-        if _gross_matches(line):
+        if sum_checked and _gross_matches(line):
             # La ligne tombe juste sans elles : le modèle a pris une autre colonne (le taux de
             # TVA « 20 % », la TVA de la ligne) pour une remise ou une charge.
             for name in ("discount", "charge"):
@@ -228,7 +232,7 @@ def drop_unwritten_line_adjustments(
                             f"« {getattr(line, name)} » ignoré",
                         )
                     )
-            lines.append(line.model_copy(update=updates))
+            lines.append(line.model_copy(update=updates) if updates else line)
             continue
         rows = _line_rows(line, words)
         for name in ("discount", "charge"):
