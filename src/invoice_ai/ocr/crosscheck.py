@@ -38,29 +38,29 @@ _BARE_VAT = re.compile(
 texte d'origine (« de », « si » ne comptent pas), puis des groupes de caractères séparés par une
 espace (insécable comprise), un point ou un tiret. Les correspondances se chevauchent
 (anticipation) : « FR40303265045 FR03552081317 » donne les deux."""
-_WEAK_KEY = frozenset(
-    [
-        "BG",
-        "CZ",
-        "DE",
-        "DK",
-        "EE",
-        "EL",
-        "FI",
-        "HR",
-        "HU",
-        "LV",
-        "MT",
-        "PL",
-        "PT",
-        "RO",
-        "SI",
-        "SK",
-        "XI",
-    ]
-)
+_WEAK_KEY: dict[str, frozenset[int]] = {
+    "BG": frozenset({9, 10}),
+    "CZ": frozenset({8, 9, 10}),
+    "DE": frozenset({9}),
+    "DK": frozenset({8}),
+    "EE": frozenset({9}),
+    "EL": frozenset({9}),
+    "FI": frozenset({8}),
+    "HR": frozenset({11}),
+    "HU": frozenset({8}),
+    "LV": frozenset({11}),
+    "MT": frozenset({8}),
+    "PL": frozenset({10}),
+    "PT": frozenset({9}),
+    "RO": frozenset(range(2, 11)),
+    "SI": frozenset({8}),
+    "SK": frozenset({10}),
+    "XI": frozenset({9, 12}),
+}
 """Pays dont la clé valide plus de 2 % des suites de chiffres tirées au hasard (mesuré : de 2,3 %
-pour MT à 19 % pour BG). Sans étiquette, il faut une preuve de plus pour y voir un n° de TVA."""
+pour MT à 19 % pour BG), avec le nombre de chiffres de leur n° de TVA. Un jeton collé
+(« DE811128135 ») de la bonne longueur est relu : c'est la forme qu'un fraudeur choisit, et une
+relecture en trop ne coûte que 0,4 s. Une forme espacée ou découpée demande une preuve de plus."""
 _VAT_WORD = re.compile(r"\b(?:TVA|VAT|USt|IVA|BTW|MwSt)\b", re.I)
 _GROUPS = re.compile(r"[0-9A-Z]+")
 _MIN_IBAN = 15
@@ -128,9 +128,10 @@ def _bare_vat_ids(line: str, ibans: Iterable[str], vat_word: bool) -> list[str]:
     Le n° est pris en entier, jusqu'à la fin d'un groupe suivie d'autre chose qu'une lettre ou un
     chiffre : jamais un préfixe tronqué jusqu'à tomber sur une clé juste. Un n° pris dans un IBAN
     n'en est pas un (le début « CZ86 7712 8867 » peut avoir une clé de TVA juste). Pour un pays à
-    clé faible (`_WEAK_KEY`), il faut aussi un groupement typique ou un mot « TVA », « VAT »… sur
-    la ligne ou celle du dessus (`vat_word`) : presque toute facture porte « TVA » quelque part,
-    ce n'est donc pas une preuve à l'échelle de la page (banc `tests/test_banc_tva_nue_c4.py`)."""
+    clé faible (`_WEAK_KEY`), un jeton collé de la longueur du pays suffit ; une forme espacée ou
+    découpée demande aussi un groupement typique ou un mot « TVA », « VAT »… sur la ligne ou celle
+    du dessus (`vat_word`) : presque toute facture porte « TVA » quelque part, ce n'est donc pas
+    une preuve à l'échelle de la page (banc `tests/test_banc_tva_nue_c4.py`)."""
     found: list[str] = []
     for match in _BARE_VAT.finditer(line):
         written = match.group(1)
@@ -142,8 +143,14 @@ def _bare_vat_ids(line: str, ibans: Iterable[str], vat_word: bool) -> list[str]:
                 continue
             if not std_vat.is_valid(value) or any(value in iban for iban in ibans):
                 continue
-            weak = value[:2] in _WEAK_KEY
-            if not weak or vat_word or _typical_grouping(written[:end]):
+            lengths = _WEAK_KEY.get(value[:2])
+            glued = written[:end] == value and value[2:].isdigit()
+            if (
+                lengths is None
+                or (glued and len(value) - 2 in lengths)
+                or vat_word
+                or _typical_grouping(written[:end])
+            ):
                 found.append(value)
             break
     return found

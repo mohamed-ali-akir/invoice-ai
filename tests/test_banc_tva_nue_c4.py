@@ -10,9 +10,11 @@ qui déclenchent une relecture sans porter de vrai identifiant.
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 
 import pytest
 from stdnum import iban as std_iban
+from stdnum.eu import vat as std_vat
 from stdnum.iban import calc_check_digits
 
 from invoice_ai.ocr.crosscheck import identifiers
@@ -65,15 +67,25 @@ def banal_line(rng: random.Random) -> str:
     letters = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(2))
     templates = [
         lambda: f"Commande {cc} {digits(rng, 8, 12)}",
-        lambda: f"Commande {cc}{digits(rng, 8, 12)}",
         lambda: f"Virement {rng.choice(WORDS)} {grouped_amount(rng)} EUR",
         lambda: f"Acompte {rng.choice(WORDS)} {rng.randint(1, 999)} {grouped_amount(rng)} EUR reçu",
         lambda: f"Bon de livraison {rng.choice([cc, letters])} {digits(rng, 4, 10)}",
-        lambda: f"Facture {cc}{digits(rng, 8, 12)} du 12/06/2026",
         lambda: f"Facture n° {cc}-{rng.randint(2020, 2026)}-{digits(rng, 4, 6)}",
         lambda: f"Réf. {cc}-{digits(rng, 8, 11)} {digits(rng, 2, 4)} pièces",
         lambda: f"Article {cc} {digits(rng, 5, 6)} {digits(rng, 4, 5)}",
         lambda: f"Si {digits(rng, 8, 10)} unités, remise de {rng.randint(1, 30)} %",
+    ]
+    return rng.choice(templates)()
+
+
+def glued_line(rng: random.Random) -> str:
+    """Référence collée au code pays : la forme qu'un fraudeur choisit pour un n° de TVA, donc
+    relue même pour un pays à clé faible. Mesurée à part, sans seuil bloquant."""
+    cc = rng.choice(COUNTRIES)
+    templates = [
+        lambda: f"Commande {cc}{digits(rng, 8, 12)}",
+        lambda: f"Facture {cc}{digits(rng, 8, 12)} du 12/06/2026",
+        lambda: f"Réf {cc}{digits(rng, 8, 12)}",
     ]
     return rng.choice(templates)()
 
@@ -95,11 +107,15 @@ PAGE_WITH_VAT = "Total HT 1 000,00 EUR\nTVA 20 % 200,00 EUR\nTotal TTC 1 200,00 
 """Le cas réel : la page porte le total de TVA, loin de la ligne banale."""
 
 
-def false_trigger_rate(page: str = "") -> float:
+GLUED_MAX_RATE = 0.15
+"""Plafond d'alerte des jetons collés : au-delà, le coût OCR explose (0,4 s par page relue)."""
+
+
+def false_trigger_rate(page: str = "", make: Callable[[random.Random], str] = banal_line) -> float:
     rng = random.Random(20261218)
     triggered = 0
     for _ in range(LINES):
-        if identifiers(f"{banal_line(rng)}\n\n{page}"):
+        if identifiers(f"{make(rng)}\n\n{page}"):
             triggered += 1
     return triggered / LINES
 
@@ -107,8 +123,21 @@ def false_trigger_rate(page: str = "") -> float:
 @pytest.mark.parametrize("page", ["", PAGE_WITH_VAT], ids=["ligne seule", "page avec TVA"])
 def test_banal_lines_rarely_trigger_a_reread(page: str) -> None:
     rate = false_trigger_rate(page)
-    print(f"taux de déclenchement sur {LINES} lignes banales : {rate:.2%}")
+    print(f"taux de déclenchement sur {LINES} lignes banales espacées : {rate:.2%}")
     assert rate <= MAX_RATE
+
+
+def test_glued_banal_tokens_stay_under_the_alert_ceiling() -> None:
+    rate = false_trigger_rate(PAGE_WITH_VAT, glued_line)
+    print(f"taux de déclenchement sur {LINES} jetons collés banals : {rate:.2%}")
+    assert rate <= GLUED_MAX_RATE
+
+
+@pytest.mark.parametrize("vat", ["DE811128135", "DE129273398", "PL5260001246"])
+@pytest.mark.parametrize("page", ["{vat}", "Dupont GmbH\n{vat}", "Dupont GmbH\nBerlin {vat}"])
+def test_glued_weak_key_vat_without_label_is_read(page: str, vat: str) -> None:
+    assert std_vat.is_valid(vat)
+    assert identifiers(page.format(vat=vat)) == (vat,)
 
 
 @pytest.mark.parametrize(
@@ -132,16 +161,17 @@ def test_split_iban_start_is_not_a_vat_number(seed: int) -> None:
 
 @pytest.mark.parametrize(
     "line",
-    [
-        "Acompte de 470 643 087 EUR recu",
-        "Bon de livraison BG 2026061201",
-        "Commande PT 12345 6789",
-        "IBAN : CZ86 7712 8867\n5795 5493 5333",
-    ],
+    ["Acompte de 470 643 087 EUR recu", "Bon de livraison BG 2026061201", "Commande PT 12345 6789"],
 )
 def test_reviewer_cases_do_not_trigger(line: str) -> None:
     found = identifiers(line)
-    assert all(value.startswith("CZ8677") and len(value) > 20 for value in found), found
+    assert found == ()
+
+
+def test_reviewer_split_iban_gives_the_iban_only() -> None:
+    iban = "CZ8677128867579554935333"
+    found = identifiers("IBAN : CZ86 7712 8867\n5795 5493 5333")
+    assert found == (iban,)
 
 
 @pytest.mark.parametrize(
