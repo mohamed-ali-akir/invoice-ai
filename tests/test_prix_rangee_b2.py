@@ -223,3 +223,25 @@ def test_row_never_spans_two_pages() -> None:
     invoice = raw([item("Alpha", "1", "70,00", "100,00")], "100,00 €")
     fixed, issues = unit_price_from_row(invoice, OcrDocument("x", "text", (p1, p2)))
     assert fixed is invoice and issues == []
+
+
+# Mineurs de la troisième relecture, gelés.
+def test_zero_amount_is_never_repaired() -> None:
+    page = HEADER + "Câble offert 3 0,00 € 0,00 €\n"
+    invoice = raw([item("Câble offert", "1", "5,00", "0,00")], "0,00 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
+def test_consistent_credit_note_line_is_left_alone() -> None:
+    page = HEADER + "Retour câble 2 15,00 € -30,00 €\n"
+    invoice = raw([item("Retour câble", "2", "-15,00", "-30,00")], "-30,00 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
+def test_printed_decimal_quantity_is_never_replaced_by_an_integer() -> None:
+    page = HEADER + "Conseil 1,5 h 20,00 € 30,00 € dont 2 jours 15,00\n"
+    invoice = raw([item("Conseil", "1", "20,00", "30,00")], "30,00 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []

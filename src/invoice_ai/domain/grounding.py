@@ -312,6 +312,8 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
 
 
 QUANTITY_TOKEN = re.compile(r"\d{1,4}")
+DECIMAL_QUANTITY = re.compile(r"\d{1,3}[.,]\d")
+"""Nombre à une décimale (« 1,5 h ») : une quantité, jamais un prix (deux décimales)."""
 DESCRIPTION_WORD = re.compile(r"[^\W\d_]{3,}")
 
 
@@ -381,10 +383,11 @@ def _printed_quantity_and_price(
         if adjustment and not _is_zero(adjustment) and _percent(adjustment) not in rates:
             return None
     quantity, price, amount = num(line.quantity), num(line.unit_price), num(line.amount)
-    if amount is None or line.amount is None:
+    if amount is None or line.amount is None or amount == 0:
+        # Montant nul : tout entier × 0,00 tombe juste, la quantité serait tirée au hasard.
         return None
     if quantity is not None and price is not None:
-        gross = quantity * price
+        gross = abs(quantity * price)
         share = _percent(line.discount)
         net = gross * (1 - share / 100) if share is not None else gross
         if min(abs(gross - abs(amount)), abs(net - abs(amount))) <= Decimal("0.01"):
@@ -397,6 +400,9 @@ def _printed_quantity_and_price(
     # quantité.
     rest = [w.text.rstrip("€$£") for w in row[first:] if w not in window]
     percent = {j for j in range(len(rest) - 1) if rest[j + 1].startswith("%")}
+    if any(DECIMAL_QUANTITY.fullmatch(t) for j, t in enumerate(rest) if j not in percent):
+        # Quantité décimale imprimée (« 1,5 h ») : un entier de la rangée ne la remplace pas.
+        return None
     candidates: set[tuple[str, str]] = set()
     # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul, ailleurs
     # dans la rangée, jamais suivi de « % ». Seul un couple unique qui tombe juste est retenu.
