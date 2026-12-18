@@ -34,8 +34,12 @@ LLM local, validation par des règles métier, et révision humaine des cas dout
   changé suffit (testé, `tests/test_sondes_juge.py`). Si l'image porte un autre identifiant de clé
   juste à 1 ou 2 caractères près, même confondables, c'est signalé aussi : une faute de lecture
   casse la clé (testé, `tests/test_antifraude_c4.py`). Limites : un SIREN ou SIRET nu n'est pas
-  relu ; si Tesseract lit mal l'IBAN dessiné (clé fausse), un IBAN de la couche texte à deux
-  confusions près passe encore.
+  relu ; un n° sans étiquette d'un pays à clé faible (DE, BG, CZ, DK…) ne l'est que s'il est
+  groupé comme un n° de TVA ou si sa ligne, ou celle du dessus, porte « TVA », « VAT », « USt »…
+  (banc `tests/test_banc_tva_nue_c4.py` : 0 % de 2 000 lignes banales relues, seules ou sur une
+  page qui porte un total de TVA) ;
+  si Tesseract lit mal l'IBAN dessiné (clé fausse), un IBAN de la couche texte à deux confusions
+  près passe encore.
 - **Approuve seule une facture qui passe toutes les règles et dont les champs clés sont ancrés**,
   et envoie les autres en révision avec la raison. La page de révision montre le document,
   surligne les champs signalés et garde l'historique des corrections.

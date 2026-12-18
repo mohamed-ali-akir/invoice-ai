@@ -29,13 +29,40 @@ OCR_CONFUSIONS = frozenset(
     for pair in ("0O", "0D", "0Q", "1I", "1L", "2Z", "5S", "9S", "6G", "8B", "OD", "OQ", "IL")
 )
 _IBAN_SHAPE = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}")
+_SEPARATOR = "[ \t.\\-  ]"
 _BARE_VAT = re.compile(
-    r"\b(?=((?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI)"
-    r"[ \t]?[0-9A-Z](?:[ \t.-]?[0-9A-Z]){7,13}))"
+    r"(?<![0-9A-Za-z])(?=((?:AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL"
+    rf"|PT|RO|SE|SI|SK|XI){_SEPARATOR}?[0-9A-Z]+(?:{_SEPARATOR}[0-9A-Z]+){{0,6}}))"
 )
-"""N° de TVA intracommunautaire sans étiquette : code pays d'un État membre puis 8 à 14 caractères,
-groupés ou non. Seul un n° de clé juste compte ; un SIREN ou un SIRET nu n'a pas de code pays. Les
-correspondances se chevauchent (anticipation) : « FR40303265045 FR03552081317 » donne les deux."""
+"""N° de TVA intracommunautaire sans étiquette : code pays d'un État membre, en majuscules dans le
+texte d'origine (« de », « si » ne comptent pas), puis des groupes de caractères séparés par une
+espace (insécable comprise), un point ou un tiret. Les correspondances se chevauchent
+(anticipation) : « FR40303265045 FR03552081317 » donne les deux."""
+_WEAK_KEY = frozenset(
+    [
+        "BG",
+        "CZ",
+        "DE",
+        "DK",
+        "EE",
+        "EL",
+        "FI",
+        "HR",
+        "HU",
+        "LV",
+        "MT",
+        "PL",
+        "PT",
+        "RO",
+        "SI",
+        "SK",
+        "XI",
+    ]
+)
+"""Pays dont la clé valide plus de 2 % des suites de chiffres tirées au hasard (mesuré : de 2,3 %
+pour MT à 19 % pour BG). Sans étiquette, il faut une preuve de plus pour y voir un n° de TVA."""
+_VAT_WORD = re.compile(r"\b(?:TVA|VAT|USt|IVA|BTW|MwSt)\b", re.I)
+_GROUPS = re.compile(r"[0-9A-Z]+")
 _MIN_IBAN = 15
 _MIN_VAT = 8
 
@@ -88,14 +115,37 @@ def _vat_ids(line: str) -> list[str]:
     return found
 
 
-def _bare_vat_ids(line: str, ibans: Iterable[str]) -> list[str]:
-    """N° de TVA de clé juste écrits sans « TVA » ni « VAT » devant. Un n° pris dans un IBAN de la
-    ligne n'en est pas un (le début « FR76 3000 6000 0… » peut avoir une clé de TVA juste)."""
+def _typical_grouping(written: str) -> bool:
+    """Chiffres écrits en au moins trois groupes de 2 à 4 caractères (« DE 129 273 398 »,
+    « DK 12 34 56 78 ») ; une référence (« PT 12345 6789 ») ne l'est pas."""
+    groups = _GROUPS.findall(written[2:])
+    return len(groups) >= 3 and all(2 <= len(group) <= 4 for group in groups)
+
+
+def _bare_vat_ids(line: str, ibans: Iterable[str], vat_word: bool) -> list[str]:
+    """N° de TVA de clé juste écrits sans « TVA » ni « VAT » devant.
+
+    Le n° est pris en entier, jusqu'à la fin d'un groupe suivie d'autre chose qu'une lettre ou un
+    chiffre : jamais un préfixe tronqué jusqu'à tomber sur une clé juste. Un n° pris dans un IBAN
+    n'en est pas un (le début « CZ86 7712 8867 » peut avoir une clé de TVA juste). Pour un pays à
+    clé faible (`_WEAK_KEY`), il faut aussi un groupement typique ou un mot « TVA », « VAT »… sur
+    la ligne ou celle du dessus (`vat_word`) : presque toute facture porte « TVA » quelque part,
+    ce n'est donc pas une preuve à l'échelle de la page (banc `tests/test_banc_tva_nue_c4.py`)."""
     found: list[str] = []
-    for match in _BARE_VAT.finditer(line.upper()):
-        value = _longest_valid_prefix(compact(match.group(1)), std_vat.is_valid, _MIN_VAT)
-        if value is not None and not any(value in iban for iban in ibans):
-            found.append(value)
+    for match in _BARE_VAT.finditer(line):
+        written = match.group(1)
+        ends = [group.end() + 2 for group in _GROUPS.finditer(written[2:])]
+        for end in reversed(ends):
+            following = line[match.start() + end : match.start() + end + 1]
+            value = compact(written[:end])
+            if following.isalnum() or len(value) < _MIN_VAT:
+                continue
+            if not std_vat.is_valid(value) or any(value in iban for iban in ibans):
+                continue
+            weak = value[:2] in _WEAK_KEY
+            if not weak or vat_word or _typical_grouping(written[:end]):
+                found.append(value)
+            break
     return found
 
 
@@ -107,11 +157,15 @@ def identifiers(text: str) -> tuple[str, ...]:
     found: dict[str, None] = {}
     lines = text.splitlines()
     for index, line in enumerate(lines):
+        above = lines[index - 1] if index else ""
+        vat_word = _VAT_WORD.search(f"{above}\n{line}") is not None
         ibans = _ibans(line)
-        values = [*ibans, *_vat_ids(line), *_bare_vat_ids(line, ibans)]
+        values = [*ibans, *_vat_ids(line)]
         following = lines[index + 1] if index + 1 < len(lines) else ""
-        if following and not _ibans(line) and not _ibans(following):
-            values += _ibans(line + following)
+        if following and not ibans and not _ibans(following):
+            ibans = _ibans(line + following)
+            values += ibans
+        values += _bare_vat_ids(line, ibans, vat_word)
         for value in values:
             found.setdefault(value, None)
     return tuple(found)
