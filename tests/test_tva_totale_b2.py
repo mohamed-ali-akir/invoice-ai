@@ -72,6 +72,34 @@ def test_total_that_does_not_match_the_sum_changes_nothing() -> None:
     assert fixed.tax_amount == "934,68 €" and issues == []
 
 
+def test_bases_that_do_not_add_up_to_the_subtotal_change_nothing() -> None:
+    wrong_base = raw().model_copy(
+        update={
+            "vat_breakdown": [
+                RawVatLine(base="4 000,00 €", rate="20 %", amount="934,68 €"),
+                RawVatLine(base="16 753,65 €", rate="2,1 %", amount="351,83 €"),
+            ]
+        }
+    )
+    fixed, issues = tax_total_from_breakdown(wrong_base, document())
+    assert fixed is wrong_base and issues == []
+
+
+def test_a_date_is_never_taken_for_the_printed_sum() -> None:
+    """Somme de TVA de 28,02 € : la date « 28.02.2026 » de la page n'en est pas l'impression."""
+    small = raw(tax="20,00 €", total="128,02 €").model_copy(
+        update={
+            "subtotal": "100,00 €",
+            "vat_breakdown": [
+                RawVatLine(base="100,00 €", rate="20 %", amount="20,00 €"),
+                RawVatLine(base="0,00 €", rate="2,1 %", amount="8,02 €"),
+            ],
+        }
+    )
+    fixed, issues = tax_total_from_breakdown(small, document("Date 28.02.2026\n"))
+    assert fixed is small and issues == []
+
+
 def test_read_total_that_is_no_rate_of_the_breakdown_changes_nothing() -> None:
     fixed, issues = tax_total_from_breakdown(raw(tax="999,99 €"), document())
     assert fixed.tax_amount == "999,99 €" and issues == []

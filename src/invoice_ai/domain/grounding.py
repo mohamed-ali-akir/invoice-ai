@@ -256,7 +256,9 @@ def drop_unwritten_line_adjustments(
     return raw.model_copy(update={"line_items": lines}), issues
 
 
-PRINTED_AMOUNT = re.compile(r"(?<![\d/.,])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/])")
+PRINTED_AMOUNT = re.compile(
+    r"(?<![\d/.,-])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/.,])"
+)
 
 
 def tax_total_from_breakdown(
