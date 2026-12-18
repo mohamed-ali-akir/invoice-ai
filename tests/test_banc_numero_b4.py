@@ -49,6 +49,12 @@ NOT_SUSPECT = [
     "AV-2026-007",
     "2026120001",
     "FR2026-0042",
+    # Numéros bâtis sur un identifiant, collés par un séparateur : de vrais numéros.
+    "FR61710562620-03",
+    "710562620/2026-12",
+    "FR61710562620_7",
+    "INV.710562620.4",
+    "71056262000015-A",
 ]
 
 SUSPECT = [
@@ -71,6 +77,17 @@ SUSPECT = [
     "Siret n° 71056262000015",
     "Numéro SIREN 710562620",
     "N° TVA FR61710562620 / FA-12",
+    # 3e relecture : libellés réels hors de toute liste de mots.
+    "TVA Intra-communautaire : FR61710562620",
+    "Identifiant TVA : FR61710562620",
+    "N° identification TVA FR61710562620",
+    "Invoice number: FR61710562620",
+    "VAT Registration No. FR61710562620",
+    "Tax ID: FR61710562620",
+    "FR61710562620 RCS Paris",
+    "SIRET : 71056262000015 RCS Paris",
+    "N° TVA : FR61710562620 - FA-0012",
+    "Facture FR61710562620",
 ]
 
 

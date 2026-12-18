@@ -286,6 +286,31 @@ def test_attempt_consuming_failures_also_back_off(
     assert waits == [10.0, 20.0], waits
 
 
+@pytest.mark.grille("B4", "injoignable_sans_tentative")
+@pytest.mark.parametrize(
+    ("configured", "served", "expected"),
+    [
+        ("qwen2.5", "qwen2.5:latest", True),
+        ("qwen2.5:latest", "qwen2.5:latest", True),
+        ("qwen2.5:7b", "qwen2.5:7b", True),
+        ("qwen2.5:latest", "qwen2.5", True),
+        ("qwen2.5:7b", "qwen2.5:latest", False),
+        ("qwen2.5", "qwen2.5:7b", False),
+        ("llama3", "qwen2.5:latest", False),
+    ],
+)
+def test_probe_ignores_the_implicit_latest_tag(
+    configured: str, served: str, expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3e relecture de #61 : un modèle configuré sans étiquette (« qwen2.5 ») est servi sous
+    « qwen2.5:latest ». Une sonde à nom exact serait toujours fausse : chaque délai dépassé
+    passerait pour une panne et un gros scan tournerait sans fin."""
+    route_ollama(monkeypatch, lambda r: httpx.Response(200, json={"models": [{"name": served}]}))
+    client = OllamaClient(base_url="http://localhost:11434", model=configured)
+    assert client.is_available() is expected
+    assert (client.status() == "ok") is expected
+
+
 def test_ollama_request_pins_temperature_and_seed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sans Ollama : la requête porte température 0 et une graine fixe, à chaque appel."""
     seen = route_ollama(monkeypatch, lambda r: ollama_reply("{}"))

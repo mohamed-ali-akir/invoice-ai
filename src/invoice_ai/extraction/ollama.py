@@ -56,6 +56,16 @@ def check_url(url: str) -> str:
     )
 
 
+def _with_tag(name: str) -> str:
+    """Nom Ollama complet : sans étiquette, Ollama sert le modèle sous `:latest`."""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def served(model: str, names: set[str]) -> bool:
+    """`model` figure parmi les modèles servis, l'étiquette implicite `:latest` comprise."""
+    return _with_tag(model) in {_with_tag(n) for n in names}
+
+
 @dataclass
 class OllamaClient:
     base_url: str = field(
@@ -122,7 +132,7 @@ class OllamaClient:
             names = {m["name"] for m in response.json().get("models", [])}
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return f"Ollama injoignable à {self.base_url}"
-        return "ok" if self.model in names else f"modèle absent : ollama pull {self.model}"
+        return "ok" if served(self.model, names) else f"modèle absent : ollama pull {self.model}"
 
     def is_available(self) -> bool:
         try:
@@ -132,4 +142,4 @@ class OllamaClient:
             names = {m["name"] for m in response.json().get("models", [])}
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             return False
-        return self.model in names
+        return served(self.model, names)

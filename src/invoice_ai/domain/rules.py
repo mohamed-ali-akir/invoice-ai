@@ -498,52 +498,18 @@ def distinct_parties(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
-ID_LABEL_WORDS = frozenset(
-    [
-        "numéro",
-        "numero",
-        "num",
-        "number",
-        "n",
-        "no",
-        "nº",
-        "code",
-        "id",
-        "tva",
-        "vat",
-        "intra",
-        "intracom",
-        "intracommunautaire",
-        "iban",
-        "siren",
-        "siret",
-        "de",
-        "du",
-    ]
-)
-"""Mots d'étiquette qui peuvent entourer un identifiant recopié (« Numéro de TVA intracom : »)."""
-REFERENCE_SUFFIX = re.compile(r"\s*/\s*[^\W_][\w-]{0,10}\s*|\s+[^\W_][\w-]{0,10}\s*")
-"""Petit suffixe de référence séparé par une barre ou un blanc (« / FA-12 ») ; « -1 », collé
-par un tiret, fait partie du numéro (« FR61710562620-1 »)."""
-
-
-def _only_label(text: str) -> bool:
-    return all(word.casefold() in ID_LABEL_WORDS for word in re.findall(r"[^\W_]+", text))
+TOKEN_EDGE = r"\s:;,()"
+"""Ce qui isole un jeton : blanc, « : », « ; », « , », parenthèses (ou le début, la fin)."""
 
 
 def _copied_id(number: str, party_id: str) -> bool:
-    """`number` est `party_id` (séparateurs libres), entouré seulement de mots d'étiquette et de
-    ponctuation, avec au plus un petit suffixe de référence."""
-    pattern = r"[\s.\-]*".join(re.escape(ch) for ch in party_id)
-    for match in re.finditer(pattern, number, re.I):
-        before, after = number[: match.start()], number[match.end() :]
-        if match.start() > 0 and number[match.start() - 1].isalnum():
-            continue
-        if match.end() < len(number) and number[match.end()].isalnum():
-            continue
-        if _only_label(before) and (_only_label(after) or REFERENCE_SUFFIX.fullmatch(after)):
-            return True
-    return False
+    """`party_id` (blancs tolérés à l'intérieur : « FR 61 710 562 620 ») figure dans `number`
+    comme jeton isolé. Collé par « - », « / », « . » ou « _ » à d'autres caractères
+    (« FA-710562620-01 »), c'est un vrai numéro bâti sur l'identifiant. Aucune liste de mots :
+    les libellés réels (« Identifiant TVA : », « Tax ID: », « RCS Paris ») sont trop variés."""
+    body = r"\s*".join(re.escape(ch) for ch in party_id)
+    pattern = rf"(?:^|(?<=[{TOKEN_EDGE}])){body}(?=$|[{TOKEN_EDGE}])"
+    return re.search(pattern, number, re.I) is not None
 
 
 def _party_ids(inv: Invoice) -> set[str]:
@@ -565,8 +531,8 @@ def invoice_number_plausible(inv: Invoice, _: RuleContext) -> list[Issue]:
     """Numéro de facture qui est en fait un autre identifiant : le modèle a recopié la ligne
     « N° TVA : FR61710562620 » faute de numéro lisible (inv-0050, eval-4). La valeur figure telle
     quelle dans le document, si bien que l'ancrage ne la signale pas. L'identifiant doit être
-    recopié tel quel, entouré seulement de son étiquette : « TVA-2026-01 » ou « FA-710562620-01 »
-    sont de vrais numéros."""
+    recopié comme jeton isolé (blancs, « : », « ; », « , », parenthèses autour) : « TVA-2026-01 »
+    ou « FA-710562620-01 » sont de vrais numéros."""
     number = inv.invoice_number
     if not number:
         return []
