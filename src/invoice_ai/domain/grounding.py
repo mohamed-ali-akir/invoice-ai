@@ -209,6 +209,27 @@ def drop_unwritten_line_adjustments(
         if not (line.discount or line.charge):
             lines.append(line)
             continue
+        for name in ("discount", "charge"):
+            value = getattr(line, name)
+            if value and _is_zero(value):
+                updates[name] = None
+        if _gross_matches(line):
+            # La ligne tombe juste sans elles : le modèle a pris une autre colonne (le taux de
+            # TVA « 20 % », la TVA de la ligne) pour une remise ou une charge.
+            for name in ("discount", "charge"):
+                if getattr(line, name) and name not in updates:
+                    updates[name] = None
+                    issues.append(
+                        Issue(
+                            code="line_adjustment_unused",
+                            field=f"line_items.{number - 1}.{name}",
+                            severity="info",
+                            message=f"ligne {number} : quantité × prix = montant, {name} "
+                            f"« {getattr(line, name)} » ignoré",
+                        )
+                    )
+            lines.append(line.model_copy(update=updates))
+            continue
         rows = _line_rows(line, words)
         for name in ("discount", "charge"):
             value = getattr(line, name)
@@ -229,6 +250,16 @@ def drop_unwritten_line_adjustments(
     if all(new is old for new, old in zip(lines, raw.line_items, strict=True)):
         return raw, []
     return raw.model_copy(update={"line_items": lines}), issues
+
+
+def _gross_matches(line: RawLineItem) -> bool:
+    """Quantité × prix unitaire = montant imprimé, au centime près."""
+    quantity = parse_amount(line.quantity).value if line.quantity else None
+    price = parse_amount(line.unit_price).value if line.unit_price else None
+    amount = parse_amount(line.amount).value if line.amount else None
+    if quantity is None or price is None or amount is None:
+        return False
+    return abs(quantity * price - abs(amount)) <= Decimal("0.01")
 
 
 def _is_zero(value: str) -> bool:
