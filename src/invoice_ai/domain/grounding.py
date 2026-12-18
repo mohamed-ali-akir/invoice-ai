@@ -16,7 +16,7 @@ from decimal import Decimal
 from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
-from invoice_ai.domain.models import DocumentType, Invoice, Issue, RawInvoice
+from invoice_ai.domain.models import DocumentType, Invoice, Issue, RawInvoice, RawLineItem
 from invoice_ai.domain.normalize import (
     PRO_FORMA,
     REVERSE_CHARGE_TEXT,
@@ -191,6 +191,63 @@ def ground(raw: RawInvoice, document: OcrDocument) -> dict[str, FieldEvidence]:
             score, found, conf = _siren_inside(value, words, score, found, conf)
         evidence[path] = FieldEvidence(path, value, score, conf, found)
     return evidence
+
+
+def drop_unwritten_line_adjustments(
+    raw: RawInvoice, document: OcrDocument
+) -> tuple[RawInvoice, list[Issue]]:
+    """Remise ou charge de ligne absente de la rangée de sa ligne : le modèle l'a déduite (souvent
+    la TVA de la ligne prise pour une remise, ou le prix unitaire recopié). Elle est retirée avant
+    tout calcul ; le contrôle « quantité × prix = montant » tranche ensuite, et une vraie remise
+    mal lue part en révision par ce contrôle au lieu d'être inventée. Rangée introuvable (montant
+    de ligne absent de la page) : rien n'est retiré, le contrôle de la ligne décide seul."""
+    issues: list[Issue] = []
+    lines = []
+    for number, line in enumerate(raw.line_items, start=1):
+        updates: dict[str, None] = {}
+        rows = _line_rows(line, document.words)
+        for name in ("discount", "charge"):
+            value = getattr(line, name)
+            if value and rows and all(locate_all(value, row)[0] < 1.0 for row in rows):
+                updates[name] = None
+                issues.append(
+                    Issue(
+                        code="line_adjustment_unwritten",
+                        field=f"line_items.{number - 1}.{name}",
+                        severity="info",
+                        message=f"ligne {number} : {name} « {value} » absent de la page, ignoré",
+                    )
+                )
+        lines.append(line.model_copy(update=updates) if updates else line)
+    if not issues:
+        return raw, []
+    return raw.model_copy(update={"line_items": lines}), issues
+
+
+def _line_rows(line: RawLineItem, words: list[OcrWord]) -> list[list[OcrWord]]:
+    """Rangées de la page qui portent le montant de la ligne, privées des mots de ce montant,
+    du prix unitaire et de la quantité : ce qu'il reste peut contenir une remise ou une charge."""
+    if not line.amount:
+        return []
+    score, windows = locate_all(line.amount, words)
+    if score < 1.0:
+        return []
+    position = {id(w): i for i, w in enumerate(words)}
+    rows = []
+    for window in windows:
+        start = end = position[id(window[0])]
+        while start > 0 and words[start - 1].line == window[0].line:
+            start -= 1
+        while end + 1 < len(words) and words[end + 1].line == window[0].line:
+            end += 1
+        row = [w for w in words[start : end + 1] if w not in window]
+        for other in (line.unit_price, line.quantity):
+            if other:
+                found = locate_all(other, row)
+                if found[0] >= 1.0:
+                    row = [w for w in row if w not in found[1][0]]
+        rows.append(row)
+    return rows
 
 
 def _siren_inside(
