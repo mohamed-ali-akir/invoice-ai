@@ -122,6 +122,19 @@ class Report:
             self.field_total[path] += 1
             self.field_correct[path] += ok
 
+    def cases_json(self) -> list[dict[str, Any]]:
+        """Résultat brut par document, pour recalculer les métriques hors du banc
+        (`scripts/grille.py`) : nom = préfixe du `.truth.json`, champs vérifiés, motifs."""
+        return [
+            {
+                "name": Path(c.name).stem,
+                "status": c.status,
+                "checked": {path: path not in c.wrong_fields for path in CHECKED_FIELDS},
+                "issues": c.reasons,
+            }
+            for c in self.cases
+        ]
+
     def summary(self) -> dict[str, Any]:
         cases = self.cases
         planted = [c for c in cases if c.anomalies]
@@ -248,6 +261,7 @@ def evaluate(
     report = Report()
     seen: set[tuple[str | None, str | None]] = set()
     paid: dict[str | None, set[str]] = defaultdict(set)
+    paid_by: list[tuple[str | None, str | None, str]] = []
     truths = sorted(folder.glob("*.truth.json"))[:limit]
     for truth_path in truths:
         truth = json.loads(truth_path.read_text(encoding="utf-8"))
@@ -256,6 +270,7 @@ def evaluate(
             today=date.fromisoformat(truth["ref_date"]),
             is_duplicate=lambda v, n: (match_key(v), match_key(n)) in seen,
             known_ibans=lambda inv: frozenset(paid[match_key(inv.vendor.name)]) or None,
+            other_vendor_ibans=lambda inv: other_vendor_ibans(paid_by, inv),
         )
         result = process_document(document, loader=loader, extractor=extractor, context=context)
         case, checked = compare(truth, result)
@@ -266,10 +281,29 @@ def evaluate(
         if not truth["anomalies"] and truth["vendor"]["iban"]:
             # La facture propre est approuvée (par la machine ou un humain) : son IBAN est payé.
             paid[match_key(truth["vendor"]["name"])].add(truth["vendor"]["iban"])
+            vendor = truth["vendor"]
+            paid_by.append(
+                (match_key(vendor["name"]), match_key(vendor.get("vat_id")), vendor["iban"])
+            )
         report.add(case, checked)
         if on_case:
             on_case(case)
     return report
+
+
+def other_vendor_ibans(
+    paid_by: list[tuple[str | None, str | None, str]], inv: Invoice
+) -> frozenset[str]:
+    """IBAN payés aux autres fournisseurs du lot : ni même nom, ni même n° de TVA, comme
+    `Store.other_vendor_ibans` en production."""
+    vendor_key = match_key(inv.vendor.name)
+    vat_key = match_key(inv.vendor.vat_id)
+    return frozenset(
+        iban
+        for name, vat, iban in paid_by
+        if not (vendor_key is not None and name == vendor_key)
+        and not (vat_key is not None and vat == vat_key)
+    )
 
 
 def compare(truth: dict[str, Any], result: Result) -> tuple[Case, dict[str, bool]]:
