@@ -26,6 +26,7 @@ from invoice_ai.domain.grounding import (
     sign_issues,
     tax_total_from_breakdown,
     title_issues,
+    unit_price_from_row,
     unread_mentions,
 )
 from invoice_ai.domain.models import Invoice, Issue, RawInvoice, Status
@@ -172,6 +173,8 @@ def process_document(
         )
 
     raw, filled = fill_missing_ids(raw, document.text)
+    raw, repriced = unit_price_from_row(raw, document)
+    filled += repriced
     raw, unwritten = drop_unwritten_line_adjustments(raw, document)
     raw, tax_total = tax_total_from_breakdown(raw, document)
     filled += unwritten + tax_total

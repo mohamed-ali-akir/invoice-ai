@@ -16,7 +16,14 @@ from decimal import Decimal
 from rapidfuzz import fuzz
 
 from invoice_ai.domain.document import OcrDocument, OcrWord
-from invoice_ai.domain.models import DocumentType, Invoice, Issue, RawInvoice, RawLineItem
+from invoice_ai.domain.models import (
+    DocumentType,
+    Invoice,
+    Issue,
+    Language,
+    RawInvoice,
+    RawLineItem,
+)
 from invoice_ai.domain.normalize import (
     PRO_FORMA,
     REVERSE_CHARGE_TEXT,
@@ -259,6 +266,88 @@ def drop_unwritten_line_adjustments(
 PRINTED_AMOUNT = re.compile(
     r"(?<![\d/.,-])\d{1,3}(?:[ \u00a0\u202f.,']?\d{3})*[.,]\d{2}(?![\d/.,])"
 )
+
+
+def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvoice, list[Issue]]:
+    """Quantité et prix unitaire lus qui ne tombent pas juste (le modèle a pris la valeur d'une
+    autre ligne, l'a inventée, ou a collé la quantité au prix : « 2 879,13 » lu 1 × 2 879,13)
+    alors que la rangée de la ligne imprime le montant et un seul couple quantité q, prix v tel
+    que q × v = montant : ce couple est retenu. Seulement si la somme des lignes est recoupée par
+    le sous-total, comme pour le retrait des remises."""
+    if not raw.subtotal or not all(line.amount for line in raw.line_items):
+        return raw, []
+    language = raw.language
+    words = document.words
+    issues: list[Issue] = []
+    lines = []
+    for number, line in enumerate(raw.line_items, start=1):
+        found = _printed_quantity_and_price(line, words, language)
+        if found is None:
+            lines.append(line)
+            continue
+        quantity, price = found
+        lines.append(line.model_copy(update={"quantity": quantity, "unit_price": price}))
+        issues.append(
+            Issue(
+                code="unit_price_from_row",
+                field=f"line_items.{number - 1}.unit_price",
+                severity="info",
+                message=f"ligne {number} : {line.quantity} × {line.unit_price} ne tombe pas "
+                f"juste ; {quantity} × {price} imprimés sur la rangée = montant, retenus",
+            )
+        )
+    if not issues:
+        return raw, []
+    return raw.model_copy(update={"line_items": lines}), issues
+
+
+QUANTITY_TOKEN = re.compile(r"\d{1,4}")
+
+
+def _printed_quantity_and_price(
+    line: RawLineItem, words: list[OcrWord], language: Language | None
+) -> tuple[str, str] | None:
+    def num(text: str | None) -> Decimal | None:
+        return parse_amount(text, language).value if text else None
+
+    quantity, price, amount = num(line.quantity), num(line.unit_price), num(line.amount)
+    if amount is None or line.amount is None:
+        return None
+    if (
+        quantity is not None
+        and price is not None
+        and abs(quantity * price - abs(amount)) <= Decimal("0.01")
+    ):
+        return None
+    score, windows = locate_all(line.amount, words)
+    if score < 1.0:
+        return None
+    position = {id(w): i for i, w in enumerate(words)}
+    candidates: set[tuple[str, str]] = set()
+    for window in windows:
+        start = end = position[id(window[0])]
+        while start > 0 and words[start - 1].line == window[0].line:
+            start -= 1
+        while end + 1 < len(words) and words[end + 1].line == window[0].line:
+            end += 1
+        rest = [w.text.rstrip("€$£") for w in words[start : end + 1] if w not in window]
+        # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul,
+        # n'importe où ailleurs dans la rangée. Seul un couple unique qui tombe juste est retenu.
+        for i in range(len(rest)):
+            for size in (1, 2, 3):
+                piece = " ".join(rest[i : i + size]).strip()
+                if i + size > len(rest) or not PRINTED_AMOUNT.fullmatch(piece):
+                    continue
+                value = num(piece)
+                if value is None:
+                    continue
+                for j, token in enumerate(rest):
+                    if i <= j < i + size or not QUANTITY_TOKEN.fullmatch(token):
+                        continue
+                    q = Decimal(token)
+                    if q > 0 and abs(q * value - abs(amount)) <= Decimal("0.01"):
+                        candidates.add((token, piece))
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def tax_total_from_breakdown(
