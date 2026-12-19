@@ -10,16 +10,24 @@ champs retrouvés sur 245 (numéro, total, n° TVA, IBAN) :
 - filtre médian 3×3 : perd des IBAN (retiré) ;
 - binarisation Otsu ou adaptative : perd des totaux et des IBAN, l'adaptative fait chuter la
   confiance moyenne de 0,92 à 0,74 (retirées : Tesseract binarise mieux lui-même sur du gris).
+
+Scans à fond inégal (éclairage, taches, pli ; lot de la grille, graine 1, 68 scans à 110–160 DPI),
+champs retrouvés sur 272 : actuel 201 ; agrandissement à 2480 px seul 213 ; fond aplani seul 228 ;
+fond aplani + agrandissement 243 (gardés, seulement si le fond est inégal : sur les scans à fond
+uniforme des graines 7 et 21, ils coûtent 2 champs, la porte les laisse donc identiques).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 import numpy.typing as npt
 from PIL import Image
+
+from invoice_ai.ocr.settings import MAX_IMAGE_PIXELS
 
 Gray = npt.NDArray[np.uint8]
 
@@ -28,6 +36,44 @@ Gray = npt.NDArray[np.uint8]
 class PreprocessOptions:
     deskew: bool = True
     denoise: bool = True
+    relight: bool = True
+
+
+UNEVEN_SPREAD = 10
+"""Écart (niveaux de gris) entre la médiane et le 5e centile du fond au-delà duquel il est
+inégal : 2 à 3 sur un scan propre, 17 à 38 sous un éclairage rasant ou une tache."""
+MIN_RELIT_SIDE = 300
+"""Sous 300 px de côté, ce n'est pas une page : ni aplanie ni agrandie."""
+RELIT_WIDTH = 2480
+"""Largeur d'une page A4 à 300 DPI : un scan plus étroit au fond inégal est agrandi."""
+
+
+def background(image: Gray) -> Gray:
+    """Fond de page estimé : l'encre est effacée par dilatation, puis lissée par un flou médian."""
+    blurred = cv2.medianBlur(cv2.dilate(image, np.ones((7, 7), np.uint8)), 31)
+    return np.asarray(blurred, dtype=np.uint8)
+
+
+def uneven(image: Gray) -> bool:
+    page = background(image)
+    return float(np.median(page) - np.percentile(page, 5)) >= UNEVEN_SPREAD
+
+
+def flatten(image: Gray) -> Gray:
+    """Divise par le fond : éclairage inégal et taches larges deviennent blancs, l'encre reste."""
+    return np.asarray(cv2.divide(image, background(image), scale=255), dtype=np.uint8)
+
+
+def enlarge(image: Gray, width: int = RELIT_WIDTH) -> Gray:
+    """Agrandie à `width` de large, sans jamais dépasser `MAX_IMAGE_PIXELS` (page étroite et très
+    haute : le facteur est borné par la surface)."""
+    height, current = image.shape
+    factor = min(width / current, math.sqrt(MAX_IMAGE_PIXELS / (height * current)))
+    if factor <= 1.0:
+        return image
+    width = round(current * factor)
+    size = (width, round(height * factor))
+    return np.asarray(cv2.resize(image, size, interpolation=cv2.INTER_CUBIC), dtype=np.uint8)
 
 
 def to_gray(image: Image.Image) -> Gray:
@@ -106,5 +152,7 @@ def prepare(image: Image.Image, options: PreprocessOptions) -> Prepared:
     skew = 0.0
     if options.deskew:
         gray, skew = deskew(gray)
+    if options.relight and min(gray.shape) >= MIN_RELIT_SIDE and uneven(gray):
+        gray = enlarge(flatten(gray))
     work = denoise(gray) if options.denoise else gray
     return Prepared(display=gray, ocr=work, skew=skew)

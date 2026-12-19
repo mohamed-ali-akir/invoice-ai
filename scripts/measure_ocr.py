@@ -22,10 +22,11 @@ from invoice_ai.ocr import PreprocessOptions, load_document
 
 FIELDS = ("invoice_number", "total", "vat_id", "iban")
 VARIANTS: dict[str, PreprocessOptions] = {
-    "brut": PreprocessOptions(deskew=False, denoise=False),
-    "redressement": PreprocessOptions(denoise=False),
-    "débruitage": PreprocessOptions(deskew=False),
-    "redr.+débr.": PreprocessOptions(),
+    "brut": PreprocessOptions(deskew=False, denoise=False, relight=False),
+    "redressement": PreprocessOptions(denoise=False, relight=False),
+    "débruitage": PreprocessOptions(deskew=False, relight=False),
+    "redr.+débr.": PreprocessOptions(relight=False),
+    "redr.+débr.+fond": PreprocessOptions(),
 }
 
 

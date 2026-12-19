@@ -30,6 +30,10 @@ def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dic
     if settings.tessdata is not None:
         # Passé par l'environnement : `--tessdata-dir` casse sous Windows si le chemin a des espaces.
         os.environ["TESSDATA_PREFIX"] = str(settings.tessdata)
+    # Un fil OpenMP par Tesseract : les pages tournent déjà en parallèle, et plusieurs Tesseract qui
+    # prennent chacun tous les cœurs s'attendent en boucle (une page agrandie a dépassé 60 s en CI
+    # sur 2 vCPU, contre 2 s seule). Recommandation de Tesseract pour le traitement en parallèle.
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
     try:
         data: dict[str, list[Any]] = pytesseract.image_to_data(
             Image.fromarray(image),
