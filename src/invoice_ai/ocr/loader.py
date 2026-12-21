@@ -2,24 +2,36 @@
 
 PDF : chaque page est lue à sa façon. Page à couche texte : lecture directe ; Tesseract ne relit la
 page rendue que si elle porte un IBAN ou un n° de TVA, pour vérifier qu'il est bien dessiné
-(`ocr.crosscheck`). Page scannée ou image : rastérisation, prétraitement, puis Tesseract. Les
-limites de `ocr.limits` sont vérifiées avant tout rendu : un dépassement lève `OcrLimitError`.
+(`ocr.crosscheck`). Page scannée ou image : rastérisation, prétraitement, deux lectures de
+Tesseract réunies (`ocr.merge`), mots douteux relus (`ocr.reread`), identifiants contrôlés par leur
+clé (`ocr.checksum`). Les limites de `ocr.limits` sont vérifiées avant tout rendu : un dépassement
+lève `OcrLimitError`.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageSequence
 
-from invoice_ai.domain.document import OcrDocument, OcrPage
+from invoice_ai.domain.document import OcrDocument, OcrPage, OcrWord
+from invoice_ai.ocr.checksum import check_identifiers
 from invoice_ai.ocr.crosscheck import darken_ink, identifiers, unread
 from invoice_ai.ocr.limits import OcrLimitError, check_frame_count, check_image_size
+from invoice_ai.ocr.merge import merge
 from invoice_ai.ocr.pdf import check_limits, read_pages
-from invoice_ai.ocr.preprocess import PreprocessOptions, prepare, to_gray
+from invoice_ai.ocr.preprocess import Gray, PreprocessOptions, prepare, to_gray
+from invoice_ai.ocr.reread import confirm
 from invoice_ai.ocr.settings import TesseractSettings
-from invoice_ai.ocr.tesseract import run_tesseract, words_from_data
+from invoice_ai.ocr.tesseract import (
+    PAGE_LAYOUT,
+    SPARSE_TEXT,
+    WORD_LIST,
+    run_tesseract,
+    words_from_data,
+)
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 
@@ -124,7 +136,15 @@ def _ocr_page(
     settings: TesseractSettings | None,
 ) -> tuple[OcrPage, Image.Image]:
     prepared = prepare(image, options)
-    words = words_from_data(run_tesseract(prepared.ocr, settings))
+
+    def read(picture: Gray, config: str) -> tuple[OcrWord, ...]:
+        return words_from_data(run_tesseract(picture, settings, config))
+
+    with ThreadPoolExecutor(2) as pool:
+        layout, sparse = pool.map(lambda c: read(prepared.ocr, c), (PAGE_LAYOUT, SPARSE_TEXT))
+    images = (prepared.display, prepared.ocr)
+    words = confirm(merge(layout, sparse), images, lambda sheet: read(sheet, WORD_LIST))
+    words = check_identifiers(words)
     height, width = prepared.display.shape
     page = OcrPage(number=number, width=width, height=height, words=words)
     return page, Image.fromarray(prepared.display)

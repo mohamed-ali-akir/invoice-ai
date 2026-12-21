@@ -14,7 +14,12 @@ from invoice_ai.ocr.limits import OcrLimitError
 from invoice_ai.ocr.preprocess import Gray
 from invoice_ai.ocr.settings import TESSERACT_TIMEOUT_S, TesseractSettings, load_settings
 
-TESSERACT_CONFIG = "--oem 1 --psm 3"
+PAGE_LAYOUT = "--oem 1 --psm 3"
+"""Mise en page automatique : lignes et ordre de lecture."""
+SPARSE_TEXT = "--oem 1 --psm 11"
+"""Texte épars : le plus de texte possible, sans ordre."""
+WORD_LIST = "--oem 1 --psm 6"
+"""Un bloc de lignes : la page des mots à relire (`ocr.reread`)."""
 _PYTESSERACT_TIMEOUT = "Tesseract process timeout"
 """Message exact de la `RuntimeError` levée par pytesseract quand `timeout` est dépassé."""
 _O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O(?=[0-9])")
@@ -24,7 +29,9 @@ class TesseractUnavailableError(RuntimeError):
     pass
 
 
-def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dict[str, list[Any]]:
+def run_tesseract(
+    image: Gray, settings: TesseractSettings | None = None, config: str = PAGE_LAYOUT
+) -> dict[str, list[Any]]:
     settings = settings or load_settings()
     pytesseract.pytesseract.tesseract_cmd = settings.binary
     if settings.tessdata is not None:
@@ -38,7 +45,7 @@ def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dic
         data: dict[str, list[Any]] = pytesseract.image_to_data(
             Image.fromarray(image),
             lang=settings.lang,
-            config=TESSERACT_CONFIG,
+            config=config,
             output_type=pytesseract.Output.DICT,
             timeout=TESSERACT_TIMEOUT_S,
         )

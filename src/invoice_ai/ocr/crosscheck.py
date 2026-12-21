@@ -182,6 +182,11 @@ def _confusable(a: str, b: str) -> bool:
     return frozenset((a, b)) in OCR_CONFUSIONS
 
 
+def is_proven_vat(value: str) -> bool:
+    """N° de TVA dont la clé juste prouve la lecture : pays à clé faible exclus."""
+    return value[:2] not in _WEAK_KEY and std_vat.is_valid(value)
+
+
 def _is_identifier(value: str) -> bool:
     return std_iban.is_valid(value) or std_vat.is_valid(value)
 
