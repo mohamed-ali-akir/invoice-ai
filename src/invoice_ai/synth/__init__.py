@@ -9,6 +9,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from invoice_ai.synth.degrade import degrade
+from invoice_ai.synth.francais import french_invoice
 from invoice_ai.synth.model import ANOMALIES, SynthInvoice, build_invoice, make_vendor_pool
 from invoice_ai.synth.raw import EXPECTED_ISSUE
 from invoice_ai.synth.render import render_pdf
@@ -29,12 +30,17 @@ def generate(
     scan_ratio: float = 0.5,
     anomaly_ratio: float = 0.25,
     ref_date: date | None = None,
+    french: bool = False,
 ) -> list[GeneratedFile]:
     """Génère `count` factures dans `out_dir` : un document (PDF ou PNG) + un `.truth.json`.
 
     La sélection des anomalies tourne sur la liste complète pour que chaque type soit représenté.
+    `french` : chaque facture française propre reçoit les mentions obligatoires et, à tour de
+    rôle, un cas de `francais.CASES` (plusieurs taux, avoir, acompte, solde, remise).
     """
     rng = random.Random(seed)
+    french_rng = random.Random(f"francais-{seed}")
+    french_count = 0
     ref = ref_date or datetime.now().astimezone().date()
     out_dir.mkdir(parents=True, exist_ok=True)
     pool = make_vendor_pool(rng)
@@ -55,6 +61,9 @@ def generate(
             next_anomaly += 1
         inv = build_invoice(index, rng, pool, issued, ref, candidates)
         issued.append(inv)
+        if french and inv.country == "FR" and not inv.anomalies:
+            inv = french_invoice(inv, french_count, french_rng)
+            french_count += 1
 
         pdf_path = out_dir / f"{inv.id}.pdf"
         render_pdf(inv, pdf_path)

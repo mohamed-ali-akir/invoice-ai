@@ -32,6 +32,7 @@ def cmd_synth(args: argparse.Namespace) -> int:
         scan_ratio=args.scan_ratio,
         anomaly_ratio=args.anomaly_ratio,
         ref_date=date.fromisoformat(args.ref_date) if args.ref_date else None,
+        french=args.french,
     )
     kinds = Counter(f.document.suffix for f in files)
     anomalies = Counter(a for f in files for a in f.invoice.anomalies)
@@ -627,6 +628,12 @@ def build_parser() -> argparse.ArgumentParser:
     synth.add_argument("--scan-ratio", type=float, default=0.5)
     synth.add_argument("--anomaly-ratio", type=float, default=0.25)
     synth.add_argument("--ref-date", help="date de référence AAAA-MM-JJ (défaut : aujourd'hui)")
+    synth.add_argument(
+        "--french",
+        action="store_true",
+        help="factures françaises complètes : plusieurs taux de TVA, avoirs, acomptes et soldes, "
+        "remise globale, SIREN et SIRET, mentions légales et mentions de la réforme",
+    )
     synth.set_defaults(func=cmd_synth)
 
     check = sub.add_parser("validate", help="valider une facture synthétique (extraction oracle)")

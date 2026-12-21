@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
@@ -68,6 +68,9 @@ class Party:
     address: str
     vat_id: str | None = None
     iban: str | None = None
+    siren: str | None = None
+    siret: str | None = None
+    rcs: str | None = None
 
 
 @dataclass
@@ -76,6 +79,27 @@ class Line:
     quantity: Decimal
     unit_price: Decimal
     amount: Decimal
+    rate: Decimal | None = None
+    """Taux de la ligne, sur une facture à plusieurs taux (colonne TVA)."""
+
+
+@dataclass
+class VatLine:
+    rate: Decimal
+    base: Decimal
+    amount: Decimal
+
+
+FRENCH_FIELDS = frozenset(
+    {
+        "siren", "siret", "rcs", "document_type", "refers_to", "refers_date", "tax_breakdown",
+        "discount", "discount_reason", "prepaid", "amount_due", "late_penalty",
+        "early_payment_discount", "recovery_fee", "operation_category", "delivery_address",
+        "vat_on_debits",
+    }
+)  # fmt: skip
+"""Champs des cas français (`synth.francais`) : restés vides, ils ne sont pas écrits dans la
+vérité, qui garde les mêmes octets qu'avant leur ajout."""
 
 
 @dataclass
@@ -100,23 +124,41 @@ class SynthInvoice:
     total: Decimal
     purchase_order: str | None
     anomalies: list[str] = field(default_factory=list)
+    document_type: Literal["facture", "avoir", "acompte"] | None = None
+    refers_to: str | None = None
+    """Facture corrigée par un avoir, ou facture d'acompte déduite d'une facture de solde."""
+    refers_date: date | None = None
+    tax_breakdown: list[VatLine] = field(default_factory=list)
+    """Ventilation de TVA imprimée ; `tax_rate` garde alors le taux de la première ligne."""
+    discount: Decimal | None = None
+    """Remise globale : somme des lignes − remise = `subtotal`."""
+    discount_reason: str | None = None
+    prepaid: Decimal | None = None
+    amount_due: Decimal | None = None
+    """Net à payer : `total` − `prepaid`."""
+    late_penalty: str | None = None
+    early_payment_discount: str | None = None
+    recovery_fee: Decimal | None = None
+    operation_category: str | None = None
+    delivery_address: str | None = None
+    vat_on_debits: str | None = None
 
     def truth(self) -> dict[str, Any]:
         """Vérité terrain sérialisable en JSON (dates ISO, montants en chaînes)."""
-        raw = asdict(self)
 
         def conv(value: Any) -> Any:
             if isinstance(value, Decimal):
                 return str(value)
             if isinstance(value, date):
                 return value.isoformat()
-            if isinstance(value, dict):
-                return {k: conv(v) for k, v in value.items()}
+            if is_dataclass(value):
+                items = {f.name: getattr(value, f.name) for f in fields(value)}
+                return {k: conv(v) for k, v in items.items() if not _unused(value, k, v)}
             if isinstance(value, list):
                 return [conv(v) for v in value]
             return value
 
-        converted: dict[str, Any] = conv(raw)
+        converted: dict[str, Any] = conv(self)
         return converted
 
     @classmethod
@@ -125,6 +167,9 @@ class SynthInvoice:
 
         def day(value: str | None) -> date | None:
             return date.fromisoformat(value) if value else None
+
+        def number(value: str | None) -> Decimal | None:
+            return Decimal(value) if value else None
 
         issued = day(data["invoice_date"])
         assert issued is not None
@@ -146,6 +191,7 @@ class SynthInvoice:
                     quantity=Decimal(line["quantity"]),
                     unit_price=Decimal(line["unit_price"]),
                     amount=Decimal(line["amount"]),
+                    rate=number(line.get("rate")),
                 )
                 for line in data["lines"]
             ],
@@ -155,7 +201,29 @@ class SynthInvoice:
             total=Decimal(data["total"]),
             purchase_order=data["purchase_order"],
             anomalies=list(data["anomalies"]),
+            document_type=data.get("document_type"),
+            refers_to=data.get("refers_to"),
+            refers_date=day(data.get("refers_date")),
+            tax_breakdown=[
+                VatLine(Decimal(x["rate"]), Decimal(x["base"]), Decimal(x["amount"]))
+                for x in data.get("tax_breakdown", [])
+            ],
+            discount=number(data.get("discount")),
+            discount_reason=data.get("discount_reason"),
+            prepaid=number(data.get("prepaid")),
+            amount_due=number(data.get("amount_due")),
+            late_penalty=data.get("late_penalty"),
+            early_payment_discount=data.get("early_payment_discount"),
+            recovery_fee=number(data.get("recovery_fee")),
+            operation_category=data.get("operation_category"),
+            delivery_address=data.get("delivery_address"),
+            vat_on_debits=data.get("vat_on_debits"),
         )
+
+
+def _unused(owner: Any, name: str, value: Any) -> bool:
+    optional = name in FRENCH_FIELDS or (isinstance(owner, Line) and name == "rate")
+    return optional and value in (None, [])
 
 
 def money(value: Decimal) -> Decimal:
