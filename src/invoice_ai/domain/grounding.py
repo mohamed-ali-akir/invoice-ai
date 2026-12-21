@@ -323,7 +323,8 @@ def _description_words(text: str | None) -> set[str]:
 
 def _owned_rows(items: list[RawLineItem], rows: list[list[OcrWord]]) -> list[int | None]:
     """Pour chaque ligne, l'unique rangée qui porte son montant et la décrit strictement mieux
-    que toute autre ligne (au moins la moitié de ses mots) ; None sinon."""
+    que toute ligne d'une autre désignation (au moins la moitié de ses mots) ; None sinon. Entre
+    lignes de même désignation (« Écran 27 pouces » deux fois), c'est le montant qui départage."""
     wanted = [_description_words(item.description) for item in items]
     owned: list[int | None] = []
     for k, item in enumerate(items):
@@ -333,7 +334,7 @@ def _owned_rows(items: list[RawLineItem], rows: list[list[OcrWord]]) -> list[int
             score = len(wanted[k] & present)
             if not wanted[k] or 2 * score < len(wanted[k]):
                 continue
-            if any(len(wanted[j] & present) >= score for j in range(len(items)) if j != k):
+            if any(len(w & present) >= score for w in wanted if w != wanted[k]):
                 continue
             if item.amount and locate_all(item.amount, row)[0] >= 1.0:
                 hits.append(r)
