@@ -62,7 +62,7 @@ def generate(
         inv = build_invoice(index, rng, pool, issued, ref, candidates)
         issued.append(inv)
         if french and inv.country == "FR" and not inv.anomalies:
-            inv = french_invoice(inv, french_count, french_rng)
+            inv = french_invoice(inv, french_count, french_rng, issued)
             french_count += 1
 
         pdf_path = out_dir / f"{inv.id}.pdf"

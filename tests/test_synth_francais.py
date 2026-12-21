@@ -2,6 +2,7 @@
 la page imprimée et la lecture se contrôlent l'une par l'autre."""
 
 import json
+from collections import defaultdict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -55,6 +56,13 @@ def cents(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"), ROUND_HALF_UP)
 
 
+def page_text(document: Path) -> str:
+    pdf = pdfium.PdfDocument(document)
+    text = " ".join(pdf[0].get_textpage().get_text_range().split())
+    pdf.close()
+    return text
+
+
 @pytest.mark.grille("A2", "synth_nouveaux_cas")
 def test_command_writes_every_french_case_in_both_layouts(
     folder: Path, french: list[Truth]
@@ -103,12 +111,45 @@ def test_truth_follows_french_invoicing_rules(french: list[Truth]) -> None:
 
 
 @pytest.mark.grille("A2", "synth_nouveaux_cas")
-def test_credit_notes_deposits_and_balances_are_linked(french: list[Truth]) -> None:
+def test_several_rates_and_discounts_are_real(french: list[Truth]) -> None:
+    """Relecture neuve : un seul « taux multiple » ou une remise de 0 % restaient cohérents."""
+    for t in french:
+        if case_of(t) == "multi_taux":
+            bases: dict[str, Decimal] = defaultdict(Decimal)
+            for line in t["lines"]:
+                bases[line["rate"]] += Decimal(line["amount"])
+            assert len(bases) >= 2, t
+            assert dict(bases) == {v["rate"]: Decimal(v["base"]) for v in t["tax_breakdown"]}, t
+            assert t["tax_rate"] == t["lines"][0]["rate"], t
+        if case_of(t) == "remise":
+            assert Decimal(t["discount"]) > 0, t
+
+
+@pytest.mark.grille("A2", "synth_nouveaux_cas")
+def test_rates_discounts_and_origins_are_printed(folder: Path, french: list[Truth]) -> None:
+    for t in french:
+        text = page_text(folder / t["file"])
+        for vat in t.get("tax_breakdown", []):
+            assert f"TVA {vat['rate'].replace('.', ',')} % sur" in text, t
+        for line in t["lines"]:
+            if "rate" in line:
+                cells = text.split(line["description"], 1)[1][:60]
+                assert f" {line['rate'].replace('.', ',')} % " in cells, t
+        assert t.get("discount_reason", "") in text and t.get("refers_to", "") in text, t
+        if "refers_date" in t:
+            origin = date.fromisoformat(t["refers_date"])
+            assert f"{origin:%d/%m/%Y}" in text or origin.isoformat() in text, t
+
+
+@pytest.mark.grille("A2", "synth_nouveaux_cas")
+def test_credit_notes_deposits_and_balances_are_linked(folder: Path, french: list[Truth]) -> None:
+    numbers = {read(p)["invoice_number"] for p in folder.glob("*.truth.json")}
     for t in french:
         case = case_of(t)
         if case in ("avoir", "solde"):
             prefix = t["invoice_number"][:-5]
             assert t["refers_to"].startswith(prefix) and t["refers_to"] < t["invoice_number"], t
+            assert t["refers_to"] not in numbers, t  # sinon, une autre date ou un autre type
         else:
             assert "refers_to" not in t, t
         if case == "avoir":
@@ -126,8 +167,8 @@ def test_credit_notes_deposits_and_balances_are_linked(french: list[Truth]) -> N
 def test_perfect_reading_of_the_page_is_approved(folder: Path, french: list[Truth]) -> None:
     """Chaque valeur lue figure sur la page, et aucune mention imprimée ne déclenche un filet : une
     lecture parfaite est approuvée, sauf l'avoir, toujours relu par un humain."""
-    one_each = {(case_of(t), t["template"]): t for t in french}
-    for (case, _), t in one_each.items():
+    one_each = {(case_of(t), t["template"], t["total"][0] == "-"): t for t in french}
+    for (case, _, _), t in one_each.items():
         document = folder / t["file"]
         result = process_document(
             document,
@@ -138,9 +179,7 @@ def test_perfect_reading_of_the_page_is_approved(folder: Path, french: list[Trut
         reasons = {i.code for i in result.issues if i.severity != "info"}
         assert reasons == ({"credit_note"} if case == "avoir" else set()), (t, result.issues)
 
-        page = pdfium.PdfDocument(document)
-        text = " ".join(page[0].get_textpage().get_text_range().split())
-        page.close()
+        text = page_text(document)
         mentions = [t["vendor"]["rcs"], t["late_penalty"], t["early_payment_discount"]]
         mentions += [t["operation_category"], t.get("delivery_address"), t.get("vat_on_debits")]
         for mention in filter(None, mentions):

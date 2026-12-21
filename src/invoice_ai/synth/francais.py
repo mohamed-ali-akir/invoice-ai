@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import random
 import re
+from collections.abc import Iterable
 from datetime import timedelta
 from decimal import Decimal
 
@@ -51,8 +52,11 @@ def with_company_ids(vendor: Party) -> Party:
     )
 
 
-def french_invoice(source: SynthInvoice, n: int, rng: random.Random) -> SynthInvoice:
-    """Copie de `source` (facture française propre) avec toutes les mentions et le n-ième cas."""
+def french_invoice(
+    source: SynthInvoice, n: int, rng: random.Random, issued: Iterable[SynthInvoice] = ()
+) -> SynthInvoice:
+    """Copie de `source` (facture française propre) avec toutes les mentions et le n-ième cas.
+    `issued` : les factures déjà écrites du lot, pour ne pas en désigner une au hasard."""
     inv = copy.deepcopy(source)
     inv.document_type = "facture"
     inv.vendor = with_company_ids(inv.vendor)
@@ -67,21 +71,27 @@ def french_invoice(source: SynthInvoice, n: int, rng: random.Random) -> SynthInv
         inv.delivery_address = fake.address().replace("\n", ", ")
     if inv.operation_category != GOODS and n % 2 == 0:
         inv.vat_on_debits = VAT_ON_DEBITS
+    case = CASES[n % len(CASES)]
+    if case in ("avoir", "solde"):
+        inv.refers_to = _earlier_number(inv, rng, issued)
     {
         "multi_taux": _several_rates,
         "avoir": _credit_note,
         "acompte": _deposit,
         "solde": _balance,
         "remise": _global_discount,
-    }[CASES[n % len(CASES)]](inv, rng)
+    }[case](inv, rng)
     return inv
 
 
-def _earlier_number(inv: SynthInvoice, rng: random.Random) -> str:
-    """Numéro d'une facture plus ancienne du même fournisseur (même préfixe)."""
+def _earlier_number(inv: SynthInvoice, rng: random.Random, issued: Iterable[SynthInvoice]) -> str:
+    """Numéro plus ancien que tous ceux du même fournisseur dans le lot : les suivants montent,
+    donc aucune facture du lot ne porte ce numéro avec une autre date ou un autre type."""
     assert inv.invoice_number is not None
-    prefix, count = inv.invoice_number[:-5], int(inv.invoice_number[-5:])
-    return f"{prefix}{count - rng.randint(1, 60):05d}"
+    prefix = inv.invoice_number[:-5]
+    known = [o.invoice_number for o in (inv, *issued) if o.invoice_number]
+    first = min(int(number[-5:]) for number in known if number[:-5] == prefix)
+    return f"{prefix}{first - rng.randint(1, 60):05d}"
 
 
 def _set_totals(inv: SynthInvoice, subtotal: Decimal) -> None:
@@ -115,7 +125,6 @@ def _several_rates(inv: SynthInvoice, rng: random.Random) -> None:
 def _credit_note(inv: SynthInvoice, rng: random.Random) -> None:
     """Avoir sur une facture antérieure ; une fois sur deux, montants imprimés en négatif."""
     inv.document_type = "avoir"
-    inv.refers_to = _earlier_number(inv, rng)
     inv.refers_date = inv.invoice_date - timedelta(days=rng.randint(5, 40))
     inv.due_date = None
     inv.lines = inv.lines[:1]
@@ -139,7 +148,6 @@ def _deposit(inv: SynthInvoice, rng: random.Random) -> None:
 
 def _balance(inv: SynthInvoice, rng: random.Random) -> None:
     """Facture de solde : l'acompte déjà facturé se déduit du TTC."""
-    inv.refers_to = _earlier_number(inv, rng)
     inv.prepaid = money(inv.total * rng.choice([20, 30, 40]) / 100)
     inv.amount_due = inv.total - inv.prepaid
 
