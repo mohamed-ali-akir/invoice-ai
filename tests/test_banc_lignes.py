@@ -8,6 +8,7 @@ répétés : jamais de facture qui passe avec une ligne fausse.
 from __future__ import annotations
 
 import collections
+import itertools
 from collections.abc import Callable, Iterator
 from datetime import date
 from decimal import Decimal
@@ -76,12 +77,12 @@ def swapped_amounts(raw: RawInvoice) -> Iterator[RawInvoice]:
                 yield edit(raw, {j: {"amount": amounts[k]}, k: {"amount": amounts[j]}})
 
 
-def repeated_amount(raw: RawInvoice) -> Iterator[RawInvoice]:
-    amounts = [x.amount for x in raw.line_items]
-    for j in range(len(amounts)):
-        for k in range(len(amounts)):
-            if amounts[j] != amounts[k]:
-                yield edit(raw, {k: {"amount": amounts[j]}})
+def repeated_description(raw: RawInvoice) -> Iterator[RawInvoice]:
+    """Une ligne au nom d'une autre, et une quantité collée quelque part."""
+    names = [x.description for x in raw.line_items]
+    for k, name in enumerate(names):
+        for other in sorted({n or "" for n in names} - {name or ""}):
+            yield from glued(edit(raw, {k: {"description": other}}))
 
 
 def outcomes(
@@ -117,9 +118,18 @@ def test_misread_quantity_or_price_is_taken_back_from_the_row(
     assert set(seen) == {"juste"} and seen["juste"] >= 20, seen
 
 
-@pytest.mark.parametrize("error", [swapped_amounts, repeated_amount])
-def test_misplaced_amounts_never_pass(
-    cases: list[Case], error: Callable[[RawInvoice], Iterator[RawInvoice]]
-) -> None:
-    seen = outcomes(cases, error)
+def test_swapped_amounts_never_pass(cases: list[Case]) -> None:
+    seen = outcomes(cases, swapped_amounts)
     assert set(seen) == {"revision"} and seen["revision"] >= 20, seen
+
+
+def test_a_line_under_another_name_never_gets_the_numbers_of_its_row(cases: list[Case]) -> None:
+    tried = 0
+    for _, raw, document in cases:
+        names = [x.description for x in raw.line_items]
+        for bad in itertools.islice(repeated_description(raw), 0, None, 3):
+            tried += 1
+            fixed, _ = unit_price_from_row(bad, document)
+            for name, before, after in zip(names, bad.line_items, fixed.line_items, strict=True):
+                assert after == before or after.description == name, (name, before, after)
+    assert tried >= 150, tried

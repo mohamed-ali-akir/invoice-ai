@@ -28,7 +28,7 @@ from invoice_ai.domain.circuit import (
     sirens,
 )
 from invoice_ai.domain.circuit import compact as compact_id
-from invoice_ai.domain.models import Invoice, Issue, Party, Severity
+from invoice_ai.domain.models import Invoice, Issue, LineItem, Party, Severity
 from invoice_ai.domain.normalize import ISO_CURRENCIES
 
 TOLERANCE = Decimal("0.02")
@@ -226,33 +226,46 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
-def _line_incl_vat(inv: Invoice, expected: Decimal, amount: Decimal) -> bool:
+def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Decimal) -> bool:
     """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne
-    est quantité × PU × (1 + taux légal), et la somme des lignes vaut le TTC."""
+    est quantité × PU × (1 + taux légal), arrondi au total ou d'abord au prix unitaire
+    (5 × 152,08, soit 138,25 + 10 %), et la somme des lignes vaut le TTC."""
     amounts = [line.amount for line in inv.line_items]
     if inv.total is None or any(a is None for a in amounts):
         return False
     if not close(sum((a for a in amounts if a is not None), Decimal(0)), inv.total):
         return False
-    return any(close(expected * (1 + rate / 100), amount) for rate in FRENCH_VAT_RATES if rate)
+    quantity, price = line.quantity or Decimal(0), line.unit_price or Decimal(0)
+    factors = [1 + rate / 100 for rate in FRENCH_VAT_RATES if rate]
+    units = [abs(quantity * (price * factor).quantize(Decimal("0.01"))) for factor in factors]
+    return any(close(expected * factor, amount) for factor in factors) or any(
+        close(total, abs(amount)) for total in units
+    )
+
+
+def line_gap(inv: Invoice, line: LineItem) -> Decimal | None:
+    """Quantité × prix − remise + frais, quand ce calcul contredit le montant lu ; None si la
+    ligne tombe juste (en HT ou en TTC) ou s'il lui manque une valeur."""
+    if line.quantity is None or line.unit_price is None or line.amount is None:
+        return None
+    expected = (
+        line.quantity * line.unit_price
+        - (line.discount or Decimal(0))
+        + (line.charge or Decimal(0))
+    )
+    if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
+        # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
+        expected = -expected
+    if close(expected, line.amount) or _line_incl_vat(inv, line, expected, line.amount):
+        return None
+    return expected
 
 
 def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     issues = []
     for i, line in enumerate(inv.line_items):
-        if line.quantity is None or line.unit_price is None or line.amount is None:
-            continue
-        expected = (
-            line.quantity * line.unit_price
-            - (line.discount or Decimal(0))
-            + (line.charge or Decimal(0))
-        )
-        if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
-            # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
-            expected = -expected
-        if not close(expected, line.amount) and _line_incl_vat(inv, expected, line.amount):
-            continue
-        if not close(expected, line.amount):
+        expected = line_gap(inv, line)
+        if expected is not None:
             minus = f" − remise {line.discount}" if line.discount is not None else ""
             minus += f" + frais {line.charge}" if line.charge is not None else ""
             issues.append(
