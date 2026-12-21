@@ -7,7 +7,8 @@ Mesures partielles, pour travailler (code de sortie 3, jamais une note) : `--lim
 
 Pour chaque module de `MODULES`, crée des mutants par ces opérateurs, un à la fois :
 - comparaison inversée (`<` / `>=`, `<=` / `>`, `==` / `!=`, `in` / `not in`, `is` / `is not`) ;
-- constante changée (entier `n` → `n + 1`, `True` / `False`, chaîne non vide → chaîne vide) ;
+- constante changée (entier `n` → `n + 1`, flottant `x` → `x + 0.1`, `True` / `False`, chaîne non
+  vide → chaîne vide, ou nombre plus un si elle se lit comme un nombre) ;
 - booléen inversé (`and` / `or`, `not x` → `x`) ;
 - appel retiré (une instruction qui n'est qu'un appel devient `pass`).
 
@@ -16,17 +17,25 @@ instruction. Un premier témoin lance toute la suite sur le code intact et relè
 par chaque ligne (contextes de coverage) : les autres ne peuvent pas voir la mutation, et les lancer
 quand même coûtait des heures. Une instruction exécutée à l'import (constante, expression régulière,
 valeur par défaut) est jugée par tous les tests qui exécutent son module ou un module qui l'importe.
-L'écart ne joue que dans un sens : un test qui n'observe le mutant que par un sous-processus est
-perdu, ce qui laisse un survivant de trop, jamais un tué de trop.
+Un test qui n'observe le mutant que par un sous-processus est perdu : un survivant de trop, jamais un
+tué de trop.
 
-Un mutant est tué si un test échoue (code 1) ou si ses tests dépassent 10 fois leur durée du témoin ;
-une erreur de collecte ou d'environnement (codes 2 à 5) n'est pas comptée comme tuée, elle est
-publiée à part. Un second témoin lance les tests retenus sur toutes les copies à la fois, sous la
-charge réelle, et donne les durées ; chaque test qui a tué est rejoué seul sur le code intact : s'il
-y échoue, il ne prouve rien et ses mutants comptent comme survivants. Renvoie 0 si chaque module a
-au moins un mutant et au moins `THRESHOLD` de tués, et si les erreurs restent sous 10 % des mutants.
-La dernière ligne de `--json` est lue par `scripts/grille.py`. Ce fichier sert aussi de greffon
-pytest (`-p mutate`).
+Un second témoin lance les tests retenus sur toutes les copies à la fois, sous la charge réelle, et
+donne les durées. Un mutant est tué si un test échoue, ou si ses tests dépassent 10 fois leur durée
+(60 s au moins), et si ce verdict se reproduit sur le mutant mais pas sur le code intact :
+- échec : le test en cause, relancé seul, passe sur le code intact et échoue encore sur le mutant.
+  S'il passe seul sur le mutant, l'ordre ou le moment y est pour quelque chose : la même liste, dans
+  le même ordre, doit passer sur le code intact puis échouer au même test sur le mutant ;
+- délai : la même liste, relancée après tous les autres mutants, passe sur le code intact puis
+  dépasse encore le même délai sur le mutant.
+Une erreur (collecte, environnement, enfant tué en route) se rejuge une fois ; si elle persiste, le
+mutant n'est ni tué ni survivant, il est publié à part.
+
+Renvoie 0 si chaque module a au moins un mutant, au moins `THRESHOLD` de tués et au plus 10 %
+d'erreurs, 1 sinon ; 2, sans note, si un témoin est rouge ou si le dépôt change pendant la mesure
+(les tests y sont lus en direct). La dernière ligne de `--json` est lue par `scripts/grille.py` ;
+elle nomme les survivants, les mutants en erreur et ceux tués par délai, avec le délai accordé. Ce
+fichier sert aussi de greffon pytest (`-p mutate`).
 """
 
 from __future__ import annotations
@@ -65,7 +74,7 @@ MODULES = (
 TEST_ARGS = ("-x", "-q", "-p", "no:cacheprovider", "-p", "mutate", "-m", "not llm")
 THRESHOLD = 0.85
 TIMEOUT_FACTOR = 10
-"""Un mutant compte tué par délai au-delà de 10 fois la durée de ses tests sous charge."""
+"""Délai d'un passage : 10 fois la durée de ses tests sous charge, `MIN_TIMEOUT_S` au moins."""
 MIN_TIMEOUT_S = 60.0
 PARTIAL = 3
 """Code de sortie d'une mesure partielle : `grille.py` n'accepte que 0."""
@@ -333,7 +342,7 @@ def in_order(tests: Iterable[str], durations: dict[str, float]) -> list[str]:
 @dataclass(frozen=True)
 class Run:
     outcome: str
-    """'passe' | 'echec' | 'delai' | 'erreur' ; seuls 'echec' et 'delai' tuent un mutant."""
+    """'passe' | 'echec' | 'delai' | 'erreur' ; seuls 'echec' et 'delai', reproduits, tuent."""
     seconds: float = 0.0
     durations: dict[str, float] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
@@ -354,9 +363,14 @@ def run_tests(
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        # Dossier temporaire neuf à chaque passage : dans un `--basetemp` réutilisé, un fichier
+        # encore ouvert (Windows) fait échouer le passage suivant, et son rejeu avec lui.
+        "PYTEST_DEBUG_TEMPROOT": str(work),
         "MUTATE_OUT": str(out),
     }
-    command = [sys.executable, "-m", "pytest", *TEST_ARGS, f"--basetemp={work / 'tmp'}"]
+    if (tessdata := ROOT / ".tessdata").is_dir():  # absent des copies, où l'OCR le cherche
+        env.setdefault("INVOICE_AI_TESSDATA", str(tessdata))
+    command = [sys.executable, "-m", "pytest", *TEST_ARGS]
     if trace is not None:
         env["COVERAGE_FILE"] = str(trace)
         command += ["--cov=invoice_ai", "--cov-context=test", "--cov-report="]
@@ -368,11 +382,16 @@ def run_tests(
         )  # fmt: skip
     except subprocess.TimeoutExpired:
         return Run("delai", time.perf_counter() - start)
+    try:
+        seen = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}  # absent ou tronqué : l'enfant n'est pas allé au bout
+    failed = seen.get("failed", [])
     # pytest : 0 tout passe, 1 un test échoue ; 2 à 5 = collecte, erreur interne, usage, rien lancé.
-    outcome = {0: "passe", 1: "echec"}.get(proc.returncode, "erreur")
-    seen = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+    # Code 1 sans test en échec relevé : enfant tué ou relevé perdu, pas un test qui détecte.
+    outcome = {0: "passe", 1: "echec" if failed else "erreur"}.get(proc.returncode, "erreur")
     return Run(
-        outcome, time.perf_counter() - start, seen.get("durations", {}), seen.get("failed", []),
+        outcome, time.perf_counter() - start, seen.get("durations", {}), failed,
         (proc.stdout + proc.stderr)[-3000:],
     )  # fmt: skip
 
@@ -395,7 +414,10 @@ def restrict(everything: list[Mutant], args: argparse.Namespace) -> list[Mutant]
         changed = {p: changed_lines(args.modifies, p) for p in {m.path for m in chosen}}
         chosen = [m for m in chosen if m.lines & changed[m.path]]
     if args.survivants:
-        keys = set(re.findall(r"#([0-9a-f]{10})\b", args.survivants.read_text(encoding="utf-8")))
+        # La ligne JSON nomme aussi des mutants tués par délai ou en erreur : ils ne sont pas repris.
+        lines = args.survivants.read_text(encoding="utf-8").splitlines()
+        named = [" ".join(json.loads(x)["survivants"]) if x.startswith("{") else x for x in lines]
+        keys = set(re.findall(r"#([0-9a-f]{10})\b", "\n".join(named)))
         chosen = [m for m in chosen if m.key in keys]
     if args.tranche:
         part, count = map(int, args.tranche.split("/"))
@@ -403,8 +425,28 @@ def restrict(everything: list[Mutant], args: argparse.Namespace) -> list[Mutant]
     return chosen[: args.limit]
 
 
-def measure(chosen: list[Mutant], workers: int, base: Path) -> list[tuple[Mutant, str]] | None:
-    """Verdict de chaque mutant, ou None si la suite n'est pas verte et stable sans mutation."""
+def repo_state() -> dict[str, object]:
+    """Commit, fichiers modifiés et texte des tests : lus en direct, rien ne doit bouger en route."""
+
+    def git(*command: str) -> str:
+        return subprocess.run(
+            ["git", *command], cwd=ROOT, capture_output=True, check=False, text=True, encoding="utf-8"
+        ).stdout  # fmt: skip
+
+    return {
+        "commit": git("rev-parse", "HEAD"),
+        **dict.fromkeys(git("status", "--porcelain").splitlines()),
+        **{p.relative_to(ROOT).as_posix(): p.read_bytes() for p in (ROOT / "tests").rglob("*.py")},
+    }
+
+
+def measure(
+    chosen: list[Mutant], workers: int, base: Path, limits: dict[Mutant, float]
+) -> list[tuple[Mutant, str]] | None:
+    """Verdict de chaque mutant, ou None si la suite n'est pas verte et stable sans mutation.
+
+    `limits` reçoit le délai accordé aux tests de chaque mutant, en secondes.
+    """
     copies: Queue[Path] = Queue()
     sources = [base / f"w{i}" / "src" for i in range(workers)]
     for source in sources:
@@ -440,41 +482,70 @@ def measure(chosen: list[Mutant], workers: int, base: Path) -> list[tuple[Mutant
                 MIN_TIMEOUT_S, TIMEOUT_FACTOR * (startup + sum(slowest[t] for t in selected))
             )
 
+        limits.update((m, limit(tests[m])) for m in chosen)
+
+        def play(selected: Sequence[str], mutant: Mutant | None = None) -> Run:
+            """Lance `selected` dans une copie libre, sur `mutant` ou sur le code intact."""
+            source = copies.get()
+            try:
+                if mutant is None:
+                    return run_tests(source, selected, limit(selected))
+                target = source / mutant.path.relative_to(ROOT / "src")
+                original = target.read_text(encoding="utf-8")
+                try:
+                    target.write_text(mutant.source, encoding="utf-8")
+                    return run_tests(source, selected, limit(selected))
+                finally:
+                    target.write_text(original, encoding="utf-8")
+            finally:
+                copies.put(source)
+
+        def survivor(mutant: Mutant, why: str = "") -> Run:
+            print(f"survivant : {mutant}{why}", flush=True)
+            return Run("passe")
+
         def judge(mutant: Mutant) -> Run:
             if not tests[mutant]:
                 return Run("passe")  # instruction qu'aucun test n'exécute : rien ne peut la tuer
-            source = copies.get()
-            target = source / mutant.path.relative_to(ROOT / "src")
-            original = target.read_text(encoding="utf-8")
-            target.write_text(mutant.source, encoding="utf-8")
-            try:
-                run = run_tests(source, tests[mutant], limit(tests[mutant]))
-            finally:
-                target.write_text(original, encoding="utf-8")
-                copies.put(source)
-            if run.outcome == "passe":
-                print(f"survivant : {mutant}", flush=True)
-            return run
+            run = play(tests[mutant], mutant)
+            return survivor(mutant) if run.outcome == "passe" else run
 
+        def rejudge(mutant: Mutant, first: Run) -> Run:
+            """Second et dernier essai d'un délai ou d'une erreur."""
+            if first.outcome not in ("delai", "erreur"):
+                return first
+            if first.outcome == "delai" and play(tests[mutant]).outcome != "passe":
+                return survivor(mutant, " (délai non retenu : le code intact échoue aussi)")
+            again = judge(mutant)
+            # Un délai qui suit une erreur n'a été vu qu'une fois : l'erreur reste.
+            return first if again.outcome == "delai" else again
+
+        def confirm(mutant: Mutant, run: Run) -> Run:
+            """Un échec ne tue que s'il se reproduit sur le mutant, et jamais sans la mutation."""
+            if run.outcome != "echec":
+                return run
+            killer = run.failed[0]
+            if killer not in doubtful:
+                if play([killer], mutant).outcome == "echec":
+                    return run
+                # Il passe seul : l'échec tient à l'ordre ou au moment. Même liste, même ordre.
+                if play(tests[mutant]).outcome == "passe":
+                    again = play(tests[mutant], mutant)
+                    if again.outcome == "echec" and again.failed[0] == killer:
+                        return run
+            return survivor(mutant, f" (échec non retenu : {killer})")
+
+        # Chaque contrôle sur le code intact se place entre deux essais du mutant : une panne ou une
+        # surcharge qui couvre les deux essais le couvre aussi, et le verdict n'est pas retenu.
         runs = list(pool.map(judge, chosen))
-
-        def alone(test: str) -> str:
-            source = copies.get()
-            try:
-                return run_tests(source, [test], limit([test])).outcome
-            finally:
-                copies.put(source)
-
-        killers = sorted({r.failed[0] for r in runs if r.failed})
-        doubtful = {
-            t for t, o in zip(killers, pool.map(alone, killers), strict=True) if o != "passe"
-        }
-    for test in sorted(doubtful):
-        print(f"échoue seul sans mutation, ne tue rien : {test}", flush=True)
-    return [
-        (m, "passe" if doubtful.intersection(r.failed) else r.outcome)
-        for m, r in zip(chosen, runs, strict=True)
-    ]
+        runs = list(pool.map(rejudge, chosen, runs))
+        killers = sorted({r.failed[0] for r in runs if r.outcome == "echec"})
+        alone = pool.map(lambda test: play([test]).outcome, killers)
+        doubtful = {t for t, outcome in zip(killers, alone, strict=True) if outcome != "passe"}
+        for test in sorted(doubtful):
+            print(f"échoue seul sans mutation, ne tue rien : {test}", flush=True)
+        runs = list(pool.map(confirm, chosen, runs))
+    return [(m, r.outcome) for m, r in zip(chosen, runs, strict=True)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -486,15 +557,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--modifies", metavar="REF")
     parser.add_argument("--survivants", type=Path, metavar="FICHIER")
     args = parser.parse_args(argv)
-    partial = any((args.limit, args.tranche, args.modifies, args.survivants))
+    options = (args.limit, args.tranche, args.modifies, args.survivants)
+    partial = any(option is not None for option in options)  # `--limit 0` compris
+    before = repo_state()
     files = module_files()
     chosen = restrict([m for f in files for m in mutants(f)], args)
+    limits: dict[Mutant, float] = {}
     base = Path(tempfile.mkdtemp(prefix="mutate-"))
     try:
-        results = measure(chosen, args.workers, base)
+        results = measure(chosen, args.workers, base, limits)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     if results is None:
+        return 2
+    changed = {name for name, _ in repo_state().items() ^ before.items()}
+    if changed:
+        names = ", ".join(sorted(changed))
+        print(f"dépôt modifié pendant la mesure, pas de note : {names}", file=sys.stderr)
         return 2
 
     per_module: dict[str, dict[str, int]] = {
@@ -513,15 +592,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     total = sum(s["total"] for s in per_module.values())
     errors = sum(s["erreur"] for s in per_module.values())
     rate = killed / total if total else 0.0
+    # Les erreurs sortent du dénominateur : plafonnées dans chaque module, sans quoi un petit module
+    # serait noté sur une poignée de mutants.
     weak = [
-        m for m, s in per_module.items() if not s["total"] or s["killed"] < THRESHOLD * s["total"]
+        m
+        for m, s in per_module.items()
+        if not s["total"]
+        or s["killed"] < THRESHOLD * s["total"]
+        or s["erreur"] * 10 > s["total"] + s["erreur"]
     ]
     for module, s in per_module.items():
         print(
             f"{module} : {s['killed']} / {s['total']} tués, {s['delai']} par délai, {s['erreur']} en erreur"
         )
     print(f"mutants tués : {killed} / {total} ({rate:.0%}), seuil {THRESHOLD:.0%} par module")
-    ok = bool(total) and not weak and errors * 10 <= len(results)
+    ok = bool(total) and not weak
     if args.json:
         print(
             json.dumps(
@@ -533,6 +618,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "erreurs": errors,
                     "modules_faibles": weak,
                     "partiel": partial,
+                    "delai_max_s": round(max(limits.values(), default=0.0), 1),
+                    "tues_par_delai": {
+                        str(m): round(limits[m], 1) for m, outcome in results if outcome == "delai"
+                    },
+                    "en_erreur": [str(m) for m, outcome in results if outcome == "erreur"],
                     "survivants": [str(m) for m, outcome in results if outcome == "passe"],
                 }
             )
