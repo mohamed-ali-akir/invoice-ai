@@ -88,10 +88,9 @@ def _earlier_number(inv: SynthInvoice, rng: random.Random, issued: Iterable[Synt
     """Numéro plus ancien que tous ceux du même fournisseur dans le lot : les suivants montent,
     donc aucune facture du lot ne porte ce numéro avec une autre date ou un autre type."""
     assert inv.invoice_number is not None
-    prefix = inv.invoice_number[:-5]
-    known = [o.invoice_number for o in (inv, *issued) if o.invoice_number]
-    first = min(int(number[-5:]) for number in known if number[:-5] == prefix)
-    return f"{prefix}{first - rng.randint(1, 60):05d}"
+    same_vendor = [o for o in issued if o.vendor.name == inv.vendor.name]
+    first = min(int(o.invoice_number[-5:]) for o in (inv, *same_vendor) if o.invoice_number)
+    return f"{inv.invoice_number[:-5]}{first - rng.randint(1, 60):05d}"
 
 
 def _set_totals(inv: SynthInvoice, subtotal: Decimal) -> None:

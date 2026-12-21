@@ -132,10 +132,12 @@ def test_rates_discounts_and_origins_are_printed(folder: Path, french: list[Trut
         for vat in t.get("tax_breakdown", []):
             assert f"TVA {vat['rate'].replace('.', ',')} % sur" in text, t
         for line in t["lines"]:
-            if "rate" in line:
-                cells = text.split(line["description"], 1)[1][:60]
-                assert f" {line['rate'].replace('.', ',')} % " in cells, t
-        assert t.get("discount_reason", "") in text and t.get("refers_to", "") in text, t
+            if "rate" in line:  # une désignation peut revenir sur deux lignes de taux différents
+                rows = [cells[:60] for cells in text.split(line["description"])[1:]]
+                assert any(f" {line['rate'].replace('.', ',')} % " in cells for cells in rows), t
+        if "discount" in t:
+            assert t["discount_reason"] and t["discount_reason"] in text, t
+        assert t.get("refers_to", "") in text, t
         if "refers_date" in t:
             origin = date.fromisoformat(t["refers_date"])
             assert f"{origin:%d/%m/%Y}" in text or origin.isoformat() in text, t
@@ -143,13 +145,15 @@ def test_rates_discounts_and_origins_are_printed(folder: Path, french: list[Trut
 
 @pytest.mark.grille("A2", "synth_nouveaux_cas")
 def test_credit_notes_deposits_and_balances_are_linked(folder: Path, french: list[Truth]) -> None:
-    numbers = {read(p)["invoice_number"] for p in folder.glob("*.truth.json")}
+    everything = [read(p) for p in folder.glob("*.truth.json")]
+    numbers = {(t["vendor"]["name"], t["invoice_number"]) for t in everything}
     for t in french:
         case = case_of(t)
         if case in ("avoir", "solde"):
             prefix = t["invoice_number"][:-5]
             assert t["refers_to"].startswith(prefix) and t["refers_to"] < t["invoice_number"], t
-            assert t["refers_to"] not in numbers, t  # sinon, une autre date ou un autre type
+            # Sinon, l'origine aurait une autre date ou un autre type que la facture du lot.
+            assert (t["vendor"]["name"], t["refers_to"]) not in numbers, t
         else:
             assert "refers_to" not in t, t
         if case == "avoir":
