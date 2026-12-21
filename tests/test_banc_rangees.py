@@ -187,3 +187,39 @@ def test_a_rewritten_line_is_always_a_printed_one(name: str) -> None:
                 # imprimée tout entière.
                 assert key(after)[1:] == key(own)[1:] or key(after) in truth, (before, after)
     assert rewritten >= expected, rewritten
+
+
+@pytest.mark.parametrize("rate", [Decimal(0), Decimal(10), Decimal(20)])
+@pytest.mark.parametrize("layout", ["montant HT", "montant TTC", "PU TTC", "PU avant"])
+def test_a_value_of_another_line_never_passes(layout: str, rate: Decimal) -> None:
+    """Quantité ou prix de la ligne voisine : corrigé d'après la rangée, ou refusé par la règle.
+    Prix dans un rapport 1,1 ou 1,2 et quantités voisines, avec et sans TVA : ce qui trompait la
+    tolérance « montant TTC »."""
+    rng = random.Random(f"voisine {layout} {rate}")
+    tried = 0
+    for _ in range(150):
+        base = Decimal(rng.choice([25, 50, 80, 100, 500]))
+        cells = [
+            (name, rng.choice([2, 3, 10, 11, 12]), base * rng.choice([10, 11, 12]) / 10)
+            for name in ("Développement du site", "Astreinte de nuit")
+        ]
+        rows = [printed(layout, name, q, price, rate) for name, q, price in cells]
+        right = [line for _, line in rows]
+        page = document("\n".join(text for text, _ in rows))
+        for field in ("quantity", "unit_price"):
+            other = getattr(right[1], field)
+            if other == getattr(right[0], field):
+                continue
+            lines = [right[0].model_copy(update={field: other}), right[1]]
+            fixed, _ = unit_price_from_row(invoice(lines, layout, rate), page)
+            read = normalize(fixed).invoice
+            tried += 1
+            if line_gap(read, read.line_items[0]) is not None:
+                continue
+            first = fixed.line_items[0]
+            quantity, price = read.line_items[0].quantity, read.line_items[0].unit_price
+            assert quantity is not None and price is not None
+            # 12 × 50 lu pour 10 × 50 à 20 % : juste en HT, rien ne les distingue sur la ligne.
+            net = quantity * price == read.line_items[0].amount
+            assert key(first) == key(right[0]) or net, (first, rows[0][0])
+    assert tried >= 150

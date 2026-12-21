@@ -275,7 +275,8 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
     autre ligne, l'a inventée, ou a collé la quantité au prix : « 2 879,13 » lu 1 × 2 879,13)
     alors que la rangée de la ligne imprime son montant et un seul couple quantité q, prix v tel
     que q × v = montant : ce couple est retenu. Une ligne que la règle des lignes accepte n'est
-    jamais réécrite, une ligne au forfait (ni quantité ni prix) non plus.
+    réécrite que si sa quantité ou son prix n'est pas imprimé sur sa rangée ; une ligne au forfait
+    (ni quantité ni prix) ne l'est jamais.
 
     La rangée d'une ligne n'est jamais devinée : elle doit décrire cette ligne strictement mieux
     que toute autre ligne de la facture, porter le montant lu, rester dans sa page, et les rangées
@@ -296,6 +297,11 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
         row = owned[k]
         half_read = (read.quantity is None) != (read.unit_price is None)
         wrong = half_read or line_gap(invoice, read) is not None
+        if not wrong and row is not None:
+            wrong = any(
+                value and locate_all(value, rows[row])[0] < 1.0
+                for value in (line.quantity, line.unit_price)
+            )
         if wrong and row is not None and _in_order(owned, k):
             found = _printed_quantity_and_price(line, rows[row], language, rates)
         if found is None:
@@ -415,7 +421,10 @@ def _printed_quantity_and_price(
     # Seuls les mots après le début de la description : le n° de ligne en tête n'est pas une
     # quantité.
     rest = [w.text.rstrip("€$£") for w in row[first:]]
-    taken = {j for j, w in enumerate(row[first:]) if w in window}
+    # Les nombres de la désignation (« carton de 6 ») ne sont ni une quantité ni un prix.
+    named = locate_all(line.description, row)[1] if line.description else []
+    known = {id(w) for found in (window, *named) for w in found}
+    taken = {j for j, w in enumerate(row[first:]) if id(w) in known}
     percent = {j for j in range(len(rest) - 1) if rest[j + 1].startswith("%")}
     percent |= {j for j, text in enumerate(rest) if _percent(text) is not None}
     if any(DECIMAL_QUANTITY.fullmatch(t) for j, t in enumerate(rest) if j not in percent):

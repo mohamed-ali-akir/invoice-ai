@@ -226,20 +226,44 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
+def _line_rates(inv: Invoice, due: Decimal) -> set[Decimal]:
+    """Taux de TVA que la facture porte ; aucun n'est lu : le taux légal que donnent ses totaux
+    (`due` : TTC hors débours). Vide sur une facture sans TVA."""
+    read = (inv.tax_rate, *(vat.rate for vat in inv.vat_breakdown))
+    rates = {rate for rate in read if rate}
+    if rates or not inv.subtotal:
+        return rates
+    found = (due / inv.subtotal - 1) * 100
+    return {rate for rate in FRENCH_VAT_RATES if rate and abs(found - rate) < Decimal("0.05")}
+
+
+def _rounded_unit(line: LineItem, amount: Decimal, factor: Decimal, expected: Decimal) -> bool:
+    """Le montant est la quantité × un prix arrondi au centime, et redonne le calcul une fois
+    divisé par `factor`, à un demi-centime près par unité (plus un pour la remise)."""
+    if not line.quantity:
+        return False
+    cents = amount / line.quantity * 100
+    rounding = (abs(line.quantity) + 1) * Decimal("0.005")
+    return cents == cents.to_integral_value() and abs(amount / factor - expected) <= rounding
+
+
 def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Decimal) -> bool:
-    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne
-    est quantité × PU × (1 + taux légal), arrondi au total ou d'abord au prix unitaire
-    (5 × 152,08, soit 138,25 + 10 %), et la somme des lignes vaut le TTC."""
-    amounts = [line.amount for line in inv.line_items]
-    if inv.total is None or any(a is None for a in amounts):
+    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : la somme des lignes vaut
+    le TTC, et le montant de la ligne est le calcul HT × (1 + un taux de la facture), arrondi au
+    total ou d'abord au prix unitaire (5 × 152,08, soit 138,25 + 10 %). Seulement les taux de la
+    facture : à n'importe quel taux légal, un prix faux de 10 ou de 20 % tomberait juste."""
+    amounts = [item.amount for item in inv.line_items if item.amount is not None]
+    if inv.total is None or len(amounts) < len(inv.line_items):
         return False
-    if not close(sum((a for a in amounts if a is not None), Decimal(0)), inv.total):
+    due = inv.total - (-1 if inv.total < 0 else 1) * (inv.disbursements or Decimal(0))
+    summed = sum(amounts, Decimal(0))
+    if not (close(summed, inv.total) or close(summed, due)):
         return False
-    quantity, price = line.quantity or Decimal(0), line.unit_price or Decimal(0)
-    factors = [1 + rate / 100 for rate in FRENCH_VAT_RATES if rate]
-    units = [abs(quantity * (price * factor).quantize(Decimal("0.01"))) for factor in factors]
-    return any(close(expected * factor, amount) for factor in factors) or any(
-        close(total, abs(amount)) for total in units
+    adjusted = bool(line.discount or line.charge)
+    return any(
+        close(expected * factor, amount)
+        or (not adjusted and _rounded_unit(line, amount, factor, expected))
+        for factor in (1 + rate / 100 for rate in _line_rates(inv, due))
     )
 
 
@@ -258,6 +282,8 @@ def line_gap(inv: Invoice, line: LineItem) -> Decimal | None:
         expected = -expected
     if close(expected, line.amount) or _line_incl_vat(inv, line, expected, line.amount):
         return None
+    if line.discount and _rounded_unit(line, line.amount, Decimal(1), expected):
+        return None  # remise appliquée au prix unitaire, arrondi avant la multiplication
     return expected
 
 
