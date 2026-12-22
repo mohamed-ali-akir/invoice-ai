@@ -348,6 +348,11 @@ def _owned_rows(items: list[RawLineItem], rows: list[list[OcrWord]]) -> list[int
     return owned
 
 
+MAX_TWINS = 30
+"""Au-delà, les lignes de même désignation restent telles quelles : chacune est cherchée dans toutes
+les rangées."""
+
+
 def _twin_rows(
     items: list[RawLineItem], rows: list[list[OcrWord]], owned: list[int | None]
 ) -> list[int | None]:
@@ -356,7 +361,7 @@ def _twin_rows(
     wanted = [_description_words(item.description) for item in items]
     found = list(owned)
     for k, item in enumerate(items):
-        if not wanted[k] or wanted.count(wanted[k]) == 1 or not item.amount:
+        if not wanted[k] or not 1 < wanted.count(wanted[k]) <= MAX_TWINS or not item.amount:
             continue
         hits = []
         for r, row in enumerate(rows):
@@ -397,7 +402,7 @@ def _proven(
     numbers = [
         k
         for k, word in enumerate(rest)
-        if re.search(r"\d", word) and "%" not in "".join([word, *rest[k + 1 : k + 2]])
+        if re.search(r"\d", word) and "%" not in word and rest[k + 1 : k + 2] != ["%"]
     ]
     couple = f"{quantity} {price}".split()
     printed = [rest[k].rstrip("€$£") for k in numbers]
@@ -409,10 +414,12 @@ def _proven(
         return False
     count = num(re.sub(r"[^\d.,]+$", "", line.quantity or ""))  # sans son unité : « 0,75 h »
     unit = num(line.unit_price)
-    if unit is not None and unit == num(f"{quantity} {price}"):
-        return True  # « 3 625,97 € » : les deux, collés dans l'ordre imprimé
     if num(quantity) != num(price) and (count == num(price) or unit == num(quantity)):
         return False  # une valeur lue à la place de l'autre : l'ordre est contesté
+    if unit is not None and unit == num(f"{quantity} {price}"):
+        # « 3 625,97 € » : les deux, collés. Sans devise, « 12 150,00 m² » est un tarif et une surface.
+        last = numbers[len(couple) - 1]
+        return CURRENCY_MARK.search(" ".join(rest[last : last + 2])) is not None
     return count == num(quantity) or unit == num(price)
 
 

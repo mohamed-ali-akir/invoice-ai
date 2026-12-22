@@ -110,12 +110,15 @@ def outcomes(
     return dict(seen)
 
 
-@pytest.mark.parametrize("error", [glued, price_of_another_line])
+@pytest.mark.parametrize(("error", "in_review"), [(glued, 5), (price_of_another_line, 0)])
 def test_misread_quantity_or_price_is_taken_back_from_the_row(
-    cases: list[Case], error: Callable[[RawInvoice], Iterator[RawInvoice]]
+    cases: list[Case], error: Callable[[RawInvoice], Iterator[RawInvoice]], in_review: int
 ) -> None:
+    """Valeurs collées sur une page dont les lignes ne portent pas de devise : « 3 625,97 » peut
+    aussi être un tarif et une quantité, l'humain tranche entre lignes de même désignation."""
     seen = outcomes(cases, error)
-    assert set(seen) == {"juste"} and seen["juste"] >= 20, seen
+    assert "silencieuse" not in seen and seen.get("revision", 0) <= in_review, seen
+    assert seen["juste"] >= 25, seen
 
 
 def test_swapped_amounts_never_pass(cases: list[Case]) -> None:
