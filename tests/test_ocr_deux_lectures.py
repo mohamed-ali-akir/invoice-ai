@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,12 @@ from stdnum.exceptions import ValidationError
 
 from invoice_ai.domain.circuit import parse_iban
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
-from invoice_ai.domain.grounding import OCR_THRESHOLD, ground
+from invoice_ai.domain.grounding import (
+    OCR_THRESHOLD,
+    _amount_due_differs,
+    ground,
+    title_issues,
+)
 from invoice_ai.domain.iban import check_iban, is_iban
 from invoice_ai.domain.models import Invoice, RawInvoice
 from invoice_ai.domain.patterns import fill_missing_ids
@@ -28,7 +34,7 @@ from invoice_ai.ocr import loader
 from invoice_ai.ocr.checksum import PROVEN, check_identifiers
 from invoice_ai.ocr.crosscheck import is_proven_vat
 from invoice_ai.ocr.limits import OcrLimitError
-from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, MAX_WORDS, merge
+from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, MAX_LETTERS, MAX_WORDS, merge
 from invoice_ai.ocr.tesseract import PAGE_LAYOUT, SPARSE_TEXT
 from tests.test_ocr import needs_tesseract
 
@@ -142,9 +148,11 @@ def misread(rng: random.Random, page: list[OcrWord]) -> list[OcrWord]:
             continue
         if what < 0.3:
             i = rng.randrange(len(word.text))
-            text = word.text[:i] + rng.choice(["", *"0159OSl.,-"]) + word.text[i + 1 :]
+            text = word.text[:i] + rng.choice(["", *"0159OSl.,-—|"]) + word.text[i + 1 :]
             word = replace(word, text=text or "|")
-        elif what < 0.4 and len(word.text) > 2:
+        elif what < 0.35:
+            word = replace(word, text=rng.choice(["—", "|", "-", "1"]) + word.text)
+        elif what < 0.45 and len(word.text) > 2:
             cut = rng.randrange(1, len(word.text))
             box = word.bbox
             seen.append(
@@ -160,9 +168,9 @@ PIECES = ["Total", "Facture", "n°", "FA", "-", "2026", "0012", "1", "234,56", "
           "11/06/2027", "REQ0001931", "S322586", "20%", "|"]  # fmt: skip
 
 
-def test_the_second_reading_never_makes_a_word_surer() -> None:
-    """Porte : dans la page réunie, un mot sûr l'était déjà dans la première lecture, au même
-    endroit et avec le même texte. Tout le reste est douteux."""
+def test_every_sure_word_is_a_word_of_the_first_reading() -> None:
+    """Porte : dans la page réunie, un mot qui n'est pas douteux est un mot de la première lecture,
+    inchangé : même texte, même place, même confiance. Et aucune étiquette n'est perdue."""
     rng = random.Random(8)
     kept = 0
     for _ in range(1500):
@@ -171,21 +179,13 @@ def test_the_second_reading_never_makes_a_word_surer() -> None:
             texts = rng.choices(PIECES, k=rng.randint(1, 7))
             page += row(" ".join(rng.choice(["", "", "_"]) + t for t in texts), 40 * n, n)
         first, second = misread(rng, page), misread(rng, page)
-        for word in merge(first, second):
-            if word.confidence == DISPUTED:
-                continue
-            same = [
-                w
-                for w in first
-                if abs(w.bbox.top - word.bbox.top) < HEIGHT
-                and w.bbox.left < word.bbox.left + word.bbox.width
-                and word.bbox.left < w.bbox.left + w.bbox.width
-            ]
-            assert same, (word, first, second)
-            assert word.confidence <= max(w.confidence for w in same), (word, same)
-            mine, theirs = word.text.strip(".,|"), "".join(w.text for w in same).strip(".,|")
-            assert mine in theirs or theirs in mine, (word, same)
-            kept += word.confidence >= OCR_THRESHOLD
+        original = {(w.text, w.bbox, w.confidence) for w in first}
+        merged = [(w.text, w.bbox, w.confidence) for w in merge(first, second)]
+        sure = [w for w in merged if w[2] != DISPUTED]
+        assert set(sure) <= original
+        labels = {w[:2] for w in original if w[0].isalpha() and len(w[0]) > MAX_LETTERS}
+        assert labels <= {w[:2] for w in merged}
+        kept += sum(confidence >= OCR_THRESHOLD for _, _, confidence in sure)
     assert kept > 1000  # la porte laisse passer ce qui était sûr
 
 
@@ -216,6 +216,8 @@ def test_two_readings_that_agree_prove_nothing(first: str, second: str) -> None:
         ("12345,60", "2345,60", 0.9, True),
         ("04.04,2026", "04.04.2026", 0.86, True),
         ("1234,56|", "1234,56", 0.86, False),  # filet du tableau
+        ("|234,56", "234,56", 0.92, False),  # « 1234,56 » : le texte de la première reste
+        ("—540,00", "540,00", 0.92, True),
         ("Total", "Tutal", 0.86, False),
     ],
 )
@@ -245,6 +247,39 @@ def test_a_digit_or_a_sign_the_first_reading_missed_is_a_doubt(
     seen = [replace(label, confidence=conf), gap, replace(number, confidence=conf)]
     merged = merge(right, seen)
     assert next(w for w in merged if w.text == number.text).confidence == DISPUTED, merged
+
+
+@pytest.mark.parametrize("read", ["—540,00", "|234,56", "FA-2026-00|"])
+def test_an_edge_read_once_never_validates_the_value_without_it(read: str) -> None:
+    """Le « 1 » de « 1234,56 » lu « | », le signe lu « — » : la valeur nue n'est pas sur la page
+    pour la première lecture, elle ne le devient pas grâce à la seconde."""
+    bare = read.strip("—|")
+    merged = merge(row(read, 0, 0, conf=0.85), row(bare, 0, 0, conf=0.92))
+    assert merged[0].text == read or merged[0].confidence == DISPUTED
+
+
+def test_a_label_stays_as_the_first_reading_writes_it() -> None:
+    first = row("Total HT 100,00", 0, 0, conf=0.85)
+    assert merge(first, row("Tolal HI 100,00", 0, 0, conf=0.95)) == tuple(first)
+
+
+def test_a_sentence_seen_by_the_second_reading_never_joins_a_total() -> None:
+    first = row("Net à payer 800,00", 0, 0, left=400)
+    second = row("Pas d'escompte pour paiement anticipé", 0, 0)
+    assert sorted(lines(merge(first, second))) == [
+        "Net à payer 800,00", "Pas d'escompte pour paiement anticipé"
+    ]  # fmt: skip
+
+
+def test_lines_seen_by_the_second_reading_do_not_push_the_title_away() -> None:
+    first = [w for n in range(11) for w in row(f"Adresse {n}", 100 + 40 * n, n)]
+    first += row("AVOIR n° 12", 600, 11)
+    second = [w for n in range(3) for w in row("Siège social", 30 * n, n)]
+    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, merge(first, second)),))
+    assert [i.code for i in title_issues("invoice", document)] == ["document_type_unconfirmed"]
+    low = [w for n in range(13) for w in row(f"Adresse {n}", 40 * n, n)] + row("AVOIR", 600, 13)
+    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, tuple(low)),))
+    assert not title_issues("invoice", document)
 
 
 def test_one_disputed_word_makes_the_whole_value_doubtful() -> None:
@@ -401,10 +436,21 @@ def test_a_label_is_never_part_of_an_identifier() -> None:
         assert read_back(text)[0] == text
 
 
-def test_the_country_code_may_lose_one_letter() -> None:
+@pytest.mark.parametrize("label", ["TVA", "N° TVA intracommunautaire :", "VAT no.", "IBAN"])
+def test_the_country_code_may_lose_one_letter_behind_its_label(label: str) -> None:
     value = french_vat(random.Random(6))
-    assert read_back("P" + value[1:])[0] == value
-    assert read_back("XX" + value[2:]) == ("XX" + value[2:], [0.4])
+    assert read_back(f"{label} P{value[1:]}")[0] == f"{label} {value}"
+    assert read_back(f"{label} XX{value[2:]}")[0] == f"{label} XX{value[2:]}"
+
+
+@pytest.mark.parametrize(
+    "number",
+    ["FA-2025-0001336", "FA202501-00179", "FC20250100179", "PR20250100179", "F-202501-001440",
+     "FA 2025 0001336", "TVA 20 % FA-2025-0001336"],
+)  # fmt: skip
+def test_an_invoice_number_whose_key_is_right_by_chance_is_left_alone(number: str) -> None:
+    assert is_proven_vat("FR20250001336") and is_proven_vat("FR20250100179")
+    assert read_back(number) == (number, [0.4] * len(number.split()))
 
 
 def test_an_amount_or_a_long_text_is_left_alone() -> None:
@@ -483,3 +529,20 @@ def test_a_control_reading_that_takes_too_long_never_rejects_the_document(
     monkeypatch.setattr(loader, "run_tesseract", first_too_slow)
     with pytest.raises(OcrLimitError):
         loader.load_document(path)
+
+
+@pytest.mark.parametrize(
+    ("above", "missed_deposit"),
+    [
+        ("Pas d'escompte pour paiement anticipé", True),
+        ("Sans escompte", True),
+        ("Escompte pour paiement anticipé : néant", True),
+        ("Escompte 2 % pour paiement anticipé", False),
+    ],
+)
+def test_no_discount_above_the_amount_due_hides_no_deposit(
+    above: str, missed_deposit: bool
+) -> None:
+    page = row("Total TTC 1000,00", 0, 0) + row(above, 40, 1) + row("Net à payer 800,00", 80, 2)
+    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, tuple(page)),))
+    assert _amount_due_differs(Decimal(1000), document.text) is missed_deposit

@@ -10,6 +10,7 @@ d'écritures possibles, donc trop de clés justes par hasard.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from itertools import product
@@ -40,19 +41,23 @@ _KINDS: tuple[tuple[range, Callable[[str], bool]], ...] = (
 """Longueurs possibles et contrôle de la clé : IBAN, puis n° de TVA intracommunautaire."""
 
 
+_LABEL = re.compile(r"(?:IBAN|TVA|VAT)[^0-9]{0,30}$")
+"""« N° TVA intracommunautaire : » juste avant l'identifiant, séparateurs retirés."""
+
 Position = tuple[int, int]
 """Mot, caractère dans le mot."""
 
 
-def _writings(text: str) -> Iterator[str]:
+def _writings(text: str, labelled: bool) -> Iterator[str]:
     """Écritures possibles d'une lecture : chaque lettre ambiguë vaut elle-même ou son chiffre, un
     signe (« ] ») ne vaut que son chiffre. Un code de pays à une lettre de « FR » (« PR ») peut
-    aussi être la France."""
+    aussi être la France, mais seulement derrière « TVA » ou « IBAN » : « FA-2025-0001336 » est un
+    n° de facture, dont la clé tombe juste par hasard."""
     body = text[2:]
     if sum(char in _DIGIT_FOR for char in body) > MAX_DOUBTS:
         return
     countries = [text[:2]] if text[:2].isascii() and text[:2].isalpha() else []
-    if text[0] == "F" or text[1] == "R":
+    if labelled and (text[0] == "F" or text[1] == "R"):
         countries.append("FR")
     choices = [
         (_DIGIT_FOR[c],) if c in _DIGIT_FOR and not c.isalnum() else (c, _DIGIT_FOR.get(c, c))
@@ -62,12 +67,12 @@ def _writings(text: str) -> Iterator[str]:
         yield country + "".join(writing)
 
 
-def _proven(text: str) -> str | None:
+def _proven(text: str, labelled: bool) -> str | None:
     """La seule écriture de clé juste, ou None s'il n'y en a aucune ou plusieurs : « FRG9… » peut
     avoir une clé juste par hasard quand la page porte « FR69… »."""
     for lengths, is_valid in _KINDS:
         if len(text) in lengths:
-            valid = {writing for writing in (text, *_writings(text)) if is_valid(writing)}
+            valid = {writing for writing in (text, *_writings(text, labelled)) if is_valid(writing)}
             if len(valid) == 1:
                 return valid.pop()
     return None
@@ -102,8 +107,9 @@ def _check_line(words: list[OcrWord]) -> list[OcrWord]:
     for start in starts:
         if start < done:
             continue
+        labelled = _LABEL.search(text[max(0, start - 40) : start]) is not None
         for end in reversed(ends):
-            value = _proven(text[start:end]) if end > start else None
+            value = _proven(text[start:end], labelled) if end > start else None
             if value is None:
                 continue
             for new, (_, (w, c)) in zip(value, chars[start:end], strict=True):

@@ -6,8 +6,8 @@ colonne (la quantité « 1 »). Le texte épars (`--psm 11`) les retrouve, sans 
 
 La seconde lecture complète la page et la fait douter ; elle ne rassure jamais. Les deux lectures
 sont le même moteur sur la même image : elles se trompent souvent ensemble, et leur accord ne prouve
-rien. Un mot n'est donc jamais plus sûr qu'il ne l'était dans la première lecture, au même endroit
-et avec le même texte.
+rien. Tout mot de la page réunie est donc un mot de la première lecture, inchangé, ou un mot
+douteux.
 """
 
 from __future__ import annotations
@@ -30,14 +30,16 @@ le plus souvent une tache ou un logo."""
 RIVAL = 0.5
 """Confiance à partir de laquelle une lecture contraire fait douter d'un nombre."""
 DISPUTED = 0.0
-"""Confiance d'un mot que seule la seconde lecture écrit ainsi, ou d'un nombre qu'elle contredit.
+"""Confiance d'un mot pris à la seconde lecture, ou d'un nombre qu'elle contredit.
 Nulle : l'ancrage rend douteuse toute valeur qui en contient un (`domain.grounding`)."""
 MAX_WORDS = 2000
 """Au-delà, la seconde lecture est ignorée : la fusion compare chaque cellule à tous ses mots, et une
 vraie page en porte dix fois moins."""
+MAX_LETTERS = 3
+"""Suite de lettres qu'un nombre mal lu peut donner (« lO ») ; plus longue, c'est un mot."""
 _DIGIT = re.compile(r"\d")
 _READABLE = re.compile(r"\w")
-_EDGES = " |[]_—.,;:"
+_EDGES = " |[]_.,;:"
 _SIGNS = frozenset("-−–")
 
 
@@ -96,14 +98,23 @@ def cells(words: Iterable[OcrWord]) -> list[Words]:
     return found
 
 
-def _same_place(word: OcrWord, mine: Words, theirs: Words) -> tuple[Words, Words]:
-    """Ce que les deux lectures écrivent là où se trouve ce mot de `mine`, coupures comprises."""
-    other = [r for r in theirs if _overlap(r, word)]
-    return [w for w in mine if any(_overlap(w, r) for r in other)], other
-
-
-def _agree(ours: Words, theirs: Words) -> bool:
-    return _text(ours).strip(_EDGES) == _text(theirs).strip(_EDGES)
+def _places(mine: Words, theirs: Words) -> list[tuple[Words, Words]]:
+    """Les deux lectures endroit par endroit : des mots qui se recouvrent, coupures comprises."""
+    left, places = [*mine, *theirs], []
+    side = [True] * len(mine) + [False] * len(theirs)
+    waiting = set(range(len(left)))
+    while waiting:
+        found = [min(waiting)]
+        waiting.discard(found[0])
+        for i in found:
+            near = [j for j in waiting if side[i] != side[j] and _overlap(left[i], left[j])]
+            waiting.difference_update(near)
+            found += near
+        found.sort()
+        places.append(
+            ([left[i] for i in found if side[i]], [left[i] for i in found if not side[i]])
+        )
+    return places
 
 
 def _doubtful(word: OcrWord) -> OcrWord:
@@ -111,35 +122,37 @@ def _doubtful(word: OcrWord) -> OcrWord:
 
 
 def _settle(cell: Words, facing: Words) -> Words:
-    """La cellule après confrontation avec ce que l'autre lecture voit au même endroit."""
-    if not facing or _text(cell) == _text(facing):
-        return cell
-    settled = []
-    if _DIGIT.search(_text(facing)) and _sureness(facing) > _sureness(cell):
-        # Un mot que l'autre lecture n'a pas vu reste : l'étiquette « Facture n° », le « - » d'un
-        # montant négatif.
-        settled += [w for w in cell if not any(_overlap(w, f) for f in facing)]
-        for word in facing:
-            ours, first = _same_place(word, facing, cell)
-            sure = min((w.confidence for w in first), default=DISPUTED)
-            agreed = bool(first) and _agree(ours, first)
-            confidence = sure if agreed else DISPUTED
-            settled.append(replace(word, confidence=confidence, line=cell[0].line))
-    else:
-        rivals = [f for f in facing if f.confidence >= RIVAL]
-        for word in cell:
-            ours, other = _same_place(word, cell, rivals)
-            number = _DIGIT.search(_text(ours) + _text(other))
-            disputed = other and number and not _agree(ours, other)
-            settled.append(_doubtful(word) if disputed else word)
-        facing = rivals
-    return _completed(settled, [f for f in facing if not any(_overlap(f, w) for w in cell)])
+    """La cellule après confrontation avec ce que l'autre lecture voit au même endroit. Seul un
+    nombre est contesté : une étiquette reste telle que la première lecture l'écrit."""
+    settled: Words = []
+    missed: Words = []
+    for ours, theirs in _places(cell, facing):
+        texts = _text(ours), _text(theirs)
+        if not ours:
+            missed += [w for w in theirs if w.confidence >= RIVAL]
+        elif (
+            not theirs
+            or not _DIGIT.search(texts[0] + texts[1])
+            or texts[0].strip(_EDGES) == texts[1].strip(_EDGES)
+            or (texts[0].isalpha() and len(texts[0]) > MAX_LETTERS)
+        ):
+            settled += ours
+        elif _DIGIT.search(texts[1]) and _sureness(theirs) > _sureness(ours):
+            settled += [_doubtful(w) for w in theirs]
+        else:
+            rival = _sureness(theirs) >= RIVAL
+            settled += [_doubtful(w) for w in ours] if rival else ours
+    return _completed(settled, missed) + [_doubtful(w) for w in missed if _touches_a_number(w)]
+
+
+def _touches_a_number(word: OcrWord) -> bool:
+    return bool(_DIGIT.search(word.text)) or word.text in _SIGNS
 
 
 def _completed(words: Words, extra: Words) -> Words:
     """Un chiffre ou un signe que la première lecture n'a pas vu change le nombre qu'il touche :
     « 120,00 » était peut-être « 1 120,00 » ou « - 120,00 »."""
-    extra = [e for e in extra if _DIGIT.search(e.text) or e.text in _SIGNS]
+    extra = [e for e in extra if _touches_a_number(e)]
 
     def touched(word: OcrWord) -> bool:
         return any(
@@ -162,11 +175,12 @@ def _distance(line: Words, box: BBox) -> float | None:
 
 
 def _place(lines: list[Words], cell: Words) -> None:
-    """Range la cellule dans la ligne la plus proche à sa hauteur, sinon dans une ligne à elle,
-    juste sous la plus basse de celles qui la surplombent."""
+    """Range la cellule dans une ligne à elle, juste sous la plus basse de celles qui la
+    surplombent. Un nombre rejoint la ligne la plus proche à sa hauteur, qui porte son étiquette ;
+    un texte, non : « pas d'escompte » n'est pas l'étiquette du total voisin."""
     box = _around(cell)
     gaps = [(gap, i) for i, line in enumerate(lines) if (gap := _distance(line, box)) is not None]
-    if gaps:
+    if gaps and any(_touches_a_number(w) for w in cell):
         line = min(gaps)[1]
         lines[line] = _completed(lines[line], cell) + cell
         return
