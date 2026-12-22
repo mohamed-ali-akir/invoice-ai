@@ -379,16 +379,21 @@ def _twin_rows(
     ]
 
 
+CURRENCY = re.compile(r"[€$£]|EUR|USD|GBP|CHF|CAD")
 CURRENCY_MARK = re.compile(r"[€$£]|(?<![^\W\d_])[A-Z]{3}(?![^\W\d_])")
 
 
 def _proven(
-    line: RawLineItem, row: list[OcrWord], quantity: str, price: str, language: Language | None
+    line: RawLineItem,
+    row: list[OcrWord],
+    quantity: str,
+    price: str,
+    language: Language | None,
 ) -> bool:
     """Le couple d'une ligne jumelle est sûr si la rangée ne porte rien d'autre, dans cet ordre, que
-    désignation, quantité, prix, montant (et un taux en %), et si la lecture le confirme. Une colonne
-    de plus (TVA, TTC, remise, conditionnement) ferait tomber juste un faux couple ; une devise avant
-    le prix désigne un tarif imprimé à la place de la quantité (« 15 € 3,25 h »)."""
+    désignation, quantité, prix, montant (et un taux en %), et si la lecture le confirme.
+    Une colonne de plus (TVA, TTC, remise, avancement) ferait tomber juste un faux couple ; une devise
+    avant le prix désigne un tarif imprimé à la place de la quantité (« 15 € 3,25 h »)."""
 
     def num(text: str | None) -> Decimal | None:
         return parse_amount(text, language).value if text else None
@@ -404,6 +409,7 @@ def _proven(
         for k, word in enumerate(rest)
         if re.search(r"\d", word) and "%" not in word and rest[k + 1 : k + 2] != ["%"]
     ]
+    shares = {_percent(m) for m in re.findall(r"[\d.,]+ ?%", " ".join(rest))}
     couple = f"{quantity} {price}".split()
     printed = [rest[k].rstrip("€$£") for k in numbers]
     if printed[: len(couple)] != couple or num(" ".join(printed[len(couple) :])) != num(
@@ -412,14 +418,22 @@ def _proven(
         return False
     if CURRENCY_MARK.search(" ".join(rest[: numbers[1]])):
         return False
+    glued, amount = num(f"{quantity} {price}"), abs(num(line.amount) or Decimal(0))
+    percents = [share for share in shares if share]
+    parts = [*percents, *(100 - share for share in percents)]
+    if glued and any(abs(glued * part / 100 - amount) <= Decimal("0.01") for part in parts):
+        return False  # « 3 600,00 € 50 % 1 800,00 € » : un marché ou un prix remisé, pas 3 × 600,00
     count = num(re.sub(r"[^\d.,]+$", "", line.quantity or ""))  # sans son unité : « 0,75 h »
     unit = num(line.unit_price)
     if num(quantity) != num(price) and (count == num(price) or unit == num(quantity)):
         return False  # une valeur lue à la place de l'autre : l'ordre est contesté
-    if unit is not None and unit == num(f"{quantity} {price}"):
-        # « 3 625,97 € » : les deux, collés. Sans devise, « 12 150,00 m² » est un tarif et une surface.
+    if unit is not None and unit == glued:
+        # Les deux, collés (« 3 625,97 € 1 877,91 € »), si une devise suit le prix et le montant :
+        # sinon « 12 150,00 m² » est un tarif et une surface.
         last = numbers[len(couple) - 1]
-        return CURRENCY_MARK.search(" ".join(rest[last : last + 2])) is not None
+        after = re.sub(r"^[\d.,]+", "", rest[last]) or rest[last + 1]
+        end = re.sub(r"^[\d.,]+", "", rest[-1])
+        return all(CURRENCY.fullmatch(mark) for mark in (after, end))
     return count == num(quantity) or unit == num(price)
 
 

@@ -14,18 +14,25 @@ from decimal import Decimal
 import pytest
 
 from invoice_ai.domain.grounding import MAX_TWINS, unit_price_from_row
-from invoice_ai.domain.models import RawLineItem
+from invoice_ai.domain.models import RawInvoice, RawLineItem
+from invoice_ai.domain.normalize import parse_amount
 from tests.test_prix_rangee_b2 import HEADER, document, item, raw
 
 CENT = Decimal("0.01")
 NAMES = ("Conseil", "Écran 27 pouces", "Eau minérale carton de 6", "Câbles réseau RJ45 3 m",
          "USB cable 3 m", "Pack of 10 pens", "Nuitée hôtel Lyon")  # fmt: skip
-LAYOUTS = ("q p a", "q p % a", "p q a", "q p ht tva ttc", "q p tva ttc", "q p % tva ttc",
-           "q p tva p-ttc ttc", "q ht ttc a", "q p remise a")  # fmt: skip
+ALONE = {"p avancement a", "avancement p a"}
+"""Mises en page sans quantité : le prix est tout le marché, la ligne juste reste sans quantité."""
+LAYOUTS = (*["q p a"] * 4, *["q p % a"] * 4, "p q a", "q p ht tva ttc", "q p tva ttc", "q p % tva ttc",
+           "q p tva p-ttc ttc", "q ht ttc a", "q p remise a", *ALONE)  # fmt: skip
 MARKS = (("", " €"), ("", "€"), ("", ""), ("", " EUR"), ("", " CAD"), ("$", ""), ("$ ", ""),
          ("€ ", ""))  # fmt: skip
-UNITS = ("", "", "", " h", " j", " kg", " m²", " pcs", " tonne")
+UNITS = ("", "", "", " h", " j", " kg", " m²", " pcs", " tonne", " KWH", " PCE", " HRS")
 CONFUSED = str.maketrans("3856719", "8365174")
+
+
+def invoice(lines: list[RawLineItem]) -> RawInvoice:
+    return raw(lines, "1,00").model_copy(update={"tax_rate": "20 %"})
 
 
 def number(value: Decimal, *, whole: bool = False) -> str:
@@ -38,6 +45,7 @@ def sheet(rng: random.Random) -> tuple[list[str], list[RawLineItem], list[tuple[
     """Rangées, lecture parfaite, et (quantité, prix) tels qu'imprimés."""
     name, layout = rng.choice(NAMES), rng.choice(LAYOUTS)
     (before, after), unit = rng.choice(MARKS), rng.choice(UNITS)
+    only_total = rng.random() < 0.2  # « 45 120.00 $5,400.00 »
     percent = rng.choice(["20 %", "20%"])
     whole, decimals = rng.random() < 0.4, rng.random() < 0.4
     rows, lines, couples = [], [], []
@@ -50,11 +58,18 @@ def sheet(rng: random.Random) -> tuple[list[str], list[RawLineItem], list[tuple[
         price = Decimal(rng.choice([5, 8, 15, 30, 45, 60, 80, 120, 250]))
         if rng.random() < 0.5:
             price = Decimal(rng.randint(50, 99999)) / 100
+        share = Decimal(rng.choice([5, 20, 25, 40, 50, 60, 75, 100]))
+        if layout in ALONE:
+            quantity, price = Decimal(1), Decimal(rng.choice([1250, 2500, 3600, 3750, 4200, 12800]))
         net = (quantity * price).quantize(CENT)
+        if layout in ALONE:
+            net = (price * share / 100).quantize(CENT)
         tax = (net * Decimal("0.2")).quantize(CENT)
         both = (price * Decimal("1.2")).quantize(CENT)
         shown = {
-            key: before + number(value, whole=whole) + after
+            key: number(value, whole=whole)
+            if only_total and key.startswith("p")
+            else before + number(value, whole=whole) + after
             for key, value in {
                 "p": price,
                 "a": net,
@@ -65,10 +80,11 @@ def sheet(rng: random.Random) -> tuple[list[str], list[RawLineItem], list[tuple[
             }.items()
         }
         count = number(quantity, whole=not decimals)
-        shown |= {"q": count + unit, "%": percent, "remise": "10 %"}
+        shown |= {"q": count + unit, "%": percent, "remise": "10 %", "avancement": f"{share} %"}
         rows.append(" ".join([name, *(shown[key] for key in layout.split())]))
         gross = "ttc" in layout and rng.random() < 0.7
-        lines.append(item(name, count, shown["p"], shown["ttc" if gross else "a"]))
+        line = item(name, count, shown["p"], shown["ttc" if gross else "a"])
+        lines.append(line if layout not in ALONE else line.model_copy(update={"quantity": None}))
         couples.append((count, number(price, whole=whole)))
     return rows, lines, couples
 
@@ -87,8 +103,8 @@ def misread(rng: random.Random, lines: list[RawLineItem], k: int) -> RawLineItem
     return line.model_copy(update=changes)
 
 
-def bare(text: str | None) -> str:
-    return (text or "").replace("EUR", "").replace("CAD", "").strip("€$ ")
+def value(text: str | None) -> Decimal | None:
+    return parse_amount(text, "fr").value if text else None
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -98,17 +114,17 @@ def test_a_rewritten_line_is_the_printed_line(seed: int) -> None:
     for _ in range(600):
         rows, lines, couples = sheet(rng)
         page = document(HEADER + "\n".join(rows) + "\n")
-        assert unit_price_from_row(raw(lines, "1,00"), page)[1] == [], rows
+        assert unit_price_from_row(invoice(lines), page)[1] == [], rows
         k = rng.randrange(len(lines))
         read = [misread(rng, lines, k) if j == k else line for j, line in enumerate(lines)]
-        fixed, _ = unit_price_from_row(raw(read, "1,00"), page)
+        fixed, _ = unit_price_from_row(invoice(read), page)
         for before, after, amount, couple in zip(
             read, fixed.line_items, (line.amount for line in lines), couples, strict=True
         ):
             if after != before:
                 repaired += 1
-                got = (bare(after.quantity), bare(after.unit_price), after.amount)
-                assert got == (*couple, amount), (rows, before)
+                got = (value(after.quantity), value(after.unit_price), after.amount)
+                assert got == (*map(value, couple), amount), (rows, before)
     assert repaired >= 20, repaired
 
 
@@ -134,6 +150,15 @@ ROWS = "Conseil {}\nConseil 2 80,00 160,00\n"
         ("6 25,00 20% 30,00 180,00", "6", "28,00", "180,00", None),
         ("12 150,00 m² 1 800,00 €", "1", "12 150,00", "1 800,00 €", None),
         ("12 150,00 m² 1 800,00 €", "150,00", "12 150,00", "1 800,00 €", None),
+        ("45 120,00 $5 400,00", "1", "45 120,00", "$5 400,00", None),
+        ("45 120,00 € 5 400,00", "1", "45 120,00", "€ 5 400,00", None),
+        ("12 150,00 KWH 1 800,00", "1", "12 150,00", "1 800,00", None),
+        ("12 150,00 PCE 1 800,00 €", "1", "12 150,00", "1 800,00 €", None),
+        ("3 600,00 € 50 % 1 800,00 €", None, "3 600,00 €", "1 800,00 €", None),
+        ("3 600,00 € 50 % 1 800,00 €", "1", "3 600,00 €", "1 800,00 €", None),
+        ("1 250,00 € 20 % 250,00 €", None, "1 250,00 €", "250,00 €", None),
+        ("1 250,00 € 20 % 250,00 €", None, "250,00 €", "250,00 €", None),
+        ("12 800,00 € 25 % 9 600,00 €", None, "12 800,00 €", "9 600,00 €", None),
         ("45 120,00 5 400,00", "1", "45 120,00", "5 400,00", None),
         ("6 30,00 € 150,00 € 180,00 €", "6", "25,00 €", "180,00 €", None),
         ("45 0,75 h 33,75", "0,75 h", "0,75", "33,75", None),
@@ -148,7 +173,7 @@ def test_twin_lines_are_repaired_or_left_alone(
 ) -> None:
     first = item("Conseil", "", price, amount).model_copy(update={"quantity": quantity})
     lines = [first, item("Conseil", "2", "80,00", "160,00")]
-    fixed, _ = unit_price_from_row(raw(lines, "1,00"), document(HEADER + ROWS.format(printed)))
+    fixed, _ = unit_price_from_row(invoice(lines), document(HEADER + ROWS.format(printed)))
     got = fixed.line_items[0]
     assert (got.quantity, got.unit_price) == (kept or (quantity, price))
     assert fixed.line_items[1] == lines[1]
@@ -160,7 +185,7 @@ def test_a_longer_name_keeps_its_row() -> None:
     lines = [item("Conseil", "1", "3 625,97 €", "1 877,91 €"),
              item("Conseil", "1", "100,00", "400,00"),
              item("Conseil senior", "4", "100,00", "400,00")]  # fmt: skip
-    assert unit_price_from_row(raw(lines, "1,00"), page)[1] == []
+    assert unit_price_from_row(invoice(lines), page)[1] == []
 
 
 def test_two_rows_with_the_same_amount_are_left_alone() -> None:
@@ -168,7 +193,7 @@ def test_two_rows_with_the_same_amount_are_left_alone() -> None:
         HEADER + "Conseil 2 50,00 100,00\nConseil 4 25,00 100,00\nConseil 1 30,00 30,00\n"
     )
     lines = [item("Conseil", "2", "25,00", "100,00"), item("Conseil", "1", "30,00", "30,00")]
-    assert unit_price_from_row(raw(lines, "1,00"), page)[1] == []
+    assert unit_price_from_row(invoice(lines), page)[1] == []
 
 
 def test_a_long_run_of_twin_lines_is_left_alone() -> None:
@@ -177,11 +202,11 @@ def test_a_long_run_of_twin_lines_is_left_alone() -> None:
         rows = [f"Conseil 2 {k},50 € {2 * k + 1},00 €" for k in range(10, 10 + count)]
         lines = [item("Conseil", "2", f"{k},50", f"{2 * k + 1},00") for k in range(10, 10 + count)]
         lines[3] = lines[3].model_copy(update={"unit_price": "99,99"})
-        fixed = unit_price_from_row(raw(lines, "1,00"), document(HEADER + "\n".join(rows)))
+        fixed = unit_price_from_row(invoice(lines), document(HEADER + "\n".join(rows)))
         assert len(fixed[1]) == repaired
 
 
 def test_the_rows_of_twin_lines_follow_their_order() -> None:
     page = document(HEADER + "Conseil 3 625,97 1 877,91\nConseil 4 388,54 1 554,16\n")
     lines = [item("Conseil", "4", "625,97", "1 554,16"), item("Conseil", "3", "388,54", "1 877,91")]
-    assert unit_price_from_row(raw(lines, "1,00"), page)[1] == []
+    assert unit_price_from_row(invoice(lines), page)[1] == []
