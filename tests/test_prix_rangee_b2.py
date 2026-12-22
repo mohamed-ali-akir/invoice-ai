@@ -321,3 +321,33 @@ def test_printed_decimal_quantity_is_never_replaced_by_an_integer() -> None:
     invoice = raw([item("Conseil", "1", "20,00", "30,00")], "30,00 €")
     fixed, issues = unit_price_from_row(invoice, document(page))
     assert fixed is invoice and issues == []
+
+
+def test_a_line_that_adds_up_with_a_quantity_not_on_its_row_goes_to_review() -> None:
+    """1 × 140,18 tombe juste, mais la rangée imprime 2 × 70,09 : rien n'est réécrit, un humain
+    regarde."""
+    page = HEADER + "Clavier sans fil 2 70,09 € 140,18 €\nTotal HT 140,18 €\n"
+    read = raw([item("Clavier sans fil", "1", "140,18 €", "140,18 €")], "140,18 €")
+    fixed, issues = unit_price_from_row(read, document(page))
+    assert fixed == read
+    assert [(i.code, i.field) for i in issues] == [
+        ("line_value_not_on_row", "line_items.0.quantity")
+    ]
+
+
+def test_a_net_price_not_on_the_row_of_a_gross_line_takes_the_printed_couple() -> None:
+    """Lignes TTC : 2 × 250,00 + 20 % vaut bien 600,00, mais la rangée imprime 2 × 300,00."""
+    page = HEADER + "Écran 27 pouces 2 300,00 € 600,00 €\nTotal HT 500,00 €\n"
+    read = raw([item("Écran 27 pouces", "2", "250,00 €", "600,00 €")], "500,00 €")
+    read = read.model_copy(update={"tax_rate": "20 %", "tax_amount": "100,00", "total": "600,00"})
+    assert mismatches(read) == 0  # la règle des lignes accepte la lecture
+    fixed, issues = unit_price_from_row(read, document(page))
+    assert (fixed.line_items[0].quantity, fixed.line_items[0].unit_price) == ("2", "300,00")
+    assert [i.code for i in issues] == ["unit_price_from_row"]
+
+
+def test_a_number_of_the_description_is_not_an_unread_value() -> None:
+    """Quantité 1 sous-entendue : le « 6 » de la désignation ne la contredit pas."""
+    page = HEADER + "Bordeaux carton de 6 125,00 € 125,00 €\nTotal HT 125,00 €\n"
+    read = raw([item("Bordeaux carton de 6", "1", "125,00 €", "125,00 €")], "125,00 €")
+    assert unit_price_from_row(read, document(page)) == (read, [])

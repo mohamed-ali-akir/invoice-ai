@@ -641,3 +641,102 @@ def test_without_discount_the_unit_price_is_exact() -> None:
     line = LineItem(quantity=D(1000), unit_price=D("0.354"), amount=D(350))
     invoice = Invoice(line_items=[line], subtotal=D(350), tax_rate=D(20), total=D(420))
     assert line_gap(invoice, line) == D(354)
+
+
+@pytest.mark.parametrize(
+    ("row", "quantity", "price"),
+    [
+        ("3 h 100,00 € 300,00 €", "3 h", "100,00 €"),
+        ("2,5 h 120,00 € 300,00 €", "2,5 h", "120,00 €"),
+        ("3 100,00 €/jour 300,00 €", "3", "100,00 €/jour"),
+        ("3 m² 100,00 € 20 % 300,00 €", "3 m²", "100,00 €"),
+        ("1h30 200,00 € 60,00 € 300,00 €", "1,5", "200,00 €"),
+        ("300,00 € 20 % 60,00 € 300,00 €", None, "300,00 €"),
+        ("20 % 60,00 € 300,00 €", None, "300,00 €"),
+        ("20 % 60,00 € 300,00 €", "1", "300,00 €"),
+        ("3 20 % 60,00 € 300,00 €", "3", None),
+        ("novembre 2026 300,00 €", "1", "300,00 €"),
+        ("1 300,00 €", None, "300,00 €"),
+        ("Forfait 300,00 € 20,00 300,00 €", "Forfait", "300,00 €"),
+        ("3 100,00 € 300,00 €", None, None),  # incomplète, jamais fausse
+    ],
+)
+def test_a_value_nothing_on_the_row_contradicts_is_not_a_doubt(
+    row: str, quantity: str | None, price: str | None
+) -> None:
+    """Unité recopiée, quantité ou prix que la rangée n'imprime pas : aucun autre nombre de la
+    rangée n'explique le montant, la lecture reste approuvée."""
+    page = f"Audit de sécurité {row}\nTotal HT 300,00 €\nTVA 20 % 60,00 €\nTotal TTC 360,00 €\n"
+    lines: list[Line] = [("Audit de sécurité", quantity, price, None, "300,00 €")]
+    totals = taxed("300,00 €", "20 %", "60,00 €", "360,00 €")
+    assert outcome(page, lines, totals)[:2] == ("approved", [])
+
+
+@pytest.mark.parametrize(
+    ("quantity", "price"),
+    [("6", "14,40"), ("5", "2,00"), ("9", "2,00"), ("5", "14,40"), ("1", "14,40"), ("6", "2,00")],
+)
+def test_the_vat_of_a_line_is_never_taken_for_its_price(quantity: str, price: str) -> None:
+    """6 fois la TVA d'une ligne à 20 % vaut toujours son TTC, quel que soit son prix : la
+    réparation ne la choisit pas. Lue d'emblée (6 × 2,40), elle passe : rien ne la distingue d'un
+    prix TTC."""
+    rows = """Adaptateur 10 2,00 20,00 20% 4,00 24,00
+Câble réseau 6 2,00 20% 2,40 14,40
+Total HT 32,00
+TVA 20 % 6,40
+Total TTC 38,40
+"""
+    lines: list[Line] = [
+        ("Adaptateur", "10", "2,00", None, "24,00"),
+        ("Câble réseau", quantity, price, None, "14,40"),
+    ]
+    status, _, kept = outcome(rows, lines, taxed("32,00", "20 %", "6,40", "38,40"))
+    assert status == "needs_review" or kept[1][1:3] == ("6", "2")
+
+
+@pytest.mark.parametrize("discount", ["50 %", "50%"])
+def test_the_number_of_a_percentage_is_no_quantity(discount: str) -> None:
+    """« 50 % » lu quantité 50 : 50 × 0,08 tombe juste, mais la rangée imprime 100 × 0,04."""
+    rows = f"Sachet de thé 100 0,08 € {discount} 0,04 € 4,00 €\nTotal HT 4,00 €\n"
+    lines: list[Line] = [("Sachet de thé", "50", "0,08", None, "4,00")]
+    assert outcome(rows, lines, exempt("4,00"))[:2] == ("needs_review", ["line_value_not_on_row"])
+
+
+def test_a_number_of_a_shortened_description_is_never_the_repaired_quantity() -> None:
+    """Désignation lue sans « carton de 12 » : 12 × 125 et 10 × 125 + 20 % valent 1 500."""
+    rows = """10 Bordeaux rouge carton de 12 125,00 € 1 500,00 €
+Total HT 1 250,00 €
+TVA 20 % 250,00 €
+Total TTC 1 500,00 €
+"""
+    lines: list[Line] = [("Bordeaux rouge", "7", "125,00", None, "1 500,00")]
+    status, _, kept = outcome(rows, lines, taxed("1 250,00", "20 %", "250,00", "1 500,00"))
+    assert status == "needs_review" or kept[0][1] == "1E+1", kept
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "3 12,00 € 20 % 7,20 € 43,20 €",
+        "x3 12,00 € 43,20 €",
+        "3x 12,00 € 43,20 €",
+        "3 x 12,00 € 43,20 €",
+        "3 12,00 43,20",
+        "3 12,00 36,00",
+    ],
+)
+def test_quantity_and_price_read_in_each_other_place_go_to_review(printed: str) -> None:
+    rows = f"Vis à bois {printed}\nTotal HT 36,00 €\nTVA 20 % 7,20 €\nTotal TTC 43,20 €\n"
+    totals = taxed("36,00", "20 %", "7,20", "43,20")
+    amount = "36,00" if printed.endswith("36,00") else "43,20"
+    right: list[Line] = [("Vis à bois", "3", "12,00", None, amount)]
+    swapped: list[Line] = [("Vis à bois", "12,00", "3", None, amount)]
+    assert outcome(rows, right, totals)[0] == "approved"
+    assert outcome(rows, swapped, totals)[:2] == ("needs_review", ["line_value_not_on_row"])
+
+
+def test_an_unreadable_row_goes_to_review_without_a_long_search() -> None:
+    numbers = " ".join(f"{n},17" for n in range(100, 1300))
+    rows = f"Audit de sécurité {numbers} 300,00 €\nTotal HT 300,00 €\n"
+    lines: list[Line] = [("Audit de sécurité", "3", "100,00", None, "300,00")]
+    assert outcome(rows, lines, exempt("300,00"))[0] == "needs_review"
