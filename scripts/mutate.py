@@ -22,7 +22,7 @@ tué de trop.
 
 Un second témoin lance les tests retenus sur toutes les copies à la fois, sous la charge réelle, et
 donne les durées. Un mutant est tué si un test échoue, ou si ses tests dépassent 10 fois leur durée
-(10 min au moins), et si ce verdict se reproduit sur le mutant mais pas sur le code intact :
+(30 min au moins), et si ce verdict se reproduit sur le mutant mais pas sur le code intact :
 - échec : le test en cause, relancé seul, passe sur le code intact et échoue encore sur le mutant.
   S'il passe seul sur le mutant, l'ordre ou le moment y est pour quelque chose : la même liste, dans
   le même ordre, doit passer sur le code intact puis échouer au même test sur le mutant ;
@@ -75,9 +75,9 @@ TEST_ARGS = ("-x", "-q", "-p", "no:cacheprovider", "-p", "mutate", "-m", "not ll
 THRESHOLD = 0.85
 TIMEOUT_FACTOR = 10
 """Délai d'un passage : 10 fois la durée de ses tests sous charge, `MIN_TIMEOUT_S` au moins."""
-MIN_TIMEOUT_S = 600.0
-"""Plancher large : un mutant lent mais fini, qu'aucun test ne voit, doit rester un survivant. Il ne
-coûte qu'aux boucles sans fin (aucune sur les 1 599 mutants du premier passage en CI)."""
+MIN_TIMEOUT_S = 1800.0
+"""Plancher large : un mutant lent mais fini, qu'aucun test ne voit, doit rester un survivant. Au
+moins 10 fois la durée des dix fichiers de tests de l'ancienne mesure (97 s sur un poste chargé)."""
 PARTIAL = 3
 """Code de sortie d'une mesure partielle : `grille.py` n'accepte que 0."""
 
