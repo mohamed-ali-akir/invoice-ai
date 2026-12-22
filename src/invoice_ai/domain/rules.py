@@ -28,7 +28,7 @@ from invoice_ai.domain.circuit import (
     sirens,
 )
 from invoice_ai.domain.circuit import compact as compact_id
-from invoice_ai.domain.models import Invoice, Issue, LineItem, Party, Severity
+from invoice_ai.domain.models import Invoice, Issue, Party, Severity
 from invoice_ai.domain.normalize import ISO_CURRENCIES
 
 TOLERANCE = Decimal("0.02")
@@ -226,105 +226,33 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     ]
 
 
-def _line_rates(inv: Invoice, due: Decimal) -> set[Decimal]:
-    """Taux de TVA que la facture porte. Un taux non lu se déduit de sa base et de sa TVA, ou des
-    totaux (`due` : TTC hors débours) ; s'ils ne donnent aucun taux légal (plusieurs taux sans
-    ventilation), tous sont possibles. Vide sur une facture sans TVA."""
-    legal = {rate for rate in FRENCH_VAT_RATES if rate}
-    rates = {vat.rate for vat in inv.vat_breakdown if vat.rate}
-    unread = [(vat.base, vat.amount) for vat in inv.vat_breakdown if vat.rate is None]
-    if inv.tax_rate:
-        rates.add(inv.tax_rate)
-        unread = []
-    elif not inv.vat_breakdown and inv.subtotal is not None:
-        unread = [(inv.subtotal, due - inv.subtotal)]
-    for base, tax in unread:
-        if base is None or tax is None:
-            return rates | legal
-        if tax:
-            rates |= {r for r in legal | FOREIGN_VAT_RATES if close(base * r / 100, tax)} or legal
-    return rates
-
-
-FOREIGN_VAT_RATES = frozenset(Decimal(r) for r in range(16, 28))
-"""Taux normaux des voisins européens (19 % en Allemagne, 21 % en Belgique… 27 % en Hongrie) :
-reconnus seulement quand les totaux les donnent au centime."""
-
-
-NET_PRICE_ROUNDING = Decimal("0.0025")
-"""Part du brut au-delà de laquelle un écart n'est plus l'arrondi d'un prix remisé : c'est une autre
-remise (« 5,5 % », la colonne Taux, lue pour « 5 % » sur 40 × 1,00)."""
-
-
-def _rounded_unit(line: LineItem, amount: Decimal, factor: Decimal, expected: Decimal) -> bool:
-    """Le montant est la quantité × un prix arrondi au centime, et redonne le calcul une fois
-    divisé par `factor`, à un demi-centime près par unité (plus un pour la remise)."""
-    if not line.quantity or line.unit_price is None:
+def _line_incl_vat(inv: Invoice, expected: Decimal, amount: Decimal) -> bool:
+    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne
+    est quantité × PU × (1 + taux légal), et la somme des lignes vaut le TTC."""
+    amounts = [line.amount for line in inv.line_items]
+    if inv.total is None or any(a is None for a in amounts):
         return False
-    cents = amount / line.quantity * 100
-    rounding = (abs(line.quantity) + 1) * Decimal("0.005")
-    if line.discount:
-        rounding = min(rounding, abs(line.quantity * line.unit_price) * NET_PRICE_ROUNDING)
-    return cents == cents.to_integral_value() and abs(amount / factor - expected) <= rounding
-
-
-def gross_line_rates(inv: Invoice) -> set[Decimal]:
-    """Taux de TVA compris dans les montants des lignes : ceux de la facture si la somme des lignes
-    vaut le TTC, aucun si les lignes sont en HT."""
-    amounts = [item.amount for item in inv.line_items if item.amount is not None]
-    if inv.total is None or len(amounts) < len(inv.line_items):
-        return set()
-    due = inv.total - (-1 if inv.total < 0 else 1) * (inv.disbursements or Decimal(0))
-    summed = sum(amounts, Decimal(0))
-    return _line_rates(inv, due) if close(summed, inv.total) or close(summed, due) else set()
-
-
-def _line_incl_vat(
-    line: LineItem, expected: Decimal, amount: Decimal, gross_rates: set[Decimal]
-) -> bool:
-    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne est
-    le calcul HT × (1 + un taux de la facture), arrondi au total ou d'abord au prix unitaire
-    (5 × 152,08, soit 138,25 + 10 %). Seulement les taux de la facture : à n'importe quel taux
-    légal, un prix faux de 10 ou de 20 % tomberait juste."""
-    adjusted = bool(line.discount or line.charge)
-    return any(
-        close(expected * factor, amount)
-        or (not adjusted and _rounded_unit(line, amount, factor, expected))
-        for factor in (1 + rate / 100 for rate in gross_rates)
-    )
-
-
-def line_gap(
-    inv: Invoice, line: LineItem, gross_rates: set[Decimal] | None = None
-) -> Decimal | None:
-    """Quantité × prix − remise + frais, quand ce calcul contredit le montant lu ; None si la
-    ligne tombe juste (en HT ou en TTC) ou s'il lui manque une valeur. `gross_rates` :
-    `gross_line_rates(inv)`, à passer quand toutes les lignes sont contrôlées d'affilée."""
-    if gross_rates is None:
-        gross_rates = gross_line_rates(inv)
-    if line.quantity is None or line.unit_price is None or line.amount is None:
-        return None
-    expected = (
-        line.quantity * line.unit_price
-        - (line.discount or Decimal(0))
-        + (line.charge or Decimal(0))
-    )
-    if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
-        # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
-        expected = -expected
-    if close(expected, line.amount) or _line_incl_vat(line, expected, line.amount, gross_rates):
-        return None
-    if line.discount and _rounded_unit(line, line.amount, Decimal(1), expected):
-        return None  # remise appliquée au prix unitaire, arrondi avant la multiplication
-    return expected
+    if not close(sum((a for a in amounts if a is not None), Decimal(0)), inv.total):
+        return False
+    return any(close(expected * (1 + rate / 100), amount) for rate in FRENCH_VAT_RATES if rate)
 
 
 def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     issues = []
-    gross_rates = gross_line_rates(inv)
     for i, line in enumerate(inv.line_items):
-        expected = line_gap(inv, line, gross_rates)
-        if expected is not None:
+        if line.quantity is None or line.unit_price is None or line.amount is None:
+            continue
+        expected = (
+            line.quantity * line.unit_price
+            - (line.discount or Decimal(0))
+            + (line.charge or Decimal(0))
+        )
+        if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
+            # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
+            expected = -expected
+        if not close(expected, line.amount) and _line_incl_vat(inv, expected, line.amount):
+            continue
+        if not close(expected, line.amount):
             minus = f" − remise {line.discount}" if line.discount is not None else ""
             minus += f" + frais {line.charge}" if line.charge is not None else ""
             issues.append(

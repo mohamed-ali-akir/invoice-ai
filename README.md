@@ -129,7 +129,7 @@ ollama pull qwen2.5:7b
 Générer des factures de test, les traiter en ligne de commande, puis ouvrir l'interface :
 
 ```bash
-.venv/Scripts/invoice-ai synth --n 20 --out data/synth
+.venv/Scripts/invoice-ai synth --n 20 --out data/synth    # --french : avoirs, acomptes, soldes, plusieurs taux, mentions légales
 .venv/Scripts/invoice-ai process data/synth/inv-0001.pdf --json
 .venv/Scripts/invoice-ai user add alice --role approver --data data/app   # mot de passe demandé
 .venv/Scripts/invoice-ai serve --port 8000          # http://localhost:8000
