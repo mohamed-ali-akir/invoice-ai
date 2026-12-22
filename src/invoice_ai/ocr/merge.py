@@ -2,9 +2,12 @@
 
 Tesseract lit la page de deux façons. La mise en page automatique (`--psm 3`) donne l'ordre de
 lecture et les lignes, mais saute des blocs entiers (les totaux) et des chiffres seuls dans leur
-colonne (la quantité « 1 »). Le texte épars (`--psm 11`) les retrouve, sans ordre ni lignes. La
-première lecture fait foi pour l'ordre ; la seconde la confirme, la corrige là où elle est plus
-sûre, et la complète.
+colonne (la quantité « 1 »). Le texte épars (`--psm 11`) les retrouve, sans ordre ni lignes.
+
+La seconde lecture complète la page et la fait douter ; elle ne rassure jamais. Les deux lectures
+sont le même moteur sur la même image : elles se trompent souvent ensemble, et leur accord ne prouve
+rien. Un mot n'est donc jamais plus sûr qu'il ne l'était dans la première lecture, au même endroit
+et avec le même texte.
 """
 
 from __future__ import annotations
@@ -26,16 +29,16 @@ ADDED_CONFIDENCE = 0.6
 le plus souvent une tache ou un logo."""
 RIVAL = 0.5
 """Confiance à partir de laquelle une lecture contraire fait douter d'un nombre."""
-DISPUTED = 0.3
-"""Confiance d'un nombre que les deux lectures écrivent autrement : sous le seuil d'ancrage, il est
-donc relu (`ocr.reread`), et montré à un humain s'il n'est pas confirmé. Bien en dessous : la
-confiance d'une valeur est la moyenne de ses mots, un seul mot contesté doit suffire à la baisser."""
+DISPUTED = 0.0
+"""Confiance d'un mot que seule la seconde lecture écrit ainsi, ou d'un nombre qu'elle contredit.
+Nulle : l'ancrage rend douteuse toute valeur qui en contient un (`domain.grounding`)."""
+MAX_WORDS = 2000
+"""Au-delà, la seconde lecture est ignorée : la fusion compare chaque cellule à tous ses mots, et une
+vraie page en porte dix fois moins."""
 _DIGIT = re.compile(r"\d")
 _READABLE = re.compile(r"\w")
-_WELL_FORMED = re.compile(
-    r"(?<![\w.,/\-−])(?:[-−]?\d{1,3}(?:[ .,']?\d{3})*[.,]\d{2}|\d{2}([/.-])\d{2}\1\d{4})(?![\w.,/])"
-)
 _EDGES = " |[]_—.,;:"
+_SIGNS = frozenset("-−–")
 
 
 def _right(box: BBox) -> int:
@@ -93,68 +96,59 @@ def cells(words: Iterable[OcrWord]) -> list[Words]:
     return found
 
 
-def well_formed(cell: Words) -> set[int]:
-    """Mots (`id`) d'une cellule qui écrivent un montant ou une date bien formés. Deux lectures du
-    même moteur se trompent souvent ensemble : leur accord ne rend sûr que ce qu'un calcul ou un
-    calendrier recoupe ensuite. Une référence (« Z35481 » lu deux fois « 235481 ») et un nombre
-    privé de sa virgule restent douteux."""
-    text, spans = "", []
-    for word in cell:
-        spans.append((len(text), len(text) + len(word.text)))
-        text += word.text + " "
-    found = [match.span() for match in _WELL_FORMED.finditer(text)]
-    return {
-        id(word)
-        for word, (start, end) in zip(cell, spans, strict=True)
-        if any(start < b and a < end for a, b in found)
-    }
+def _same_place(word: OcrWord, mine: Words, theirs: Words) -> tuple[Words, Words]:
+    """Ce que les deux lectures écrivent là où se trouve ce mot de `mine`, coupures comprises."""
+    other = [r for r in theirs if _overlap(r, word)]
+    return [w for w in mine if any(_overlap(w, r) for r in other)], other
 
 
-def _disputed(word: OcrWord, rivals: Words, mine: Words) -> OcrWord:
-    """Le mot, rendu douteux si l'autre lecture écrit autre chose au même endroit et que l'une des
-    deux y voit un chiffre : chiffre, signe, virgule ou longueur, tout écart compte. Seules une
-    coupure différente et la ponctuation des bords n'en sont pas un."""
-    other = [r for r in rivals if _overlap(r, word)]
-    if not other:
-        return word
-    ours = [w for w in mine if any(_overlap(w, r) for r in other)]
-    written, read = _text(ours).strip(_EDGES), _text(other).strip(_EDGES)
-    if written == read or not (_DIGIT.search(written) or _DIGIT.search(read)):
-        return word
-    return _doubtful(word)
+def _agree(ours: Words, theirs: Words) -> bool:
+    return _text(ours).strip(_EDGES) == _text(theirs).strip(_EDGES)
 
 
 def _doubtful(word: OcrWord) -> OcrWord:
-    return replace(word, confidence=min(word.confidence, DISPUTED))
-
-
-def _alone(word: OcrWord) -> OcrWord:
-    """Un nombre que la seconde lecture est seule à voir : rien ne l'a confirmé."""
-    return _doubtful(word) if _DIGIT.search(word.text) else word
+    return replace(word, confidence=DISPUTED)
 
 
 def _settle(cell: Words, facing: Words) -> Words:
     """La cellule après confrontation avec ce que l'autre lecture voit au même endroit."""
-    if not facing:
+    if not facing or _text(cell) == _text(facing):
         return cell
-    if _text(cell) == _text(facing):
-        settled = []
-        agreed = well_formed(cell)
-        for word in cell:
-            if id(word) not in agreed:
-                settled.append(word)
-                continue
-            same = [f.confidence for f in facing if _inside(f, word.bbox)]
-            confidence = max(word.confidence, min(same, default=0.0))
-            settled.append(replace(word, confidence=confidence))
-        return settled
+    settled = []
     if _DIGIT.search(_text(facing)) and _sureness(facing) > _sureness(cell):
         # Un mot que l'autre lecture n'a pas vu reste : l'étiquette « Facture n° », le « - » d'un
         # montant négatif.
-        unseen = [w for w in cell if not any(_overlap(w, f) for f in facing)]
-        return unseen + [_disputed(replace(f, line=cell[0].line), cell, facing) for f in facing]
-    sure = [f for f in facing if f.confidence >= RIVAL]
-    return [_disputed(word, sure, cell) for word in cell]
+        settled += [w for w in cell if not any(_overlap(w, f) for f in facing)]
+        for word in facing:
+            ours, first = _same_place(word, facing, cell)
+            sure = min((w.confidence for w in first), default=DISPUTED)
+            agreed = bool(first) and _agree(ours, first)
+            confidence = sure if agreed else DISPUTED
+            settled.append(replace(word, confidence=confidence, line=cell[0].line))
+    else:
+        rivals = [f for f in facing if f.confidence >= RIVAL]
+        for word in cell:
+            ours, other = _same_place(word, cell, rivals)
+            number = _DIGIT.search(_text(ours) + _text(other))
+            disputed = other and number and not _agree(ours, other)
+            settled.append(_doubtful(word) if disputed else word)
+        facing = rivals
+    return _completed(settled, [f for f in facing if not any(_overlap(f, w) for w in cell)])
+
+
+def _completed(words: Words, extra: Words) -> Words:
+    """Un chiffre ou un signe que la première lecture n'a pas vu change le nombre qu'il touche :
+    « 120,00 » était peut-être « 1 120,00 » ou « - 120,00 »."""
+    extra = [e for e in extra if _DIGIT.search(e.text) or e.text in _SIGNS]
+
+    def touched(word: OcrWord) -> bool:
+        return any(
+            max(word.bbox.left - _right(e.bbox), e.bbox.left - _right(word.bbox))
+            <= CELL_GAP * word.bbox.height
+            for e in extra
+        )
+
+    return [_doubtful(w) if _DIGIT.search(w.text) and touched(w) else w for w in words]
 
 
 def _distance(line: Words, box: BBox) -> float | None:
@@ -173,7 +167,8 @@ def _place(lines: list[Words], cell: Words) -> None:
     box = _around(cell)
     gaps = [(gap, i) for i, line in enumerate(lines) if (gap := _distance(line, box)) is not None]
     if gaps:
-        lines[min(gaps)[1]] += cell
+        line = min(gaps)[1]
+        lines[line] = _completed(lines[line], cell) + cell
         return
     above = [(_bottom(_around(line)), i) for i, line in enumerate(lines)]
     above = [(bottom, i) for bottom, i in above if bottom <= box.top + box.height / 2]
@@ -181,7 +176,9 @@ def _place(lines: list[Words], cell: Words) -> None:
 
 
 def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord, ...]:
-    """Mots de la première lecture, confirmés, corrigés et complétés par la seconde."""
+    """Mots de la première lecture, contrôlés et complétés par la seconde."""
+    if max(len(first), len(second)) > MAX_WORDS:
+        return tuple(first)
     lines: dict[int, Words] = {}
     used: set[int] = set()
     for cell in cells(first):
@@ -199,8 +196,8 @@ def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord,
     placed = [lines[number] for number in sorted(lines)]
     for cell in sorted(cells(missed), key=lambda c: (_around(c).top, _around(c).left)):
         sure = sum(w.confidence for w in cell) / len(cell) >= ADDED_CONFIDENCE
-        if sure and _READABLE.search(_text(cell)):
-            _place(placed, [_alone(word) for word in cell])
+        if sure and (_READABLE.search(_text(cell)) or cell[0].text in _SIGNS):
+            _place(placed, [_doubtful(word) for word in cell])
     return tuple(
         replace(w, line=n)
         for n, line in enumerate(placed)

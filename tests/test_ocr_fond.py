@@ -107,7 +107,6 @@ def test_degraded_scans_of_the_grid_lot_are_read_better_once_relit(
 
     whole = found(True)
     monkeypatch.setattr(loader, "merge", lambda first, _: first)
-    monkeypatch.setattr(loader, "confirm", lambda words, *_: words)
     monkeypatch.setattr(loader, "check_identifiers", lambda words: words)
     before, after = found(False), found(True)
     assert after >= 40 and after - before >= 6 and whole >= 40, (before, after, whole)

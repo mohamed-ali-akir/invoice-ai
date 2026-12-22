@@ -3,9 +3,8 @@
 PDF : chaque page est lue à sa façon. Page à couche texte : lecture directe ; Tesseract ne relit la
 page rendue que si elle porte un IBAN ou un n° de TVA, pour vérifier qu'il est bien dessiné
 (`ocr.crosscheck`). Page scannée ou image : rastérisation, prétraitement, deux lectures de
-Tesseract réunies (`ocr.merge`), mots douteux relus (`ocr.reread`), identifiants contrôlés par leur
-clé (`ocr.checksum`). Les limites de `ocr.limits` sont vérifiées avant tout rendu : un dépassement
-lève `OcrLimitError`.
+Tesseract réunies (`ocr.merge`), identifiants contrôlés par leur clé (`ocr.checksum`). Les limites
+de `ocr.limits` sont vérifiées avant tout rendu : un dépassement lève `OcrLimitError`.
 """
 
 from __future__ import annotations
@@ -23,12 +22,10 @@ from invoice_ai.ocr.limits import OcrLimitError, check_frame_count, check_image_
 from invoice_ai.ocr.merge import merge
 from invoice_ai.ocr.pdf import check_limits, read_pages
 from invoice_ai.ocr.preprocess import Gray, PreprocessOptions, prepare, to_gray
-from invoice_ai.ocr.reread import confirm
 from invoice_ai.ocr.settings import TesseractSettings
 from invoice_ai.ocr.tesseract import (
     PAGE_LAYOUT,
     SPARSE_TEXT,
-    WORD_LIST,
     run_tesseract,
     words_from_data,
 )
@@ -141,7 +138,7 @@ def _ocr_page(
         return words_from_data(run_tesseract(picture, settings, config))
 
     def read_again(picture: Gray, config: str) -> tuple[OcrWord, ...]:
-        """Lecture de contrôle : trop longue, elle ne confirme rien, la première reste seule."""
+        """Lecture de contrôle : trop longue, elle est ignorée, la première reste seule."""
         try:
             return read(picture, config)
         except OcrLimitError:
@@ -150,10 +147,7 @@ def _ocr_page(
     with ThreadPoolExecutor(1) as pool:
         sparse = pool.submit(read_again, prepared.ocr, SPARSE_TEXT)
         layout = read(prepared.ocr, PAGE_LAYOUT)
-        merged = merge(layout, sparse.result())
-    images = (prepared.display, prepared.ocr)
-    words = confirm(merged, images, lambda sheet: read_again(sheet, WORD_LIST))
-    words = check_identifiers(words)
+        words = check_identifiers(merge(layout, sparse.result()))
     height, width = prepared.display.shape
     page = OcrPage(number=number, width=width, height=height, words=words)
     return page, Image.fromarray(prepared.display)

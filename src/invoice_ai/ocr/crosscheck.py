@@ -61,6 +61,7 @@ _WEAK_KEY: dict[str, frozenset[int]] = {
 pour MT à 19 % pour BG), avec le nombre de chiffres de leur n° de TVA. Un jeton collé
 (« DE811128135 ») de la bonne longueur est relu : c'est la forme qu'un fraudeur choisit, et une
 relecture en trop ne coûte que 0,4 s. Une forme espacée ou découpée demande une preuve de plus."""
+_STRONG_KEY = frozenset({"FR", "BE", "LU"})
 _VAT_WORD = re.compile(r"\b(?:TVA|VAT|USt|IVA|BTW|MwSt)\b", re.I)
 _GROUPS = re.compile(r"[0-9A-Z]+")
 _MIN_IBAN = 15
@@ -183,12 +184,10 @@ def _confusable(a: str, b: str) -> bool:
 
 
 def is_proven_vat(value: str) -> bool:
-    """N° de TVA dont la clé juste prouve la lecture. Exclus : pays à clé faible, Pays-Bas (les deux
-    derniers chiffres n'y sont pas couverts) et clé française à lettres (une lettre lue pour un
-    chiffre y passe une fois sur onze)."""
-    if value[:2] in _WEAK_KEY or value[:2] == "NL":
-        return False
-    return std_vat.is_valid(value) and (value[:2] != "FR" or value[2:4].isdigit())
+    """N° de TVA dont la clé juste prouve la lecture : France (clé en chiffres), Belgique et
+    Luxembourg. Mesuré, deux chiffres faux y passent moins d'une fois sur cent, contre 8 à 12 %
+    pour l'Allemagne, l'Autriche, la Grèce, l'Italie ou la Suède."""
+    return value[:2] in _STRONG_KEY and value[2:].isdigit() and std_vat.is_valid(value)
 
 
 def _is_identifier(value: str) -> bool:

@@ -18,8 +18,7 @@ PAGE_LAYOUT = "--oem 1 --psm 3"
 """Mise en page automatique : lignes et ordre de lecture."""
 SPARSE_TEXT = "--oem 1 --psm 11"
 """Texte épars : le plus de texte possible, sans ordre."""
-WORD_LIST = "--oem 1 --psm 6"
-"""Un bloc de lignes : la page des mots à relire (`ocr.reread`)."""
+
 _PYTESSERACT_TIMEOUT = "Tesseract process timeout"
 """Message exact de la `RuntimeError` levée par pytesseract quand `timeout` est dépassé."""
 _Q_BEFORE_ZERO = re.compile(r"(?<=FAC|INV)Q(?=[O0])")
