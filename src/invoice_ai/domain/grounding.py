@@ -278,11 +278,14 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
     que toute autre ligne de la facture, porter le montant lu, rester dans sa page, et les rangées
     retenues doivent suivre l'ordre des lignes. Deux montants permutés mènent chacun à la rangée
     de l'autre ligne : rien n'est réparé, le contrôle de la ligne les envoie en révision.
+    Des lignes de même désignation (« Conseil » trois fois) ne se distinguent qu'au montant :
+    `_twin_rows` et `_proven` demandent alors davantage.
     Seulement si le sous-total est lu et que toutes les lignes ont un montant (somme recoupée)."""
     if not raw.subtotal or not all(line.amount for line in raw.line_items):
         return raw, []
     rows = [row for page in document.pages for row in page.lines()]
     owned = _owned_rows(raw.line_items, rows)
+    twins = _twin_rows(raw.line_items, rows, owned)
     rates = _vat_rates(raw)
     language = raw.language
     issues: list[Issue] = []
@@ -292,6 +295,10 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
         row = owned[k]
         if row is not None and _in_order(owned, k):
             found = _printed_quantity_and_price(line, rows[row], language, rates)
+        elif (row := twins[k]) is not None and _in_order(twins, k):
+            found = _printed_quantity_and_price(line, rows[row], language, rates)
+            if found is not None and not _proven(line, rows[row], *found, language):
+                found = None
         if found is None:
             lines.append(line)
             continue
@@ -339,6 +346,95 @@ def _owned_rows(items: list[RawLineItem], rows: list[list[OcrWord]]) -> list[int
                 hits.append(r)
         owned.append(hits[0] if len(hits) == 1 else None)
     return owned
+
+
+MAX_TWINS = 30
+"""Au-delà, les lignes de même désignation restent telles quelles : chacune est cherchée dans toutes
+les rangées."""
+
+
+def _twin_rows(
+    items: list[RawLineItem], rows: list[list[OcrWord]], owned: list[int | None]
+) -> list[int | None]:
+    """`owned`, complété pour les lignes de même désignation : l'unique rangée qui porte toute la
+    désignation, aucune autre aussi bien, et le montant de la ligne."""
+    wanted = [_description_words(item.description) for item in items]
+    found = list(owned)
+    for k, item in enumerate(items):
+        if not wanted[k] or not 1 < wanted.count(wanted[k]) <= MAX_TWINS or not item.amount:
+            continue
+        hits = []
+        for r, row in enumerate(rows):
+            present = {w for word in row for w in _description_words(word.text)}
+            whole = wanted[k] <= present and not any(
+                wanted[k] < other <= present for other in wanted
+            )
+            if whole and locate_all(item.amount, row)[0] >= 1.0:
+                hits.append(r)
+        found[k] = hits[0] if len(hits) == 1 else None
+    # Une seule sans rangée : une désignation a pu être donnée à la ligne d'une autre.
+    return [
+        r if all(found[j] is not None for j, w in enumerate(wanted) if w == wanted[k]) else None
+        for k, r in enumerate(found)
+    ]
+
+
+CURRENCY = re.compile(r"[€$£]|EUR|USD|GBP|CHF|CAD")
+CURRENCY_MARK = re.compile(r"[€$£]|(?<![^\W\d_])[A-Z]{3}(?![^\W\d_])")
+
+
+def _proven(
+    line: RawLineItem,
+    row: list[OcrWord],
+    quantity: str,
+    price: str,
+    language: Language | None,
+) -> bool:
+    """Le couple d'une ligne jumelle est sûr si la rangée ne porte rien d'autre, dans cet ordre, que
+    désignation, quantité, prix, montant (et un taux en %), et si la lecture le confirme.
+    Une colonne de plus (TVA, TTC, remise, avancement) ferait tomber juste un faux couple ; une devise
+    avant le prix désigne un tarif imprimé à la place de la quantité (« 15 € 3,25 h »)."""
+
+    def num(text: str | None) -> Decimal | None:
+        return parse_amount(text, language).value if text else None
+
+    words = [word.text for word in row]
+    first = next((i for i, word in enumerate(words) if _description_words(word)), len(words))
+    rest = words[first:]
+    for word in (line.description or "").split():  # « RJ45 3 m » : ces chiffres-là sont compris
+        if word in rest:
+            rest.remove(word)
+    numbers = [
+        k
+        for k, word in enumerate(rest)
+        if re.search(r"\d", word) and "%" not in word and rest[k + 1 : k + 2] != ["%"]
+    ]
+    shares = {_percent(m) for m in re.findall(r"[\d.,]+ ?%", " ".join(rest))}
+    couple = f"{quantity} {price}".split()
+    printed = [rest[k].rstrip("€$£") for k in numbers]
+    if printed[: len(couple)] != couple or num(" ".join(printed[len(couple) :])) != num(
+        line.amount
+    ):
+        return False
+    if CURRENCY_MARK.search(" ".join(rest[: numbers[1]])):
+        return False
+    glued, amount = num(f"{quantity} {price}"), abs(num(line.amount) or Decimal(0))
+    percents = [share for share in shares if share]
+    parts = [*percents, *(100 - share for share in percents)]
+    if glued and any(abs(glued * part / 100 - amount) <= Decimal("0.01") for part in parts):
+        return False  # « 3 600,00 € 50 % 1 800,00 € » : un marché ou un prix remisé, pas 3 × 600,00
+    count = num(re.sub(r"[^\d.,]+$", "", line.quantity or ""))  # sans son unité : « 0,75 h »
+    unit = num(line.unit_price)
+    if num(quantity) != num(price) and (count == num(price) or unit == num(quantity)):
+        return False  # une valeur lue à la place de l'autre : l'ordre est contesté
+    if unit is not None and unit == glued:
+        # Les deux, collés (« 3 625,97 € 1 877,91 € »), si une devise suit le prix et le montant :
+        # sinon « 12 150,00 m² » est un tarif et une surface.
+        last = numbers[len(couple) - 1]
+        after = re.sub(r"^[\d.,]+", "", rest[last]) or rest[last + 1]
+        end = re.sub(r"^[\d.,]+", "", rest[-1])
+        return all(CURRENCY.fullmatch(mark) for mark in (after, end))
+    return count == num(quantity) or unit == num(price)
 
 
 def _in_order(owned: list[int | None], k: int) -> bool:

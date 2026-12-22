@@ -191,6 +191,82 @@ def test_swap_between_lines_with_the_same_description_is_left_for_review() -> No
     assert fixed is invoice and issues == []
 
 
+def test_lines_with_the_same_description_are_told_apart_by_their_amount() -> None:
+    """Essai B2 du 21/12/2026 : cinq PDF propres bloqués, tous avec deux ou trois lignes de même
+    désignation (« Prestation de conseil » trois fois, doc-0094)."""
+    page = HEADER + ("Écran 27 pouces 3 625,97 € 1 877,91 €\n"
+                     "Prestation de conseil 1 542,07 € 542,07 €\n"
+                     "Prestation de conseil 4 388,54 € 1 554,16 €\n"
+                     "Prestation de conseil 4 628,38 € 2 513,52 €\n")  # fmt: skip
+    invoice = raw([item("Écran 27 pouces", "1", "3 625,97 €", "1 877,91 €"),
+                   item("Prestation de conseil", "1", "542,07 €", "542,07 €"),
+                   item("Prestation de conseil", "1", "4 388,54 €", "1 554,16 €"),
+                   item("Prestation de conseil", "4", "388,54 €", "2 513,52 €")],
+                  "6 487,66 €")  # fmt: skip
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert [(x.quantity, (x.unit_price or "").rstrip(" €")) for x in fixed.line_items] == [
+        ("3", "625,97"), ("1", "542,07"), ("4", "388,54"), ("4", "628,38"),
+    ]  # fmt: skip
+    assert len(issues) == 3 and mismatches(fixed) == 0
+
+
+def test_same_description_and_same_amount_stay_for_review() -> None:
+    page = HEADER + "Câble 2 50,00 € 100,00 €\nCâble 4 25,00 € 100,00 €\n"
+    invoice = raw([item("Câble", "1", "2 50,00", "100,00"),
+                   item("Câble", "1", "4 25,00", "100,00")], "200,00 €")  # fmt: skip
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
+def test_a_name_given_to_two_lines_blocks_the_repair_of_both() -> None:
+    """Relecture de la PR 69 (lot, doc-0004) : « Eau minérale » lue « Travaux », et la vraie
+    ligne Travaux en quantité collée. La réparer laisserait passer la désignation fausse."""
+    page = HEADER + "Eau minérale 2 40,00 € 80,00 €\nTravaux 2 300,97 € 601,94 €\n"
+    invoice = raw([item("Travaux", "2", "40,00", "80,00"),
+                   item("Travaux", "1", "2 300,97", "601,94")], "681,94 €")  # fmt: skip
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == [] and mismatches(fixed) == 1
+
+
+def test_a_line_printed_twice_with_other_numbers_is_left_for_review() -> None:
+    page = HEADER + "Câble 2 50,00 € 100,00 €\nCâble 4 25,00 € 100,00 €\n"
+    invoice = raw([item("Câble", "1", "50,00", "100,00")], "100,00 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
+def test_a_missing_quantity_or_price_is_taken_from_the_row() -> None:
+    page = HEADER + "Câble 2 50,00 € 100,00 €\nÉcran 3 879,13 € 2 637,39 €\n"
+    lines = [item("Câble", "2", "50,00", "100,00").model_copy(update={"unit_price": None}),
+             item("Écran", "3", "3 879,13", "2 637,39").model_copy(update={"quantity": None})]  # fmt: skip
+    fixed, _ = unit_price_from_row(raw(lines, "2 737,39 €"), document(page))
+    assert [(x.quantity, x.unit_price) for x in fixed.line_items] == [
+        ("2", "50,00"), ("3", "879,13"),
+    ]  # fmt: skip
+
+
+def test_a_glued_rate_between_quantity_and_price_does_not_block_the_repair() -> None:
+    page = HEADER + "Câble 2 20% 879,13 € 1 758,26 €\n"
+    fixed, _ = unit_price_from_row(raw([item("Câble", "1", "2 879,13", "1 758,26")], "1 758,26 €"),
+                                   document(page))  # fmt: skip
+    assert (fixed.line_items[0].quantity, fixed.line_items[0].unit_price) == ("2", "879,13")
+
+
+def test_a_decimal_quantity_is_never_swapped_with_the_price() -> None:
+    page = HEADER + "Conseil 12,50 25,00 € 312,50 €\n"
+    invoice = raw([item("Conseil", "12,50", "30,00", "312,50")], "312,50 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
+def test_the_amount_itself_is_never_taken_for_the_price() -> None:
+    """« 1 900,00 € » dont le modèle n'a lu que « 900,00 » : pas 1 × 900,00."""
+    page = HEADER + "Pose 1 900,00 €\n"
+    invoice = raw([item("Pose", "3", "900,00", "900,00")], "1 900,00 €")
+    fixed, issues = unit_price_from_row(invoice, document(page))
+    assert fixed is invoice and issues == []
+
+
 def test_swap_among_three_lines_is_left_for_review() -> None:
     page = HEADER + ("Alpha 2 50,00 € 100,00 €\nBeta 3 40,00 € 120,00 €\n"
                      "Gamma 1 30,00 € 30,00 €\n")  # fmt: skip
@@ -245,3 +321,10 @@ def test_printed_decimal_quantity_is_never_replaced_by_an_integer() -> None:
     invoice = raw([item("Conseil", "1", "20,00", "30,00")], "30,00 €")
     fixed, issues = unit_price_from_row(invoice, document(page))
     assert fixed is invoice and issues == []
+
+
+def test_a_number_of_the_description_is_not_an_unread_value() -> None:
+    """Quantité 1 sous-entendue : le « 6 » de la désignation ne la contredit pas."""
+    page = HEADER + "Bordeaux carton de 6 125,00 € 125,00 €\nTotal HT 125,00 €\n"
+    read = raw([item("Bordeaux carton de 6", "1", "125,00 €", "125,00 €")], "125,00 €")
+    assert unit_price_from_row(read, document(page)) == (read, [])
