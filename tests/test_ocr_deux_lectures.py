@@ -26,9 +26,12 @@ from invoice_ai.domain.patterns import fill_missing_ids
 from invoice_ai.domain.rules import RuleContext, validate
 from invoice_ai.ocr import loader
 from invoice_ai.ocr.checksum import PROVEN, check_identifiers
-from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, merge
+from invoice_ai.ocr.crosscheck import is_proven_vat
+from invoice_ai.ocr.limits import OcrLimitError
+from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, RIVAL, merge
 from invoice_ai.ocr.preprocess import Gray
 from invoice_ai.ocr.reread import CONFIRMED, MAX_DOUBTS, PAD, ROW, confirm
+from invoice_ai.ocr.settings import MAX_IMAGE_PIXELS
 from invoice_ai.ocr.tesseract import PAGE_LAYOUT, SPARSE_TEXT
 from tests.test_ocr import needs_tesseract
 
@@ -131,11 +134,32 @@ def test_a_better_read_value_never_erases_its_label() -> None:
     assert merged[-1].confidence <= DISPUTED  # contredite : relue, ou montrée à un humain
 
 
-def test_agreement_gives_the_better_confidence() -> None:
-    merged = merge(row("FAC-12", 0, 0, conf=0.5), row("FAC-12", 0, 0, conf=0.9))
-    assert [w.confidence for w in merged] == [0.9]
-    merged = merge(row("FAC-12", 0, 0, conf=0.9), row("FAC-12", 0, 0, conf=0.5))
-    assert [w.confidence for w in merged] == [0.9]
+@pytest.mark.parametrize(
+    ("text", "sound"),
+    [
+        ("1 234,56", True),
+        ("1234.56", True),
+        ("-540,00", True),
+        ("31,544.10", True),
+        ("11/06/2027", True),
+        ("235481-92", False),  # « Z35481-92 », le Z lu 2 par les deux lectures
+        ("5470827", False),  # « S470827 »
+        ("2603645", False),  # « 26036,45 »
+        ("11062027", False),
+        ("FAC-12", False),
+        ("11/06.2027", False),
+    ],
+)
+def test_agreement_makes_sure_only_what_a_calculation_can_check(text: str, sound: bool) -> None:
+    """Deux lectures du même moteur se trompent ensemble : une référence reste douteuse."""
+    n = len(text.split())
+    merged = merge(row(text, 0, 0, conf=0.5), row(text, 0, 0, conf=0.9))
+    assert [w.confidence for w in merged] == [0.9 if sound else 0.5] * n
+    merged = merge(row(text, 0, 0, conf=0.9), row(text, 0, 0, conf=0.5))
+    assert [w.confidence for w in merged] == [0.9] * n
+    read = reader(*[token for token in text.split() for _ in range(2)])
+    checked = confirm(row(text, 0, 0, conf=0.5), (PAGE, PAGE), read)
+    assert [w.confidence for w in checked] == [CONFIRMED if sound else 0.5] * n
 
 
 @pytest.mark.parametrize(
@@ -143,8 +167,12 @@ def test_agreement_gives_the_better_confidence() -> None:
     [
         ("FA-2025-00210", "FA-2025-00216", 0.86, True),
         ("FA-2025-00210", "FA-2025-00216", 0.30, False),  # lecture contraire trop faible
-        ("04.04,2026", "04.04.2026", 0.86, False),  # ponctuation seule
-        ("FA-2025-0021", "FA-2025-00210", 0.86, False),  # coupure différente
+        ("31,544.10", "31,54410", 0.94, True),
+        ("FAC07301", "FACO301", 0.93, True),
+        ("-540,00", "540,00", 0.9, True),
+        ("12345,60", "2345,60", 0.9, True),
+        ("04.04,2026", "04.04.2026", 0.86, True),
+        ("1234,56|", "1234,56", 0.86, False),  # filet du tableau
         ("Total", "Tutal", 0.86, False),
     ],
 )
@@ -155,6 +183,50 @@ def test_two_sure_readings_that_disagree_on_a_number_are_a_doubt(
         [word] = merge(row(first, 0, 0, conf=a), row(second, 0, 0, conf=b))
         assert word.confidence == DISPUTED if disputed else word.confidence in (a, b), word
     assert DISPUTED < OCR_THRESHOLD
+
+
+def test_a_number_is_never_sure_against_the_other_reading() -> None:
+    """Porte : une valeur sûre l'était déjà dans la première lecture, sans contradiction sérieuse,
+    ou bien les deux lectures écrivent le même montant ou la même date."""
+    rng = random.Random(8)
+    values = ["31,544.10", "1234,56", "-540,00", "FAC07301", "REQ0001931", "S322586", "11/06/2027"]
+    for _ in range(4000):
+        true = rng.choice(values)
+        i = rng.randrange(len(true))
+        wrong = true[:i] + rng.choice(["", *"0123456789OSBIl.,-"]) + true[i + 1 :]
+        a, b = rng.sample([true, wrong], 2) if rng.random() < 0.8 else (true, true)
+        if not a or not b:
+            continue
+        sure_a, sure_b = rng.uniform(0.3, 0.97), rng.uniform(0.3, 0.97)
+        merged = merge(row(a, 0, 0, conf=sure_a), row(b, 0, 0, conf=sure_b))
+        for word in merged:
+            if word.confidence >= OCR_THRESHOLD and any(c.isdigit() for c in word.text):
+                same = a.strip(".,-") == b.strip(".,-")
+                assert word.text in (a, b) and (same or sure_a >= OCR_THRESHOLD), (a, b, merged)
+                assert same or sure_b < RIVAL, (a, sure_a, b, sure_b, merged)
+
+
+def test_a_number_seen_by_the_second_reading_alone_stays_doubtful() -> None:
+    merged = merge(row("Total", 0, 0), row("5,10 Total", 100, 0, conf=0.96))
+    assert [(w.text, w.confidence) for w in merged[1:]] == [("5,10", DISPUTED), ("Total", 0.96)]
+
+
+def test_a_doubt_weighs_on_the_whole_value() -> None:
+    """La confiance d'une valeur est la moyenne de ses mots : « FA 2026 0012 »."""
+    assert (0.97 + 0.97 + DISPUTED) / 3 < OCR_THRESHOLD
+
+
+def test_a_table_rule_read_as_a_tall_word_does_not_swallow_its_neighbours() -> None:
+    tall = OcrWord("|", 0.9, BBox(0, 0, 4, 200), 0)
+    texts = ("HT 100,00", "TVA 20,00")
+    first = [tall, *(w for n, text in enumerate(texts) for w in row(text, 40 * n, n, left=10))]
+    second = [w for n, text in enumerate(texts) for w in row(text, 40 * n, n, conf=0.97, left=10)]
+    assert lines(merge(first, second)) == ["| HT 100,00", "TVA 20,00"]
+
+
+def test_a_longer_reading_of_the_same_place_is_not_added_twice() -> None:
+    merged = merge(row("12", 0, 0, conf=0.9), row("1234,56", 0, 0, conf=0.95))
+    assert [(w.text, w.confidence) for w in merged] == [("1234,56", DISPUTED)]
 
 
 def test_noise_seen_by_the_second_reading_alone_is_left_out() -> None:
@@ -190,9 +262,9 @@ def reader(*texts: str, calls: list[Gray] | None = None):  # type: ignore[no-unt
 
 
 def test_a_doubt_read_the_same_on_both_images_is_confirmed() -> None:
-    words = row("Facture FA-12 du 03/06", 0, 0, conf=0.5) + row("99", 40, 1, conf=0.9)
+    words = row("Total 12,50 du 03/06/2026", 0, 0, conf=0.5) + row("99", 40, 1, conf=0.9)
     calls: list[Gray] = []
-    read = reader("FA-12", "FA-12", "03/06", "03/08", calls=calls)
+    read = reader("12,50", "12,50", "03/06/2026", "03/08/2026", calls=calls)
     checked = confirm(words, (PAGE, PAGE), read)
     assert [w.confidence for w in checked] == [0.5, CONFIRMED, 0.5, 0.5, 0.9]
     assert [w.text for w in checked] == [w.text for w in words]
@@ -202,12 +274,20 @@ def test_a_doubt_read_the_same_on_both_images_is_confirmed() -> None:
 
 def test_nothing_is_reread_without_a_doubt_nor_on_an_unreadable_page() -> None:
     calls: list[Gray] = []
-    sure = row("Facture 12", 0, 0, conf=OCR_THRESHOLD)
+    sure = row("Total 12,50", 0, 0, conf=OCR_THRESHOLD)
     letters = row("Facture", 0, 0, conf=0.2)
-    dirty = [w for i in range(MAX_DOUBTS + 1) for w in row("12", 0, i, conf=0.2)]
+    dirty = [w for i in range(MAX_DOUBTS + 1) for w in row("12,50", 0, i, conf=0.2)]
     for words in (sure, letters, dirty, []):
-        assert confirm(words, (PAGE, PAGE), reader("12", "12", calls=calls)) == tuple(words)
+        assert confirm(words, (PAGE, PAGE), reader("12,50", "12,50", calls=calls)) == tuple(words)
     assert calls == []
+
+
+def test_the_sheet_of_doubts_stays_bounded() -> None:
+    long = [OcrWord("12,50", 0.2, BBox(0, i, 899, 2), i) for i in range(MAX_DOUBTS)]
+    calls: list[Gray] = []
+    confirm(long, (PAGE, PAGE), reader(calls=calls))
+    height, width = calls[0].shape
+    assert height < 32_767 and height * width < MAX_IMAGE_PIXELS
 
 
 def test_a_word_split_or_lost_by_the_second_look() -> None:
@@ -221,8 +301,12 @@ def test_a_word_split_or_lost_by_the_second_look() -> None:
 
 
 def test_a_doubt_at_the_edge_of_the_page() -> None:
-    words = [OcrWord("12", 0.3, BBox(880, 390, 30, 30), 0), OcrWord("7", 0.3, BBox(0, 0, 1, 1), 1)]
-    assert len(confirm(words, (PAGE, PAGE), reader("12", "12", "8", "7"))) == 2
+    words = [
+        OcrWord("12,50", 0.3, BBox(880, 390, 30, 30), 0),
+        OcrWord("7,00", 0.3, BBox(0, 0, 1, 1), 1),
+    ]
+    checked = confirm(words, (PAGE, PAGE), reader("12,50", "12,50", "8,00", "7,00"))
+    assert [w.confidence for w in checked] == [CONFIRMED, 0.3]
 
 
 # --- Identifiants prouvés par leur clé ----------------------------------------------------------
@@ -294,6 +378,33 @@ def test_a_digit_read_for_another_is_never_repaired() -> None:
         assert read_back(grouped(wrong)) == (grouped(wrong), [0.4] * len(grouped(wrong).split()))
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "NL004495445B07",  # vrai n° : …B01, les deux derniers chiffres ne sont pas couverts
+        "FR4A103117057",  # vrai n° : FR44…, la clé à lettres passe une fois sur onze
+    ],
+)
+def test_a_weak_key_proves_nothing(text: str) -> None:
+    assert not is_proven_vat(text)
+    assert read_back(text)[1] == [0.4]
+
+
+def test_two_right_writings_prove_neither() -> None:
+    """Un IBAN français peut porter des lettres : ici « SSOIO » et « SS01O » ont la clé juste."""
+    text = "FR953980191338SSOIO57063054"
+    assert is_iban(text) and is_iban("FR953980191338SS01O57063054")
+    assert read_back(text) == (text, [0.4])
+
+
+def test_a_label_is_never_part_of_an_identifier() -> None:
+    rng = random.Random(9)
+    for _ in range(300):
+        siret = "".join(rng.choices(string.digits, k=14))
+        text = f"SIRET {siret} TVA {french_vat(rng)} IBAN {grouped(french_iban(rng))}"
+        assert read_back(text)[0] == text
+
+
 def test_the_country_code_may_lose_one_letter() -> None:
     value = french_vat(random.Random(6))
     assert read_back("P" + value[1:])[0] == value
@@ -350,3 +461,29 @@ def test_the_loader_reads_a_scan_in_both_layouts(
     Image.new("L", (600, 400), 255).save(path)
     assert loader.load_document(path).words == []
     assert sorted(seen) == sorted([PAGE_LAYOUT, SPARSE_TEXT])
+
+
+def test_a_control_reading_that_takes_too_long_never_rejects_the_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seule la première lecture est obligatoire : les autres ne servent qu'à la contrôler."""
+    data = {"text": ["12,50"], "conf": [40.0], "block_num": [1], "par_num": [1], "line_num": [1],
+            "left": [10], "top": [10], "width": [50], "height": [20]}  # fmt: skip
+
+    def slow(image, settings=None, config=PAGE_LAYOUT):  # type: ignore[no-untyped-def]
+        if config == PAGE_LAYOUT:
+            return data
+        raise OcrLimitError("trop long")
+
+    monkeypatch.setattr(loader, "run_tesseract", slow)
+    path = tmp_path / "page.png"
+    Image.new("L", (600, 400), 255).save(path)
+    [word] = loader.load_document(path).words
+    assert (word.text, word.confidence) == ("12,50", 0.4)
+
+    def first_too_slow(image, settings=None, config=PAGE_LAYOUT):  # type: ignore[no-untyped-def]
+        raise OcrLimitError("trop long")
+
+    monkeypatch.setattr(loader, "run_tesseract", first_too_slow)
+    with pytest.raises(OcrLimitError):
+        loader.load_document(path)

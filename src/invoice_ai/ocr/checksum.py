@@ -39,6 +39,7 @@ _KINDS: tuple[tuple[range, Callable[[str], bool]], ...] = (
 )
 """Longueurs possibles et contrôle de la clé : IBAN, puis n° de TVA intracommunautaire."""
 
+
 Position = tuple[int, int]
 """Mot, caractère dans le mot."""
 

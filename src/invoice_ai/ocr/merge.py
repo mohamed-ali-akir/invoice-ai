@@ -26,11 +26,16 @@ ADDED_CONFIDENCE = 0.6
 le plus souvent une tache ou un logo."""
 RIVAL = 0.5
 """Confiance à partir de laquelle une lecture contraire fait douter d'un nombre."""
-DISPUTED = 0.7
+DISPUTED = 0.3
 """Confiance d'un nombre que les deux lectures écrivent autrement : sous le seuil d'ancrage, il est
-donc relu (`ocr.reread`), et montré à un humain s'il n'est pas confirmé."""
+donc relu (`ocr.reread`), et montré à un humain s'il n'est pas confirmé. Bien en dessous : la
+confiance d'une valeur est la moyenne de ses mots, un seul mot contesté doit suffire à la baisser."""
 _DIGIT = re.compile(r"\d")
 _READABLE = re.compile(r"\w")
+_WELL_FORMED = re.compile(
+    r"(?<![\w.,/\-−])(?:[-−]?\d{1,3}(?:[ .,']?\d{3})*[.,]\d{2}|\d{2}([/.-])\d{2}\1\d{4})(?![\w.,/])"
+)
+_EDGES = " |[]_—.,;:"
 
 
 def _right(box: BBox) -> int:
@@ -88,21 +93,44 @@ def cells(words: Iterable[OcrWord]) -> list[Words]:
     return found
 
 
-def _letters(text: str) -> str:
-    return "".join(char for char in text if char.isalnum())
+def well_formed(cell: Words) -> set[int]:
+    """Mots (`id`) d'une cellule qui écrivent un montant ou une date bien formés. Deux lectures du
+    même moteur se trompent souvent ensemble : leur accord ne rend sûr que ce qu'un calcul ou un
+    calendrier recoupe ensuite. Une référence (« Z35481 » lu deux fois « 235481 ») et un nombre
+    privé de sa virgule restent douteux."""
+    text, spans = "", []
+    for word in cell:
+        spans.append((len(text), len(text) + len(word.text)))
+        text += word.text + " "
+    found = [match.span() for match in _WELL_FORMED.finditer(text)]
+    return {
+        id(word)
+        for word, (start, end) in zip(cell, spans, strict=True)
+        if any(start < b and a < end for a, b in found)
+    }
 
 
-def _disputed(word: OcrWord, rivals: Words) -> OcrWord:
-    """Le mot, rendu douteux si l'autre lecture y voit un nombre aussi long mais différent
-    (« FA-2025-00216 » contre « FA-2025-00210 »). Une coupure ou une ponctuation différente ne
-    compte pas : ce n'est pas un chiffre lu pour un autre."""
-    other = [r for r in rivals if _inside(r, word.bbox)]
-    if not other or not _DIGIT.search(word.text) or _sureness(other) < RIVAL:
+def _disputed(word: OcrWord, rivals: Words, mine: Words) -> OcrWord:
+    """Le mot, rendu douteux si l'autre lecture écrit autre chose au même endroit et que l'une des
+    deux y voit un chiffre : chiffre, signe, virgule ou longueur, tout écart compte. Seules une
+    coupure différente et la ponctuation des bords n'en sont pas un."""
+    other = [r for r in rivals if _overlap(r, word)]
+    if not other:
         return word
-    mine, theirs = _letters(word.text), _letters(_text(other))
-    if mine == theirs or len(mine) != len(theirs):
+    ours = [w for w in mine if any(_overlap(w, r) for r in other)]
+    written, read = _text(ours).strip(_EDGES), _text(other).strip(_EDGES)
+    if written == read or not (_DIGIT.search(written) or _DIGIT.search(read)):
         return word
+    return _doubtful(word)
+
+
+def _doubtful(word: OcrWord) -> OcrWord:
     return replace(word, confidence=min(word.confidence, DISPUTED))
+
+
+def _alone(word: OcrWord) -> OcrWord:
+    """Un nombre que la seconde lecture est seule à voir : rien ne l'a confirmé."""
+    return _doubtful(word) if _DIGIT.search(word.text) else word
 
 
 def _settle(cell: Words, facing: Words) -> Words:
@@ -111,7 +139,11 @@ def _settle(cell: Words, facing: Words) -> Words:
         return cell
     if _text(cell) == _text(facing):
         settled = []
+        agreed = well_formed(cell)
         for word in cell:
+            if id(word) not in agreed:
+                settled.append(word)
+                continue
             same = [f.confidence for f in facing if _inside(f, word.bbox)]
             confidence = max(word.confidence, min(same, default=0.0))
             settled.append(replace(word, confidence=confidence))
@@ -120,8 +152,9 @@ def _settle(cell: Words, facing: Words) -> Words:
         # Un mot que l'autre lecture n'a pas vu reste : l'étiquette « Facture n° », le « - » d'un
         # montant négatif.
         unseen = [w for w in cell if not any(_overlap(w, f) for f in facing)]
-        return unseen + [_disputed(replace(f, line=cell[0].line), cell) for f in facing]
-    return [_disputed(word, facing) for word in cell]
+        return unseen + [_disputed(replace(f, line=cell[0].line), cell, facing) for f in facing]
+    sure = [f for f in facing if f.confidence >= RIVAL]
+    return [_disputed(word, sure, cell) for word in cell]
 
 
 def _distance(line: Words, box: BBox) -> float | None:
@@ -152,8 +185,13 @@ def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord,
     lines: dict[int, Words] = {}
     used: set[int] = set()
     for cell in cells(first):
-        box = _around(cell)
-        facing = [i for i, word in enumerate(second) if _inside(word, box)]
+        # Un filet de tableau lu « | » est haut comme la page : il n'étend pas la cellule.
+        box = _around([w for w in cell if _READABLE.search(w.text)] or cell)
+        facing = [
+            i
+            for i, word in enumerate(second)
+            if _inside(word, box) or any(_overlap(word, w) for w in cell)
+        ]
         used.update(facing)
         ordered = sorted((second[i] for i in facing), key=lambda w: w.bbox.left)
         lines.setdefault(cell[0].line, []).extend(_settle(cell, ordered))
@@ -162,7 +200,7 @@ def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord,
     for cell in sorted(cells(missed), key=lambda c: (_around(c).top, _around(c).left)):
         sure = sum(w.confidence for w in cell) / len(cell) >= ADDED_CONFIDENCE
         if sure and _READABLE.search(_text(cell)):
-            _place(placed, cell)
+            _place(placed, [_alone(word) for word in cell])
     return tuple(
         replace(w, line=n)
         for n, line in enumerate(placed)

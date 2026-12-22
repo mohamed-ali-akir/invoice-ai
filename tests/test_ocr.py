@@ -197,6 +197,8 @@ def test_tesseract_rows_become_words_and_lines() -> None:
         ("FACOO865", "FAC00865"),
         ("FACQ0277", "FAC00277"),
         ("FACQO714", "FAC00714"),
+        ("REQ0001931", "REQ0001931"),
+        ("SQ03548", "SQ03548"),
         ("2026Q1", "2026Q1"),
         ("2026Q04", "2026Q04"),
         ("PO-60566", "PO-60566"),

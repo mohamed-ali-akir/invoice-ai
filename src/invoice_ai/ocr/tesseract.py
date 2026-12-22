@@ -22,7 +22,7 @@ WORD_LIST = "--oem 1 --psm 6"
 """Un bloc de lignes : la page des mots à relire (`ocr.reread`)."""
 _PYTESSERACT_TIMEOUT = "Tesseract process timeout"
 """Message exact de la `RuntimeError` levée par pytesseract quand `timeout` est dépassé."""
-_Q_BEFORE_ZERO = re.compile(r"(?<=[A-Z])Q(?=[O0])")
+_Q_BEFORE_ZERO = re.compile(r"(?<=FAC|INV)Q(?=[O0])")
 _O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O+(?=[0-9])")
 
 
@@ -63,7 +63,8 @@ def run_tesseract(
 
 def fix_o_zero(text: str) -> str:
     """Remplace « O » par « 0 » entre une majuscule ou un chiffre et un chiffre (`FACO3475`,
-    `FACOO865`), et « Q » entre une lettre et un zéro (`FACQ0277`, jamais le trimestre `2026Q1`).
+    `FACOO865`), et « Q » avant un zéro après « FAC » ou « INV » (`FACQ0277`) : ailleurs, « REQ0001 »
+    ou « SQ03 » sont de vraies références.
 
     Le modèle de langue de Tesseract préfère une lettre après des lettres : il lit `INVO1451`,
     `FRO6005961230` ou `GBO7VTEQ…` dans les identifiants. Mesuré sur 60 scans synthétiques, c'est

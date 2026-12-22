@@ -140,10 +140,19 @@ def _ocr_page(
     def read(picture: Gray, config: str) -> tuple[OcrWord, ...]:
         return words_from_data(run_tesseract(picture, settings, config))
 
-    with ThreadPoolExecutor(2) as pool:
-        layout, sparse = pool.map(lambda c: read(prepared.ocr, c), (PAGE_LAYOUT, SPARSE_TEXT))
+    def read_again(picture: Gray, config: str) -> tuple[OcrWord, ...]:
+        """Lecture de contrôle : trop longue, elle ne confirme rien, la première reste seule."""
+        try:
+            return read(picture, config)
+        except OcrLimitError:
+            return ()
+
+    with ThreadPoolExecutor(1) as pool:
+        sparse = pool.submit(read_again, prepared.ocr, SPARSE_TEXT)
+        layout = read(prepared.ocr, PAGE_LAYOUT)
+        merged = merge(layout, sparse.result())
     images = (prepared.display, prepared.ocr)
-    words = confirm(merge(layout, sparse), images, lambda sheet: read(sheet, WORD_LIST))
+    words = confirm(merged, images, lambda sheet: read_again(sheet, WORD_LIST))
     words = check_identifiers(words)
     height, width = prepared.display.shape
     page = OcrPage(number=number, width=width, height=height, words=words)

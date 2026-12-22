@@ -183,8 +183,12 @@ def _confusable(a: str, b: str) -> bool:
 
 
 def is_proven_vat(value: str) -> bool:
-    """N° de TVA dont la clé juste prouve la lecture : pays à clé faible exclus."""
-    return value[:2] not in _WEAK_KEY and std_vat.is_valid(value)
+    """N° de TVA dont la clé juste prouve la lecture. Exclus : pays à clé faible, Pays-Bas (les deux
+    derniers chiffres n'y sont pas couverts) et clé française à lettres (une lettre lue pour un
+    chiffre y passe une fois sur onze)."""
+    if value[:2] in _WEAK_KEY or value[:2] == "NL":
+        return False
+    return std_vat.is_valid(value) and (value[:2] != "FR" or value[2:4].isdigit())
 
 
 def _is_identifier(value: str) -> bool:

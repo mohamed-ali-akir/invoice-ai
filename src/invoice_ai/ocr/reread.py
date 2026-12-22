@@ -8,7 +8,6 @@ sur ses deux images est confirmé ; sinon il reste douteux et un humain regarde.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
@@ -17,6 +16,7 @@ import numpy as np
 
 from invoice_ai.domain.document import BBox, OcrWord
 from invoice_ai.domain.grounding import OCR_THRESHOLD
+from invoice_ai.ocr.merge import cells, well_formed
 from invoice_ai.ocr.preprocess import Gray
 
 CONFIRMED = 0.8
@@ -25,9 +25,11 @@ ROW = 64
 """Hauteur d'un mot relu, en pixels : l'encre y fait une quarantaine de pixels, la taille que
 Tesseract lit le mieux."""
 PAD = 24
+MAX_WIDTH = 30 * ROW
+"""Largeur maximale d'un mot relu : la page des mots reste bornée, même face à un trait lu comme un
+mot. Un vrai mot n'en approche pas."""
 MAX_DOUBTS = 60
 """Au-delà, la page est illisible : la relire mot à mot coûterait plus que la lecture entière."""
-_DIGIT = re.compile(r"\d")
 
 Reader = Callable[[Gray], Sequence[OcrWord]]
 
@@ -38,7 +40,7 @@ def _crop(image: Gray, box: BBox) -> Gray:
         max(0, box.top - margin) : box.top + box.height + margin,
         max(0, box.left - margin) : box.left + box.width + margin,
     ]
-    width = max(1, round(crop.shape[1] * ROW / crop.shape[0]))
+    width = min(MAX_WIDTH, max(1, round(crop.shape[1] * ROW / crop.shape[0])))
     return np.asarray(cv2.resize(crop, (width, ROW), interpolation=cv2.INTER_CUBIC), dtype=np.uint8)
 
 
@@ -65,9 +67,8 @@ def _rows(words: Sequence[OcrWord], count: int) -> list[str]:
 
 def confirm(words: Sequence[OcrWord], images: Sequence[Gray], read: Reader) -> tuple[OcrWord, ...]:
     """Mots de la page, ceux que chaque image redonne à l'identique passant à `CONFIRMED`."""
-    doubts = [
-        i for i, w in enumerate(words) if w.confidence < OCR_THRESHOLD and _DIGIT.search(w.text)
-    ]
+    checkable = {i for cell in cells(words) for i in well_formed(cell)}
+    doubts = [i for i, w in enumerate(words) if w.confidence < OCR_THRESHOLD and id(w) in checkable]
     if not doubts or len(doubts) > MAX_DOUBTS:
         return tuple(words)
     crops = [_crop(image, words[i].bbox) for i in doubts for image in images]
