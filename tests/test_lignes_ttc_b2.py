@@ -526,8 +526,9 @@ Total TTC 2 386,01 €
     assert status == "approved", codes
 
 
-def test_the_quantity_equal_to_the_net_price_is_still_a_quantity() -> None:
-    rows = """Nuitée hôtel Lyon 8 8,00 € 19 % 9,52 € 76,16 €
+@pytest.mark.parametrize("currency", [" €", ""])
+def test_the_quantity_equal_to_the_net_price_is_still_a_quantity(currency: str) -> None:
+    rows = f"""Nuitée hôtel Lyon 8 8,00{currency} 19 % 9,52{currency} 76,16{currency}
 Vis à bois 250 0,15 € 19 % 0,18 € 45,00 €
 Total HT 101,82 €
 TVA 19 % 19,34 €
@@ -702,37 +703,98 @@ def test_the_number_of_a_percentage_is_no_quantity(discount: str) -> None:
     assert outcome(rows, lines, exempt("4,00"))[:2] == ("needs_review", ["line_value_not_on_row"])
 
 
-def test_a_number_of_a_shortened_description_is_never_the_repaired_quantity() -> None:
-    """Désignation lue sans « carton de 12 » : 12 × 125 et 10 × 125 + 20 % valent 1 500."""
+@pytest.mark.parametrize(
+    ("description", "quantity"),
+    [("Bordeaux rouge", "7"), ("Bordeaux rouge carton de 12", "12")],
+)
+def test_a_number_of_the_description_is_never_the_quantity(description: str, quantity: str) -> None:
+    """12 × 125 et 10 × 125 + 20 % valent 1 500 : le « 12 » de la désignation, même lue à moitié,
+    n'est ni repris par la réparation, ni laissé passer comme quantité."""
     rows = """10 Bordeaux rouge carton de 12 125,00 € 1 500,00 €
 Total HT 1 250,00 €
 TVA 20 % 250,00 €
 Total TTC 1 500,00 €
 """
-    lines: list[Line] = [("Bordeaux rouge", "7", "125,00", None, "1 500,00")]
+    lines: list[Line] = [(description, quantity, "125,00", None, "1 500,00")]
     status, _, kept = outcome(rows, lines, taxed("1 250,00", "20 %", "250,00", "1 500,00"))
     assert status == "needs_review" or kept[0][1] == "1E+1", kept
 
 
 @pytest.mark.parametrize(
-    "printed",
+    ("printed", "quantity", "price"),
     [
-        "3 12,00 € 20 % 7,20 € 43,20 €",
-        "x3 12,00 € 43,20 €",
-        "3x 12,00 € 43,20 €",
-        "3 x 12,00 € 43,20 €",
-        "3 12,00 43,20",
-        "3 12,00 36,00",
+        ("60 € 7,50 450 €", "7,50", "60 €"),
+        ("50 € 2,00 100,00 €", "2,00", "50 €"),
+        ("50 € 2,00 100 €", "2", "50 €"),
+        ("40 €/h 2,50 100 €", "2,50", "40 €/h"),
+        ("40 2,50 100", "2,50", "40"),
+        ("2,50 40 € 100 €", "2,50", "40 €"),
+        ("2,50 h 40 € 100 €", "2,50 h", "40 €"),
     ],
 )
-def test_quantity_and_price_read_in_each_other_place_go_to_review(printed: str) -> None:
-    rows = f"Vis à bois {printed}\nTotal HT 36,00 €\nTVA 20 % 7,20 €\nTotal TTC 43,20 €\n"
-    totals = taxed("36,00", "20 %", "7,20", "43,20")
-    amount = "36,00" if printed.endswith("36,00") else "43,20"
-    right: list[Line] = [("Vis à bois", "3", "12,00", None, amount)]
-    swapped: list[Line] = [("Vis à bois", "12,00", "3", None, amount)]
-    assert outcome(rows, right, totals)[0] == "approved"
-    assert outcome(rows, swapped, totals)[:2] == ("needs_review", ["line_value_not_on_row"])
+def test_a_round_price_and_a_quantity_with_two_decimals_are_right(
+    printed: str, quantity: str, price: str
+) -> None:
+    """« Tarif | Heures | Total » d'un prestataire : ni le format ni l'ordre ne dit qui est qui."""
+    amount = printed.split()[-2] if printed.endswith("€") else printed.split()[-1]
+    rows = f"Intégration maquette {printed}\nTotal HT {amount} €\n"
+    lines: list[Line] = [("Intégration maquette", quantity, price, None, amount)]
+    assert outcome(rows, lines, exempt(amount))[:2] == ("approved", [])
+
+
+@pytest.mark.parametrize("price", ["40 €", "40€", "$40"])
+def test_a_round_price_with_its_currency_is_never_the_repaired_quantity(price: str) -> None:
+    """Quantité et prix tous deux mal lus : la devise dit que 40 est le prix."""
+    rows = f"Conseil 2,50 {price} 100,00\nTotal HT 100,00 €\n"
+    lines: list[Line] = [("Conseil", "3", "48", None, "100,00")]
+    status, _, kept = outcome(rows, lines, exempt("100,00"))
+    assert status == "needs_review" and kept[0][1:3] == ("3", "48"), kept
+
+
+@pytest.mark.parametrize(
+    ("printed", "read"),
+    [
+        ("250 4,00 h", ("4,00 h", None)),
+        ("250 4,00 h", ("1", "4,00 h 250")),
+        ("250 4,00", ("4,00 h", "210")),
+        ("250 4,00", (None, "250 €/h")),
+    ],
+)
+def test_a_quantity_read_or_printed_with_its_unit_is_never_the_price(
+    printed: str, read: tuple[str | None, str | None]
+) -> None:
+    rows = f"Nuitée hôtel Lyon {printed} 1 000\nTotal HT 1 000\n"
+    lines: list[Line] = [("Nuitée hôtel Lyon", *read, None, "1 000")]
+    kept = outcome(rows, lines, exempt("1 000"))[2]
+    assert kept[0][1:3] != ("2.5E+2", "4"), kept
+
+
+def test_a_quantity_read_with_a_currency_goes_to_review() -> None:
+    rows = "Audit de sécurité 4 h 75,00 € 300,00 €\nTotal HT 300,00 €\n"
+    lines: list[Line] = [("Audit de sécurité", "75,00 €", "4 h", None, "300,00 €")]
+    assert outcome(rows, lines, exempt("300,00"))[:2] == ("needs_review", ["line_value_not_on_row"])
+
+
+@pytest.mark.parametrize("unit", ["", " h"])
+@pytest.mark.parametrize("currency", ["", " €", "€"])
+@pytest.mark.parametrize("read", [("2,50", "48"), ("2,50", None), (None, "40"), ("2", "40"),
+                                  ("2,50", "4"), ("25", "40")])  # fmt: skip
+def test_a_repair_never_swaps_quantity_and_price(
+    unit: str, currency: str, read: tuple[str | None, str | None]
+) -> None:
+    """« 2,50 40 € 100 € » : 40 × 2,50 tombe juste aussi, et n'est jamais retenu."""
+    rows = f"""Conseil 2,50{unit} 40{currency} 100{currency}
+Conseil 1,50{unit} 60{currency} 90{currency}
+Total HT 190 €
+TVA 20 % 38 €
+Total TTC 228 €
+"""
+    lines: list[Line] = [
+        ("Conseil", *read, None, "100"),
+        ("Conseil", "1,50", "60", None, "90"),
+    ]
+    kept = outcome(rows, lines, taxed("190", "20 %", "38", "228"))[2]
+    assert kept[0][1:3] != ("4E+1", "2.5"), kept
 
 
 def test_an_unreadable_row_goes_to_review_without_a_long_search() -> None:

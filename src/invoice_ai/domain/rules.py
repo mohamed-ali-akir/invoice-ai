@@ -279,7 +279,9 @@ def gross_line_rates(inv: Invoice) -> set[Decimal]:
     return _line_rates(inv, due) if close(summed, inv.total) or close(summed, due) else set()
 
 
-def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Decimal) -> bool:
+def _line_incl_vat(
+    line: LineItem, expected: Decimal, amount: Decimal, gross_rates: set[Decimal]
+) -> bool:
     """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne est
     le calcul HT × (1 + un taux de la facture), arrondi au total ou d'abord au prix unitaire
     (5 × 152,08, soit 138,25 + 10 %). Seulement les taux de la facture : à n'importe quel taux
@@ -288,13 +290,18 @@ def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Deci
     return any(
         close(expected * factor, amount)
         or (not adjusted and _rounded_unit(line, amount, factor, expected))
-        for factor in (1 + rate / 100 for rate in gross_line_rates(inv))
+        for factor in (1 + rate / 100 for rate in gross_rates)
     )
 
 
-def line_gap(inv: Invoice, line: LineItem) -> Decimal | None:
+def line_gap(
+    inv: Invoice, line: LineItem, gross_rates: set[Decimal] | None = None
+) -> Decimal | None:
     """Quantité × prix − remise + frais, quand ce calcul contredit le montant lu ; None si la
-    ligne tombe juste (en HT ou en TTC) ou s'il lui manque une valeur."""
+    ligne tombe juste (en HT ou en TTC) ou s'il lui manque une valeur. `gross_rates` :
+    `gross_line_rates(inv)`, à passer quand toutes les lignes sont contrôlées d'affilée."""
+    if gross_rates is None:
+        gross_rates = gross_line_rates(inv)
     if line.quantity is None or line.unit_price is None or line.amount is None:
         return None
     expected = (
@@ -305,7 +312,7 @@ def line_gap(inv: Invoice, line: LineItem) -> Decimal | None:
     if expected > 0 and line.amount < 0 and inv.document_type == "credit_note":
         # Avoir « 2 × 85,00 = -170,00 » : le signe porte sur le montant seul.
         expected = -expected
-    if close(expected, line.amount) or _line_incl_vat(inv, line, expected, line.amount):
+    if close(expected, line.amount) or _line_incl_vat(line, expected, line.amount, gross_rates):
         return None
     if line.discount and _rounded_unit(line, line.amount, Decimal(1), expected):
         return None  # remise appliquée au prix unitaire, arrondi avant la multiplication
@@ -314,8 +321,9 @@ def line_gap(inv: Invoice, line: LineItem) -> Decimal | None:
 
 def lines_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
     issues = []
+    gross_rates = gross_line_rates(inv)
     for i, line in enumerate(inv.line_items):
-        expected = line_gap(inv, line)
+        expected = line_gap(inv, line, gross_rates)
         if expected is not None:
             minus = f" − remise {line.discount}" if line.discount is not None else ""
             minus += f" + frais {line.charge}" if line.charge is not None else ""
