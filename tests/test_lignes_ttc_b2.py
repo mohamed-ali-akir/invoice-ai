@@ -273,16 +273,6 @@ Total TTC 219,56 €
         0,
         ("1", "122.97"),
     ),
-    "quantité imprimée mais non lue": (
-        ECRANS,
-        [
-            ("Écran 27 pouces", None, "250,00", None, "600,00"),
-            ("Clavier sans fil", "3", "40,00", None, "144,00"),
-        ],
-        taxed("620,00", "20 %", "124,00", "744,00"),
-        0,
-        ("2", "2.5E+2"),
-    ),
 }
 
 
@@ -535,7 +525,7 @@ TVA 19 % 19,34 €
 Total TTC 121,16 €
 """
     lines: list[Line] = [
-        ("Nuitée hôtel Lyon", "9", "8,00", None, "76,16"),
+        ("Nuitée hôtel Lyon", "8", "9,00", None, "76,16"),
         ("Vis à bois", "250", "0,15", None, "45,00"),
     ]
     totals = {"subtotal": "101,82", "tax_amount": "19,34", "total": "121,16"}
@@ -769,10 +759,203 @@ def test_a_quantity_read_or_printed_with_its_unit_is_never_the_price(
     assert kept[0][1:3] != ("2.5E+2", "4"), kept
 
 
-def test_a_quantity_read_with_a_currency_goes_to_review() -> None:
-    rows = "Audit de sécurité 4 h 75,00 € 300,00 €\nTotal HT 300,00 €\n"
-    lines: list[Line] = [("Audit de sécurité", "75,00 €", "4 h", None, "300,00 €")]
-    assert outcome(rows, lines, exempt("300,00"))[:2] == ("needs_review", ["line_value_not_on_row"])
+JUMELLES = """{header}Conseil {first}
+Conseil {second}
+Total HT {ht} €
+"""
+
+
+@pytest.mark.parametrize("mark", ["", " €", " EUR"])
+@pytest.mark.parametrize("unit", ["", " h", " m²"])
+@pytest.mark.parametrize("read", [("7", "60"), (None, "60"), ("1", "68"), ("1", "1,00 60")])
+def test_a_quantity_one_never_becomes_the_price(
+    read: tuple[str | None, str], unit: str, mark: str
+) -> None:
+    """« 1,00 60 60 » : le prix 60 est imprimé deux fois, il reste un prix."""
+    rows = JUMELLES.format(header="", first=f"1,00{unit} 60{mark} 60{mark}",
+                           second=f"2,00{unit} 80{mark} 160{mark}", ht="220")  # fmt: skip
+    lines: list[Line] = [("Conseil", *read, None, "60"), ("Conseil", "2,00", "80", None, "160")]
+    status, _, kept = outcome(rows, lines, exempt("220"))
+    assert kept[0][1:3] != ("6E+1", "1"), (status, kept)
+
+
+@pytest.mark.parametrize("read", [("1", "7,50 60"), ("8", "68"), ("7", "66"), ("1", "60")])
+def test_a_quantity_with_two_decimals_glued_to_a_round_price_goes_to_review(
+    read: tuple[str, str],
+) -> None:
+    rows = JUMELLES.format(header="", first="7,50 60 450,00", second="2,00 80 160,00", ht="610,00")
+    lines: list[Line] = [
+        ("Conseil", *read, None, "450,00"),
+        ("Conseil", "2,00", "80", None, "160,00"),
+    ]
+    assert outcome(rows, lines, exempt("610,00"))[0] == "needs_review"
+
+
+@pytest.mark.parametrize(
+    ("header", "first", "repaired"),
+    [
+        ("Désignation PU HT Qté Total" + "\n", "12,50 4 50,00", True),
+        ("Désignation Qté PU HT Total" + "\n", "12,50 4 50,00", False),
+        ("Désignation Qté PU HT Total" + "\n", "4 12,50 50,00", True),
+        ("Désignation Tarif Heures Total" + "\n", "4 12,50 50,00", False),
+        ("", "4 12,50 50,00", True),
+        ("", "12,50 4 50,00", False),
+        ("", "12,50 € 4 50,00", True),
+    ],
+)
+def test_the_header_tells_the_order_of_quantity_and_price(
+    header: str, first: str, repaired: bool
+) -> None:
+    rows = JUMELLES.format(header=header, first=first, second="2 80,00 160,00", ht="210,00")
+    lines: list[Line] = [
+        ("Conseil", "4", "80,00", None, "50,00"),
+        ("Conseil", "2", "80,00", None, "160,00"),
+    ]
+    status, _, kept = outcome(rows, lines, exempt("210,00"))
+    assert (status == "approved") is repaired, kept
+    assert kept[0][1:3] == (("4", "12.5") if repaired else ("4", "8E+1")), kept
+
+
+@pytest.mark.parametrize(
+    ("printed", "quantity", "amount"),
+    [
+        ("3 1 500,00 € 300,00 €", "3", "1 800,00 €"),
+        ("3 9 000,00 € 1 800,00 €", "3", "10 800,00 €"),
+        ("1 500,00 € 100,00 €", "1", "600,00 €"),
+        ("1 20 % 500,00 €", "1", "600,00 €"),
+    ],
+)
+def test_a_row_without_a_unit_price_is_left_alone(printed: str, quantity: str, amount: str) -> None:
+    """Colonnes « Qté | HT | TVA | TTC », lues parfaitement : pas de prix, rien à signaler."""
+    net = {"1 800,00 €": "1 500,00", "10 800,00 €": "9 000,00", "600,00 €": "500,00"}[amount]
+    vat = {"1 800,00 €": "300,00", "10 800,00 €": "1 800,00", "600,00 €": "100,00"}[amount]
+    rows = f"Location salle {printed} {amount}\nTotal HT {net} €\nTVA 20 % {vat} €\n"
+    lines: list[Line] = [("Location salle", quantity, None, None, amount)]
+    totals = taxed(net, "20 %", vat, amount.removesuffix(" €"))
+    assert outcome(rows + f"Total TTC {amount}\n", lines, totals)[:2] == ("approved", [])
+
+
+@pytest.mark.parametrize(
+    ("printed", "read"),
+    [
+        ("3 h 60,00 € 180,00 €", ("60,00", "3 h")),
+        ("12 m² 15,00 € 180,00 €", ("15,00", "12 m²")),
+        ("3 nuits 60,00 € 180,00 €", ("60,00", "3 nuits")),
+        ("4 h 45,00 € 180,00 €", ("45,00 €", "4 h")),
+        ("45,00 4 u 180,00", ("45,00", "4 u")),
+        ("3 h 60 180,00", ("60", "3 h")),
+        ("4 days $ 45.00 $ 180.00", ("45.00", "4")),
+    ],
+)
+def test_a_price_read_with_the_unit_of_the_quantity_goes_to_review(
+    printed: str, read: tuple[str, str]
+) -> None:
+    amount = "180.00" if "$" in printed else "180,00"
+    rows = f"Conseil {printed}\nTotal HT {amount}\n"
+    lines: list[Line] = [("Conseil", *read, None, amount)]
+    status, codes, _ = outcome(rows, lines, exempt(amount))
+    assert status == "needs_review" and "line_value_not_on_row" in codes
+
+
+@pytest.mark.parametrize("price", ["60 €", "60 EUR", "60 HT", "60 €/h", "60,00 net", "60"])
+def test_a_price_with_its_own_mark_is_not_a_quantity(price: str) -> None:
+    rows = f"Conseil {price} 3 180,00 €\nTotal HT 180,00 €\n"
+    lines: list[Line] = [("Conseil", "3", price, None, "180,00 €")]
+    assert outcome(rows, lines, exempt("180,00"))[:2] == ("approved", [])
+
+
+@pytest.mark.parametrize(
+    ("printed", "read", "right"),
+    [
+        ("150 USD 12.50 1,875 USD", ("150", "150"), False),  # tarif d'abord, 150 USD est un prix
+        ("€ 12 1,25 € 15", ("1,25", "1,25"), False),
+        ("$150 12.50 $1,875", ("150", "150"), False),
+        ("3 $ 40.00 $ 120.00", ("3", "120.00"), True),
+        ("3 40,00 € 120,00 € 20%", ("3", "120,00"), True),
+    ],
+)
+def test_a_number_with_its_currency_is_a_price_on_either_side(
+    printed: str, read: tuple[str, str], right: bool
+) -> None:
+    amount = next(a for a in ("1,875", "15", "120.00", "120,00") if f" {a}" in f"{printed} "
+                  .replace("$1", "$ 1"))  # fmt: skip
+    lines: list[Line] = [("Conseil", *read, None, amount)]
+    status, codes, kept = outcome(f"Conseil {printed}\nTotal HT {amount}\n", lines, exempt(amount))
+    if right:
+        assert kept[0][1:3] == ("3", "4E+1") and "line_amount_mismatch" not in codes
+    else:
+        assert status == "needs_review" and "line_amount_mismatch" in codes, kept
+
+
+def test_a_price_read_alone_in_the_place_of_the_quantity_goes_to_review() -> None:
+    rows = "Abonnement 1 t 75,00 € 0,00 € 75,00 €\nTotal HT 75,00 €\n"
+    lines: list[Line] = [("Abonnement", "75,00", None, None, "75,00 €")]
+    assert outcome(rows, lines, exempt("75,00"))[0] == "needs_review"
+
+
+@pytest.mark.parametrize("printed", ["12 h 12 € 144 €", "12 EUR 12 ml 144 EUR", "5 ea €5 €25"])
+def test_a_quantity_equal_to_its_price_is_not_swapped(printed: str) -> None:
+    amount = printed.rsplit(" ", 1)[1] if "ea" in printed else printed.split(" ", 4)[4]
+    value = printed.split()[0]
+    lines: list[Line] = [("Conseil", value, value, None, amount)]
+    net = amount.strip("€ EUR")
+    codes = outcome(f"Conseil {printed}\nTotal HT {net}\n", lines, exempt(net))[1]
+    assert "line_value_not_on_row" not in codes
+
+
+@pytest.mark.parametrize(("read", "right"), [(("30,00", "1,50"), False), (("1,50", "30,00"), True)])
+def test_a_gross_line_read_the_wrong_way_round_goes_to_review(
+    read: tuple[str, str], right: bool
+) -> None:
+    rows = "Support 1,50 30,00 € 45,00 € 9,00 € 54,00 €\nTotal HT 45,00 €\nTVA 20 % 9,00 €\n"
+    lines: list[Line] = [("Support", *read, None, "54,00 €")]
+    status = outcome(rows + "Total TTC 54,00 €\n", lines, taxed("45,00", "20 %", "9,00", "54,00"))[
+        0
+    ]
+    assert (status == "approved") is right
+
+
+@pytest.mark.parametrize(("price", "right"), [("721,88 €", False), ("121,88 €", True)])
+def test_a_price_read_alone_is_printed_on_its_row(price: str, right: bool) -> None:
+    rows = "Café en grains 1 kg 121,88 € 121,88 €\nTotal HT 121,88 €\n"
+    lines: list[Line] = [("Café en grains 1 kg", None, price, None, "121,88 €")]
+    assert (outcome(rows, lines, exempt("121,88"))[0] == "approved") is right
+
+
+@pytest.mark.parametrize(
+    ("header", "first", "price"),
+    [
+        ("", "4 12,50 50,00", "4 12,50"),
+        ("Désignation PU HT Qté Total\n", "12,50 4 50,00", "12,50 4"),
+    ],
+)
+def test_values_glued_in_the_printed_order_confirm_the_row(
+    header: str, first: str, price: str
+) -> None:
+    rows = JUMELLES.format(header=header, first=first, second="2 80,00 160,00", ht="210,00")
+    lines: list[Line] = [
+        ("Conseil", "1", price, None, "50,00"),
+        ("Conseil", "2", "80,00", None, "160,00"),
+    ]
+    status, _, kept = outcome(rows, lines, exempt("210,00"))
+    assert (status, kept[0][1:3]) == ("approved", ("4", "12.5"))
+
+
+def test_twin_lines_are_never_repaired_when_no_read_value_is_printed() -> None:
+    """« 60 7,50 450,00 » (tarif d'abord, sans en-tête) lu 8 × 68 : rien ne dit que 60 est la
+    quantité, et la rangée n'est choisie qu'au montant."""
+    rows = JUMELLES.format(header="", first="60 7,50 450,00", second="80 2,00 160,00", ht="610,00")
+    lines: list[Line] = [
+        ("Conseil", "8", "68", None, "450,00"),
+        ("Conseil", "2,00", "80", None, "160,00"),
+    ]
+    assert outcome(rows, lines, exempt("610,00"))[0] == "needs_review"
+
+
+def test_a_commission_rate_times_a_base_is_right() -> None:
+    rows = "Commission apport 1 500,00 € 0,10 150,00 €\nTotal HT 150,00 €\n"
+    lines: list[Line] = [("Commission apport", "1 500,00 €", "0,10", None, "150,00 €")]
+    assert outcome(rows, lines, exempt("150,00"))[:2] == ("approved", [])
 
 
 @pytest.mark.parametrize("unit", ["", " h"])
