@@ -4,11 +4,13 @@ Tesseract lit la page de deux façons. La mise en page automatique (`--psm 3`) d
 lecture et les lignes, mais saute des blocs entiers (les totaux) et des chiffres seuls dans leur
 colonne (la quantité « 1 »). Le texte épars (`--psm 11`) les retrouve, sans ordre ni lignes.
 
-La seconde lecture ajoute des nombres à la page et la fait douter ; elle ne rassure jamais. Les deux lectures
-sont le même moteur sur la même image : elles se trompent souvent ensemble, et leur accord ne prouve
-rien. Tout mot de la page réunie est donc un mot de la première lecture, inchangé, ou un mot
-douteux. Et aucun texte ni aucune ligne n'est ajouté : les règles qui lisent un bloc client, un
-titre ou un net à payer avec leurs voisins voient les lignes de la première lecture.
+La seconde lecture ajoute des nombres à la page et la fait douter ; elle ne rassure jamais. Les deux
+lectures sont le même moteur sur la même image : elles se trompent souvent ensemble, et leur accord
+ne prouve rien. Tout mot de la page réunie est donc un mot de la première lecture, inchangé, ou un
+mot douteux ; aucun texte ni aucune ligne n'est ajouté.
+
+Un doute n'arrête que les valeurs extraites. Les règles qui cherchent un texte (un titre, un net à
+payer) lisent donc aussi la première lecture seule (`OcrDocument.readings`).
 """
 
 from __future__ import annotations
@@ -125,7 +127,7 @@ def _doubtful(word: OcrWord) -> OcrWord:
 
 def _settle(cell: Words, facing: Words) -> Words:
     """La cellule après confrontation avec ce que l'autre lecture voit au même endroit. Seul un
-    nombre est contesté : une étiquette reste telle que la première lecture l'écrit."""
+    nombre est contesté : un mot de plus de MAX_LETTERS lettres reste tel quel."""
     settled: Words = []
     missed: Words = []
     for ours, theirs in _places(cell, facing):

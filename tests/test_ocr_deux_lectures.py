@@ -33,6 +33,7 @@ from invoice_ai.ocr.crosscheck import is_proven_vat
 from invoice_ai.ocr.limits import OcrLimitError
 from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, MAX_LETTERS, MAX_WORDS, merge
 from invoice_ai.ocr.tesseract import PAGE_LAYOUT, SPARSE_TEXT
+from invoice_ai.pipeline import process_document
 from tests.test_ocr import needs_tesseract
 
 CHAR, HEIGHT = 10, 20
@@ -273,6 +274,104 @@ def test_no_text_and_no_line_is_ever_added(missed: str, top: int) -> None:
     first = row("Client", 0, 0, left=700) + row("ACME Conseil SAS", 30, 1, left=700)
     first += row("Net à payer 800,00", 80, 2, left=700)
     assert merge(first, first + row(missed, top, 9)) == tuple(first)
+
+
+IBAN = "FR76 3000 6000 0112 3456 7890 189"
+READ: dict[str, object] = {
+    "language": "fr", "document_type": "Facture", "invoice_number": "FA-2026-0012",
+    "invoice_date": "01/06/2026", "due_date": "30/06/2026", "currency": "EUR",
+    "vendor": {"name": "Plomberie Martin SARL", "vat_id": "FR40303265045", "iban": IBAN},
+    "customer": {"name": "ACME Conseil SAS"},
+    "subtotal": "1000,00", "tax_rate": "20 %", "tax_amount": "200,00", "total": "1200,00",
+    "line_items": [{"description": "Pose", "quantity": "1", "unit_price": "1000,00",
+                    "amount": "1000,00"}],
+}  # fmt: skip
+PAGE: list[tuple[str, int, int]] = [
+    ("Plomberie Martin SARL", 50, 40), ("N° FA-2026-0012", 700, 100), ("Date 01/06/2026", 700, 140),
+    ("Échéance 30/06/2026", 700, 180), ("ACME Conseil SAS", 700, 270), ("Pose", 50, 500),
+    ("1", 600, 500), ("1000,00", 700, 500), ("1000,00", 900, 500), ("Total HT", 700, 700),
+    ("1000,00", 900, 700), ("TVA 20 %", 700, 740), ("200,00", 900, 740), ("Total TTC", 700, 780),
+    ("1200,00 €", 900, 780), ("N° TVA FR40303265045", 50, 1000), (f"IBAN {IBAN}", 50, 1040), ("Facture", 50, 1080),
+]  # fmt: skip
+Cells = list[tuple[str, int, int]]
+
+
+def scanned(cells: Cells, conf: float = 0.9) -> tuple[OcrWord, ...]:
+    tops = sorted({top for _, _, top in cells})
+    placed = sorted(cells, key=lambda c: (c[2], c[1]))
+    return tuple(
+        w for text, left, top in placed for w in row(text, top, tops.index(top), conf, left)
+    )
+
+
+def alerts(first: Cells, second: Cells | None, read: dict[str, object]) -> set[str]:
+    """Alertes de la chaîne complète ; sans seconde lecture, celles de la première seule."""
+    words = scanned(first)
+    page = OcrPage(1, 1240, 1754, words)
+    if second is not None:
+        both = check_identifiers(merge(words, scanned(second, 0.95)))
+        page = replace(page, words=both, first_reading=words)
+    document = OcrDocument("x", "ocr", (page,))
+
+    class Fixed:
+        def extract(self, _: OcrDocument) -> RawInvoice:
+            return RawInvoice.model_validate(read)
+
+    result = process_document(
+        Path("x.png"),
+        loader=lambda _: document,
+        extractor=Fixed(),
+        context=RuleContext(today=date(2026, 6, 15)),
+    )
+    codes = [i.code for i in result.issues if i.severity != "info"]
+    assert len(codes) == len({(i.code, i.field) for i in result.issues if i.severity != "info"})
+    assert (result.status == "approved") is (not codes)
+    return set(codes)
+
+
+NET: Cells = [("Règlement déjà reçu", 700, 820), ("400,00", 900, 820), ("Net à payer", 700, 860)]
+
+
+@pytest.mark.parametrize(
+    ("printed", "misread", "change", "code"),
+    [
+        *(([*NET, ("800,00 €", 900, 860)], [*NET, (text, 900, 860)], {}, "deposit_unread")
+          for text in ("800.00 €", "800 00 €", "80000 €", "800,006")),
+        ([*NET, ("800,00 €", 900, 860)],
+         [*NET[:2], ("Net 4 payer", 700, 860), ("800,00 €", 900, 860)], {}, "deposit_unread"),
+        ([("DEVIS", 700, 60)], [("-", 50, 60), ("DEVIS", 700, 60)], {"document_type": None},
+         "document_type_unconfirmed"),
+        ([("FACTURE RECTIFICATIVE", 700, 60)],
+         [("04 72 00 11 22", 50, 60), ("FACTURE RECTIFICATIVE", 700, 60)], {}, "correction_unread"),
+    ],
+)  # fmt: skip
+def test_the_second_reading_never_silences_an_alert_on_the_text(
+    printed: Cells, misread: Cells, change: dict[str, object], code: str
+) -> None:
+    """Le modèle n'a lu ni l'acompte, ni le type : aucune valeur ne porte le doute, seul le texte de
+    la page peut alerter."""
+    read = {**READ, **change}
+    assert alerts([*PAGE, *printed], None, read) == {code}
+    assert alerts([*PAGE, *printed], [*PAGE, *misread], read) == {code}
+
+
+def test_a_client_taken_for_the_vendor_is_caught_on_the_first_reading() -> None:
+    first = [("Client :", 540, 270), *PAGE]
+    read = {**READ, "vendor": {**READ["vendor"], "name": "ACME Conseil SAS"}, "customer": {}}  # type: ignore[dict-item]
+    for second in (None, first, [("C1 :", 540, 270), *PAGE]):
+        assert "vendor_in_customer_block" in alerts(first, second, read)
+
+
+def test_a_total_written_beside_another_label_is_caught_on_the_first_reading() -> None:
+    """« Total HT 1200,00 », relu « Total H7 » : l'étiquette qui contredit le TTC a disparu."""
+    first = [("Total HT" if text == "Total TTC" else text, *at) for text, *at in PAGE]
+    second = [("Total H7" if top == 780 and left == 700 else text, left, top)
+              for text, left, top in first]  # fmt: skip
+    assert alerts(first, None, READ) == alerts(first, second, READ) == {"label_mismatch"}
+
+
+def test_the_same_page_read_twice_raises_no_alert() -> None:
+    assert alerts(PAGE, None, READ) == alerts(PAGE, PAGE, READ) == set()
 
 
 def test_one_disputed_word_makes_the_whole_value_doubtful() -> None:
@@ -521,6 +620,15 @@ def test_a_control_reading_that_takes_too_long_never_rejects_the_document(
     Image.new("L", (600, 400), 255).save(path)
     [word] = loader.load_document(path).words
     assert (word.text, word.confidence) == ("12,50", 0.4)
+    assert loader.load_document(path).pages[0].first_reading is None
+
+    def disagree(image, settings=None, config=PAGE_LAYOUT):  # type: ignore[no-untyped-def]
+        return data if config == PAGE_LAYOUT else {**data, "text": ["12.50"], "conf": [90.0]}
+
+    monkeypatch.setattr(loader, "run_tesseract", disagree)
+    [page] = loader.load_document(path).pages
+    assert (page.text, page.words[0].confidence) == ("12.50", DISPUTED)
+    assert page.first_reading == (word,)
 
     def first_too_slow(image, settings=None, config=PAGE_LAYOUT):  # type: ignore[no-untyped-def]
         raise OcrLimitError("trop long")

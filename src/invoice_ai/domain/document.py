@@ -6,7 +6,7 @@ Produit par `invoice_ai.ocr`, consommé par l'extraction (texte envoyé au LLM) 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 SourceKind = Literal["text_layer", "ocr", "xml"]
@@ -38,6 +38,8 @@ class OcrPage:
     width: int
     height: int
     words: tuple[OcrWord, ...]
+    first_reading: tuple[OcrWord, ...] | None = None
+    """Mots de la première lecture d'un scan, si une seconde y a ajouté des mots ou en a changé."""
 
     def lines(self) -> list[list[OcrWord]]:
         grouped: dict[int, list[OcrWord]] = {}
@@ -61,6 +63,17 @@ class OcrDocument:
     text_layer_mismatch: tuple[str, ...] = ()
     """Identifiants (IBAN, n° de TVA) de la couche texte que la relecture OCR de la page rendue
     ne retrouve pas : la couche texte dit autre chose que ce qui est dessiné."""
+
+    def readings(self) -> tuple[OcrDocument, ...]:
+        """Le document, et le même tel que la première lecture l'a vu. Une alerte levée sur le texte
+        de l'une des deux compte : une confiance nulle n'arrête que les valeurs extraites."""
+        if all(page.first_reading is None for page in self.pages):
+            return (self,)
+        pages = (
+            page if page.first_reading is None else replace(page, words=page.first_reading)
+            for page in self.pages
+        )
+        return self, replace(self, pages=tuple(pages))
 
     @property
     def text(self) -> str:

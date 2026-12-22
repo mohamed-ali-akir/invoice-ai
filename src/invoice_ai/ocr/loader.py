@@ -149,5 +149,5 @@ def _ocr_page(
         layout = read(prepared.ocr, PAGE_LAYOUT)
         words = check_identifiers(merge(layout, sparse.result()))
     height, width = prepared.display.shape
-    page = OcrPage(number=number, width=width, height=height, words=words)
+    page = OcrPage(number, width, height, words, None if words == layout else layout)
     return page, Image.fromarray(prepared.display)
