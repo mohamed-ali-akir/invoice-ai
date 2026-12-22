@@ -17,6 +17,7 @@ import pytest
 from PIL import Image
 from stdnum.exceptions import ValidationError
 
+from invoice_ai.domain.anonymize import sensitive_words
 from invoice_ai.domain.circuit import parse_iban
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
 from invoice_ai.domain.grounding import (
@@ -33,7 +34,8 @@ from invoice_ai.ocr.crosscheck import is_proven_vat
 from invoice_ai.ocr.limits import OcrLimitError
 from invoice_ai.ocr.merge import ADDED_CONFIDENCE, DISPUTED, MAX_LETTERS, MAX_WORDS, merge
 from invoice_ai.ocr.tesseract import PAGE_LAYOUT, SPARSE_TEXT
-from invoice_ai.pipeline import process_document
+from invoice_ai.pipeline import Result, process_document
+from tests.einvoice_samples import Sample, facturx_pdf
 from tests.test_ocr import needs_tesseract
 
 CHAR, HEIGHT = 10, 20
@@ -304,8 +306,10 @@ def scanned(cells: Cells, conf: float = 0.9) -> tuple[OcrWord, ...]:
     )
 
 
-def alerts(first: Cells, second: Cells | None, read: dict[str, object]) -> set[str]:
-    """Alertes de la chaîne complète ; sans seconde lecture, celles de la première seule."""
+def processed(
+    first: Cells, second: Cells | None, read: dict[str, object], known: str | None = None
+) -> Result:
+    """Chaîne complète ; sans seconde lecture, la page telle que la première seule l'a vue."""
     words = scanned(first)
     page = OcrPage(1, 1240, 1754, words)
     if second is not None:
@@ -317,16 +321,20 @@ def alerts(first: Cells, second: Cells | None, read: dict[str, object]) -> set[s
         def extract(self, _: OcrDocument) -> RawInvoice:
             return RawInvoice.model_validate(read)
 
-    result = process_document(
-        Path("x.png"),
-        loader=lambda _: document,
-        extractor=Fixed(),
-        context=RuleContext(today=date(2026, 6, 15)),
+    context = RuleContext(today=date(2026, 6, 15))
+    if known is not None:
+        context = replace(context, known_ibans=lambda _: frozenset({known}))
+    return process_document(
+        Path("x.png"), loader=lambda _: document, extractor=Fixed(), context=context
     )
-    codes = [i.code for i in result.issues if i.severity != "info"]
-    assert len(codes) == len({(i.code, i.field) for i in result.issues if i.severity != "info"})
-    assert (result.status == "approved") is (not codes)
-    return set(codes)
+
+
+def alerts(first: Cells, second: Cells | None, read: dict[str, object]) -> set[str]:
+    result = processed(first, second, read)
+    found = [(i.code, i.field) for i in result.issues if i.severity != "info"]
+    assert len(found) == len(set(found))
+    assert (result.status == "approved") is (not found)
+    return {code for code, _ in found}
 
 
 NET: Cells = [("Règlement déjà reçu", 700, 820), ("400,00", 900, 820), ("Net à payer", 700, 860)]
@@ -368,6 +376,80 @@ def test_a_total_written_beside_another_label_is_caught_on_the_first_reading() -
     second = [("Total H7" if top == 780 and left == 700 else text, left, top)
               for text, left, top in first]  # fmt: skip
     assert alerts(first, None, READ) == alerts(first, second, READ) == {"label_mismatch"}
+
+
+def without(field: str) -> dict[str, object]:
+    vendor = READ["vendor"]
+    assert isinstance(vendor, dict)
+    return {**READ, "vendor": {k: v for k, v in vendor.items() if k != field}}
+
+
+@pytest.mark.parametrize("printed", [True, False])
+def test_the_vat_number_of_the_client_never_becomes_the_vendors(printed: bool) -> None:
+    """« Facturé à » relu « Facturé 4 » : le bloc client n'était plus reconnu, et son n° de TVA,
+    de clé juste, était repris pour le fournisseur."""
+    page = [cell for cell in PAGE if printed or not cell[0].startswith("N° TVA")]
+    page.append(("N° TVA FR83404833048", 700, 300))
+    first, second = ([*page, (label, 700, 240)] for label in ("Facturé à :", "Facturé 4 :"))
+    result = processed(first, second, without("vat_id"))
+    assert result.invoice is not None
+    assert result.invoice.vendor.vat_id == ("FR40303265045" if printed else None)
+
+
+def test_a_changed_iban_is_reported_when_the_second_reading_breaks_it() -> None:
+    """Vraie lecture (doc-0128) : « FR05 1610 … », relu « FROS5 1610 … », oublié par le modèle."""
+    page = [cell for cell in PAGE if not cell[0].startswith("IBAN")]
+    first, second = (
+        [*page, (f"IBAN : {start} 1610 1701 8587 2063 1347 901", 50, 1040)]
+        for start in ("FR05", "FROS5")
+    )
+    for other in (None, first, second):
+        result = processed(first, other, without("iban"), known=IBAN.replace(" ", ""))
+        assert "iban_changed" in {i.code for i in result.issues}, other
+
+
+@pytest.mark.parametrize(
+    ("line", "seen", "code"),
+    [("Total TTC 1 299,00 €", "Total TTC 1 200,00 €", "xml_visible_mismatch"),
+     ("Total TTC 1 200,00 USD", "Total TTC 1 200,00 €", "currency_not_grounded")],
+)  # fmt: skip
+def test_a_scanned_facturx_is_compared_with_both_readings(
+    tmp_path: Path, line: str, seen: str, code: str
+) -> None:
+    """La page visible contredit le XML ; la seconde lecture, seule, lui donne raison."""
+    sample = Sample()
+    top = [("FACTURE FA-2026-0042", 50, 40), ("Blanchet SAS", 50, 80),
+           (f"TVA {sample.vendor_vat}", 50, 120), (f"IBAN {sample.iban}", 50, 160)]  # fmt: skip
+    first, second = (scanned([*top, (text, 50, 300)]) for text in (line, seen))
+    page = OcrPage(1, 1240, 1754, second, first)
+
+    class NoModel:
+        def extract(self, _: OcrDocument) -> RawInvoice:
+            raise AssertionError("le XML fait foi")
+
+    path = facturx_pdf(tmp_path / "f.pdf")
+    codes = []
+    for pages in ((replace(page, first_reading=None),), (page,)):
+        document = OcrDocument("x", "ocr", pages)
+        result = process_document(
+            path,
+            loader=lambda _, d=document: d,  # type: ignore[misc]
+            extractor=NoModel(),
+            context=RuleContext(today=date(2026, 1, 20)),
+        )
+        codes.append(code in {i.code for i in result.issues})
+    assert codes == [False, True]
+
+
+def test_an_identifier_recognised_by_one_reading_is_masked() -> None:
+    first, second = (
+        scanned([(f"IBAN : {start} 1610 1701 8587 2063 1347 901", 50, 40)])
+        for start in ("FR05", "FROS5")
+    )
+    for page in (OcrPage(1, 1240, 1754, second, first), OcrPage(1, 1240, 1754, first, second)):
+        hidden = {item.bbox for item in sensitive_words(page)}
+        assert {w.bbox for w in first[2:]} <= hidden
+    assert len(sensitive_words(replace(page, words=first))) == len(first[2:])
 
 
 def test_the_same_page_read_twice_raises_no_alert() -> None:

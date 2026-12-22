@@ -89,11 +89,12 @@ def _term_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
 
 def sensitive_words(page: OcrPage, terms: Iterable[str] = ()) -> list[Masked]:
     """Boîtes des mots à masquer sur la page, avec la nature de la donnée. Un mot touché en
-    partie par une donnée sensible est masqué en entier."""
+    partie par une donnée sensible est masqué en entier. Un scan est cherché dans ses deux lectures :
+    un IBAN reconnu par une seule est masqué."""
     extra = _term_pattern(terms)
     patterns = [*PATTERNS, *((("terme", extra),) if extra else ())]
-    masked: dict[OcrWord, str] = {}
-    for line in page.lines():
+    masked: dict[BBox, str] = {}
+    for line in (line for reading in page.readings() for line in reading.lines()):
         text, spans = _line_text(line)
         for kind, pattern in patterns:
             for found in pattern.finditer(text):
@@ -102,5 +103,5 @@ def sensitive_words(page: OcrPage, terms: Iterable[str] = ()) -> list[Masked]:
                     continue
                 for word, (start, end) in zip(line, spans, strict=True):
                     if start < found.end() and found.start() < end:
-                        masked.setdefault(word, kind)
-    return [Masked(kind, word.bbox) for word, kind in masked.items()]
+                        masked.setdefault(word.bbox, kind)
+    return [Masked(kind, bbox) for bbox, kind in masked.items()]

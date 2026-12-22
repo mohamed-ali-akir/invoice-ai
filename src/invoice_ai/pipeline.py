@@ -172,7 +172,7 @@ def process_document(
             model_timeout=isinstance(exc, ModelTimeout),
         )
 
-    raw, filled = fill_missing_ids(raw, document.text)
+    raw, filled = fill_missing_ids(raw, document.first_text)
     # Remises absentes de la page d'abord : une remise imprimée bloque ensuite toute réécriture
     # de la quantité ou du prix de sa ligne.
     raw, unwritten = drop_unwritten_line_adjustments(raw, document)
@@ -265,7 +265,9 @@ def _structured(
         issues += (
             hidden_text_issues(document)
             + text_layer_mismatch_issues(document)
-            + xml_visible_issues(einvoice.invoice, document.text)
+            + on_each_reading(
+                document, lambda page: xml_visible_issues(einvoice.invoice, page.text)
+            )
             + on_each_reading(
                 document, lambda page: title_issues(einvoice.invoice.document_type, page)
             )
@@ -274,7 +276,9 @@ def _structured(
                 if not any(i.code == "correction_unread" for i in issues)
                 else []
             )
-            + currency_issues(einvoice.invoice.currency, document)
+            + on_each_reading(
+                document, lambda page: currency_issues(einvoice.invoice.currency, page)
+            )
         )
     issues += validate(einvoice.invoice, context)
     decision = decide(issues)
