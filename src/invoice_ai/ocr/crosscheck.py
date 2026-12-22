@@ -14,9 +14,9 @@ import re
 from collections.abc import Callable, Iterable
 
 import numpy as np
-from stdnum import iban as std_iban
 from stdnum.eu import vat as std_vat
 
+from invoice_ai.domain.iban import is_iban
 from invoice_ai.domain.patterns import VAT
 from invoice_ai.ocr.preprocess import Gray
 
@@ -96,7 +96,7 @@ def _ibans(line: str) -> list[str]:
     found: list[str] = []
     position = 0
     while match := _IBAN_SHAPE.search(text, position):
-        value = _longest_valid_prefix(match.group(), std_iban.is_valid, _MIN_IBAN)
+        value = _longest_valid_prefix(match.group(), is_iban, _MIN_IBAN)
         if value is None:
             position = match.start() + 1
             continue
@@ -182,8 +182,13 @@ def _confusable(a: str, b: str) -> bool:
     return frozenset((a, b)) in OCR_CONFUSIONS
 
 
+def is_proven_vat(value: str) -> bool:
+    """N° de TVA dont la clé juste prouve la lecture : pays à clé faible exclus."""
+    return value[:2] not in _WEAK_KEY and std_vat.is_valid(value)
+
+
 def _is_identifier(value: str) -> bool:
-    return std_iban.is_valid(value) or std_vat.is_valid(value)
+    return is_iban(value) or std_vat.is_valid(value)
 
 
 def is_read(identifier: str, ocr_text: str) -> bool:

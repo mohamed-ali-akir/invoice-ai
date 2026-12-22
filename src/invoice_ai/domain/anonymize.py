@@ -12,12 +12,12 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from stdnum import iban as std_iban
 from stdnum.eu import vat as std_vat
 from stdnum.fr import siren as std_siren
 from stdnum.fr import siret as std_siret
 
 from invoice_ai.domain.document import BBox, OcrPage, OcrWord
+from invoice_ai.domain.iban import is_iban
 
 VAT_COUNTRIES = (
     "AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI"
@@ -49,7 +49,7 @@ def _digits(value: str) -> str:
 
 
 CHECKED: dict[str, Callable[[str], bool]] = {
-    "iban": lambda v: " " in v or bool(std_iban.is_valid(v)),
+    "iban": lambda v: " " in v or is_iban(v),
     "siren": lambda v: bool(std_siren.is_valid(_digits(v))),
     "siret": lambda v: bool(std_siret.is_valid(_digits(v))),
     "tva": lambda v: bool(std_vat.is_valid(re.sub(r"[\s.]", "", v))),

@@ -17,10 +17,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from stdnum import iban as std_iban
 from stdnum import vatin
 from stdnum.exceptions import ValidationError
 from stdnum.fr import siren as fr_siren
+
+from invoice_ai.domain.iban import check_iban
 
 MAX_DIGITS = 12
 """Chiffres avant la virgule d'un montant importé : au-delà, ce n'est pas une commande."""
@@ -70,7 +71,7 @@ def parse_vat(text: str) -> str:
 def parse_iban(text: str) -> str:
     value = compact(_ascii(text, "IBAN"))
     try:
-        std_iban.validate(value)
+        check_iban(value)
     except ValidationError as exc:
         raise ValueError(f"IBAN « {text[:40]} » : clé de contrôle ou format faux") from exc
     return value
