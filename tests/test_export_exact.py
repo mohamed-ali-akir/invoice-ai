@@ -30,7 +30,7 @@ def facture(**changes: Any) -> Invoice:
         "invoice_date": date(2026, 6, 1),
         "due_date": date(2026, 7, 1),
         "currency": "EUR",
-        "vendor": {"name": "Durand SAS", "vat_id": "FR40303265045"},
+        "vendor": {"name": "Durand SAS", "vat_id": "FR00000000000"},
         "subtotal": D("100.00"),
         "tax_rate": D(20),
         "tax_amount": D("20.00"),
@@ -71,6 +71,7 @@ AVOIR: Entries = [
 ECRITURES: list[tuple[Changes, Entries]] = [
     ({}, SIMPLE),
     ({"currency": None}, SIMPLE),
+    ({"retention": D(6), "amount_due": D(114)}, SIMPLE),  # retenue de garantie : toujours due
     ({"document_type": "credit_note"}, AVOIR),  # avoir écrit en montants positifs
     (montants("-100", "-20", "-120", document_type="credit_note"), AVOIR),
     (montants("-100", "-20", "-120"), AVOIR),
@@ -258,9 +259,8 @@ def test_entries_are_exactly_these(changes: Changes, expected: Entries) -> None:
         supplier = entry.account == FOURNISSEUR
         assert entry.label == f"{inv.vendor.name} F-1"
         assert entry.auxiliary_label == (inv.vendor.name if supplier else "")
-        assert entry.auxiliary == (
-            export.auxiliary_account(ExportSettings(), inv.vendor) if supplier else ""
-        )
+        auxiliary = {"Durand SAS": "FDURANDSAS", "X": "FX"}[inv.vendor.name or ""]
+        assert entry.auxiliary == (auxiliary if supplier else "")
 
 
 REFUS = [
@@ -358,7 +358,7 @@ def test_every_other_csv_column() -> None:
         refers_to="F-0",
         prepaid=D(30),
         retention=D(5),
-        amount_due=D(85),
+        amount_due=D(89),
         disbursements=D(4),
     )
     columns = [c for c in export.CSV_COLUMNS if c not in ("type", "ht", "taux", "tva", "ttc")]
@@ -368,7 +368,7 @@ def test_every_other_csv_column() -> None:
         "retenue,net_a_payer,debours"
     )
     assert line == (
-        '7,F-1,2026-06-01,2026-07-01,"Durand, Paris",FR1,FR2,EUR,F-0,30.00,5.00,85.00,4.00'
+        '7,F-1,2026-06-01,2026-07-01,"Durand, Paris",FR1,FR2,EUR,F-0,30.00,5.00,89.00,4.00'
     )
     assert export.csv_text([(7, Invoice())], ("id", "numero", "date", "type")) == (
         "id;numero;date;type\n7;;;facture\n"
