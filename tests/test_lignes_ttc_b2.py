@@ -195,12 +195,93 @@ FAUSSES: dict[str, tuple[str, list[Line], Totals, int, tuple[str, str]]] = {
         0,
         ("5", "1.25E+2"),
     ),
+    "désignation lue sans « carton de 6 »": (
+        BORDEAUX.format(5, "125,00 €", 2, "130,50 €"),
+        [
+            ("Bordeaux rouge 2019", "5", "130,50", None, "750,00"),
+            ("Bordeaux rouge 2020", "2", "130,50", None, "313,20"),
+        ],
+        VIN_TTC,
+        0,
+        ("5", "1.25E+2"),
+    ),
     "quantité et prix non lus, « carton de 6 »": (
         BORDEAUX.format(5, "125,00 €", 2, "130,50 €"),
         [(VIN[0], None, None, None, "750,00"), (VIN[1], "2", "130,50", None, "313,20")],
         VIN_TTC,
         0,
         ("5", "1.25E+2"),
+    ),
+    "quantité 6 pour 5, la TVA de 20 % compense": (
+        """Nuitée hôtel 5 83,33 € 20 % 100,00 € 500,00 €
+Location salle 1 250,00 € 20 % 300,00 € 300,00 €
+Total HT 666,67 €
+TVA 20 % 133,33 €
+Total TTC 800,00 €
+""",
+        [
+            ("Nuitée hôtel", "6", "83,33", None, "500,00"),
+            ("Location salle", "1", "250,00", None, "300,00"),
+        ],
+        taxed("666,67", "20 %", "133,33", "800,00"),
+        0,
+        ("5", "1E+2"),
+    ),
+    "quantité 600 pour 500, la TVA de 20 % compense": (
+        """Gobelet carton 500 0,57 € 20 % 342,00 €
+Touillette bois 100 0,10 € 20 % 12,00 €
+Total HT 295,00 €
+TVA 20 % 59,00 €
+Total TTC 354,00 €
+""",
+        [
+            ("Gobelet carton", "600", "0,57", None, "342,00"),
+            ("Touillette bois", "100", "0,10", None, "12,00"),
+        ],
+        taxed("295,00", "20 %", "59,00", "354,00"),
+        0,
+        ("5E+2", "0.57"),
+    ),
+    "désignation sur deux rangées, 5 lu pour 6": (
+        """Perceuse sans 6 15,00 € 20 % 90,00 €
+fil
+Formation outillage 6 10,00 € 10 % 60,00 €
+Total HT 129,55 €
+Total TVA 20,45 €
+Total TTC 150,00 €
+""",
+        [
+            ("Perceuse sans fil", "5", "15,00", None, "90,00"),
+            ("Formation outillage", "6", "10,00", None, "60,00"),
+        ],
+        {"subtotal": "129,55", "tax_amount": "20,45", "total": "150,00"},
+        0,
+        ("6", "15"),
+    ),
+    "quantité 1, montant TTC lu comme prix": (
+        """Café en grains 1 122,97 € 20 % 147,56 €
+Perceuse sans fil 3 20,00 € 20 % 72,00 €
+Total HT 182,97 €
+TVA 20 % 36,59 €
+Total TTC 219,56 €
+""",
+        [
+            ("Café en grains", "1", "147,56", None, "147,56"),
+            ("Perceuse sans fil", "3", "20,00", None, "72,00"),
+        ],
+        taxed("182,97", "20 %", "36,59", "219,56"),
+        0,
+        ("1", "122.97"),
+    ),
+    "quantité imprimée mais non lue": (
+        ECRANS,
+        [
+            ("Écran 27 pouces", None, "250,00", None, "600,00"),
+            ("Clavier sans fil", "3", "40,00", None, "144,00"),
+        ],
+        taxed("620,00", "20 %", "124,00", "744,00"),
+        0,
+        ("2", "2.5E+2"),
     ),
 }
 
@@ -237,7 +318,46 @@ def test_a_discount_that_is_not_printed_never_passes(discount: str) -> None:
     assert kept[0][3] is None or status == "needs_review", (kept[0], codes)
 
 
+@pytest.mark.parametrize(
+    ("row", "rate", "wrong"),
+    [
+        ("40 1,00 € 5 % 5,5 % 38,00 €", "5,5 %", "5,5 %"),
+        ("1000 0,08 € 25 % 20 % 60,00 €", "20 %", "20 %"),
+        ("1000 0,05 € 20 % 10 % 40,00 €", "10 %", "10 %"),
+        ("500 0,20 € 5,00 € 5,5 % 95,00 €", "5,5 %", "5,5 %"),
+    ],
+)
+def test_the_vat_rate_read_as_a_discount_never_passes(row: str, rate: str, wrong: str) -> None:
+    """La colonne Taux recopiée en remise : l'écart ne doit pas passer pour un arrondi."""
+    quantity, price, *_ = row.split()
+    amount = D(row.split()[-2].replace(",", "."))
+    share = D(rate.split()[0].replace(",", "."))
+    tax = ((amount + 100) * share / 100).quantize(CENT, ROUND_HALF_UP)
+    fr = {k: f"{v:.2f}".replace(".", ",")
+          for k, v in (("ht", amount + 100), ("tva", tax), ("ttc", amount + 100 + tax))}  # fmt: skip
+    rows = f"""Vis à bois {row}
+Caisse à outils 1 100,00 € {rate} 100,00 €
+Total HT {fr["ht"]} €
+TVA {rate} {fr["tva"]} €
+Total TTC {fr["ttc"]} €
+"""
+    lines: list[Line] = [
+        ("Vis à bois", quantity, price, wrong, row.split()[-2]),
+        ("Caisse à outils", "1", "100,00", None, "100,00"),
+    ]
+    status, codes, kept = outcome(rows, lines, taxed(fr["ht"], rate, fr["tva"], fr["ttc"]))
+    assert status == "needs_review", (kept, codes)
+
+
 # --- Une facture juste, bien lue, est approuvée telle quelle ------------------------------------
+
+DEUX_TAUX = """Perceuse sans fil 2 50,00 € 20 % 120,00 €
+Café en grains 10 10,00 € 5,5 % 105,50 €
+"""
+DEUX_TAUX_LUS: list[Line] = [
+    ("Perceuse sans fil", "2", "50,00", None, "120,00"),
+    ("Café en grains", "10", "10,00", None, "105,50"),
+]
 
 JUSTES: dict[str, tuple[str, list[Line], Totals]] = {
     "prix TTC de référence": (
@@ -301,6 +421,61 @@ Total TTC 169,20 €
         ],
         {"subtotal": "620,00", "tax_amount": "124,00", "total": "744,00"},
     ),
+    "deux taux, aucun au pied": (
+        DEUX_TAUX + "Total HT 200,00 €\nTotal TVA 25,50 €\nTotal TTC 225,50 €\n",
+        DEUX_TAUX_LUS,
+        {"subtotal": "200,00", "tax_amount": "25,50", "total": "225,50"},
+    ),
+    "petit total, taux non lu": (
+        """Clé plate 3 1,39 € 20 % 5,00 €
+Total HT 4,17 €
+TVA 0,83 €
+Total TTC 5,00 €
+""",
+        [("Clé plate", "3", "1,39", None, "5,00")],
+        {"subtotal": "4,17", "tax_amount": "0,83", "total": "5,00"},
+    ),
+    "quantité et prix imprimés sous la ligne": (
+        """Menu du jour 50,00 €
+2 x 25,00 €
+Boisson 12,00 €
+3 x 4,00 €
+Total HT 62,00 €
+TVA non applicable, art. 293 B du CGI
+Total à payer 62,00 €
+""",
+        [
+            ("Menu du jour", "2", "25,00", None, "50,00"),
+            ("Boisson", "3", "4,00", None, "12,00"),
+        ],
+        exempt("62,00"),
+    ),
+    "référence chiffrée, quantité 1 sous-entendue": (
+        """4521 Audit de sécurité 1 500,00 €
+4522 Déplacement 80,00 €
+Total HT 1 580,00 €
+TVA non applicable, art. 293 B du CGI
+Total à payer 1 580,00 €
+""",
+        [
+            ("Audit de sécurité", None, "1 500,00", None, "1 500,00"),
+            ("Déplacement", None, "80,00", None, "80,00"),
+        ],
+        exempt("1 580,00"),
+    ),
+    "quantité 1 sous-entendue": (
+        """Audit de sécurité 2026 1 500,00 €
+Déplacement 80,00 €
+Total HT 1 580,00 €
+TVA non applicable, art. 293 B du CGI
+Total à payer 1 580,00 €
+""",
+        [
+            ("Audit de sécurité 2026", "1", "1 500,00", None, "1 500,00"),
+            ("Déplacement", "1", "80,00", None, "80,00"),
+        ],
+        exempt("1 580,00"),
+    ),
 }
 
 
@@ -310,9 +485,62 @@ def test_a_right_reading_is_approved_as_it_is(name: str) -> None:
     status, codes, kept = outcome(rows, lines, totals)
     assert (status, codes) == ("approved", [])
     for line, row in zip(lines, kept, strict=True):
-        assert [D(x) for x in row[1:3] if x] == [D(x.replace(",", ".")) for x in line[1:3] if x], (
-            row
-        )
+        read = [D(x.replace(" ", "").replace(",", ".")) for x in line[1:3] if x]
+        assert [D(x) for x in row[1:3] if x] == read, row
+
+
+def test_foreign_vat_not_read_takes_the_gross_unit_price() -> None:
+    """« PU HT, PU TTC, Total TTC » à 21 %, taux non lu : quantité × PU TTC = montant."""
+    rows = """Café en grains 12 397,30 € 21 % 480,73 € 5 768,76 €
+Formation utilisateurs 4 5,00 € 21 % 6,05 € 24,20 €
+Total HT 4 787,57 €
+TVA 21 % 1 005,39 €
+Total TTC 5 792,96 €
+"""
+    lines: list[Line] = [
+        ("Café en grains", "13", "397,30", None, "5 768,76"),
+        ("Formation utilisateurs", "4", "5,00", None, "24,20"),
+    ]
+    totals = {"subtotal": "4 787,57", "tax_amount": "1 005,39", "total": "5 792,96"}
+    status, codes, kept = outcome(rows, lines, totals)
+    assert status == "approved", codes
+    assert [row[1:3] for row in kept] == [("12", "480.73"), ("4", "5")]
+
+
+def test_foreign_vat_not_read_is_deduced_from_the_totals() -> None:
+    """La même, désignations coupées : aucune rangée sûre, la règle seule doit suffire."""
+    rows = """Formation 1 5,00 € 21 % 6,05 € 6,05 €
+utilisateurs
+Nuitée hôtel 12 163,91 € 21 % 198,33 € 2 379,96 €
+Lyon
+Total HT 1 971,91 €
+TVA 21 % 414,10 €
+Total TTC 2 386,01 €
+"""
+    lines: list[Line] = [
+        ("Formation utilisateurs", "1", "5,00", None, "6,05"),
+        ("Nuitée hôtel Lyon", "12", "163,91", None, "2 379,96"),
+    ]
+    totals = {"subtotal": "1 971,91", "tax_amount": "414,10", "total": "2 386,01"}
+    status, codes, _ = outcome(rows, lines, totals)
+    assert status == "approved", codes
+
+
+def test_the_quantity_equal_to_the_net_price_is_still_a_quantity() -> None:
+    rows = """Nuitée hôtel Lyon 8 8,00 € 19 % 9,52 € 76,16 €
+Vis à bois 250 0,15 € 19 % 0,18 € 45,00 €
+Total HT 101,82 €
+TVA 19 % 19,34 €
+Total TTC 121,16 €
+"""
+    lines: list[Line] = [
+        ("Nuitée hôtel Lyon", "9", "8,00", None, "76,16"),
+        ("Vis à bois", "250", "0,15", None, "45,00"),
+    ]
+    totals = {"subtotal": "101,82", "tax_amount": "19,34", "total": "121,16"}
+    status, codes, kept = outcome(rows, lines, totals)
+    assert status == "approved", codes
+    assert [row[1:3] for row in kept] == [("8", "9.52"), ("2.5E+2", "0.15")]
 
 
 def test_foreign_vat_lines_are_right_too() -> None:
@@ -354,8 +582,9 @@ def test_unit_price_rounded_from_the_reference_price(rate: Decimal) -> None:
 @pytest.mark.parametrize("share", [D(10), D(15), D(20), D(33)])
 def test_unit_price_rounded_after_its_discount(share: Decimal) -> None:
     rng = random.Random(f"remise {share}")
+    # Sous 3 €, l'arrondi du prix ne se distingue plus d'une autre remise : la ligne est relue.
     for _ in range(400):
-        price, quantity = D(rng.randint(50, 90000)) / 100, rng.randint(1, 60)
+        price, quantity = D(rng.randint(300, 90000)) / 100, rng.randint(1, 60)
         net = (price * (100 - share) / 100).quantize(CENT, ROUND_HALF_UP)
         discount = (quantity * price * share / 100).quantize(CENT, ROUND_HALF_UP)
         line = LineItem(

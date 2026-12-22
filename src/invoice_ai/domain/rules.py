@@ -227,43 +227,68 @@ def totals_consistent(inv: Invoice, _: RuleContext) -> list[Issue]:
 
 
 def _line_rates(inv: Invoice, due: Decimal) -> set[Decimal]:
-    """Taux de TVA que la facture porte ; aucun n'est lu : le taux légal que donnent ses totaux
-    (`due` : TTC hors débours). Vide sur une facture sans TVA."""
-    read = (inv.tax_rate, *(vat.rate for vat in inv.vat_breakdown))
-    rates = {rate for rate in read if rate}
-    if rates or not inv.subtotal:
-        return rates
-    found = (due / inv.subtotal - 1) * 100
-    return {rate for rate in FRENCH_VAT_RATES if rate and abs(found - rate) < Decimal("0.05")}
+    """Taux de TVA que la facture porte. Un taux non lu se déduit de sa base et de sa TVA, ou des
+    totaux (`due` : TTC hors débours) ; s'ils ne donnent aucun taux légal (plusieurs taux sans
+    ventilation), tous sont possibles. Vide sur une facture sans TVA."""
+    legal = {rate for rate in FRENCH_VAT_RATES if rate}
+    rates = {vat.rate for vat in inv.vat_breakdown if vat.rate}
+    unread = [(vat.base, vat.amount) for vat in inv.vat_breakdown if vat.rate is None]
+    if inv.tax_rate:
+        rates.add(inv.tax_rate)
+        unread = []
+    elif not inv.vat_breakdown and inv.subtotal is not None:
+        unread = [(inv.subtotal, due - inv.subtotal)]
+    for base, tax in unread:
+        if base is None or tax is None:
+            return rates | legal
+        if tax:
+            rates |= {r for r in legal | FOREIGN_VAT_RATES if close(base * r / 100, tax)} or legal
+    return rates
+
+
+FOREIGN_VAT_RATES = frozenset(Decimal(r) for r in range(16, 28))
+"""Taux normaux des voisins européens (19 % en Allemagne, 21 % en Belgique… 27 % en Hongrie) :
+reconnus seulement quand les totaux les donnent au centime."""
+
+
+NET_PRICE_ROUNDING = Decimal("0.0025")
+"""Part du brut au-delà de laquelle un écart n'est plus l'arrondi d'un prix remisé : c'est une autre
+remise (« 5,5 % », la colonne Taux, lue pour « 5 % » sur 40 × 1,00)."""
 
 
 def _rounded_unit(line: LineItem, amount: Decimal, factor: Decimal, expected: Decimal) -> bool:
     """Le montant est la quantité × un prix arrondi au centime, et redonne le calcul une fois
     divisé par `factor`, à un demi-centime près par unité (plus un pour la remise)."""
-    if not line.quantity:
+    if not line.quantity or line.unit_price is None:
         return False
     cents = amount / line.quantity * 100
     rounding = (abs(line.quantity) + 1) * Decimal("0.005")
+    if line.discount:
+        rounding = min(rounding, abs(line.quantity * line.unit_price) * NET_PRICE_ROUNDING)
     return cents == cents.to_integral_value() and abs(amount / factor - expected) <= rounding
 
 
-def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Decimal) -> bool:
-    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : la somme des lignes vaut
-    le TTC, et le montant de la ligne est le calcul HT × (1 + un taux de la facture), arrondi au
-    total ou d'abord au prix unitaire (5 × 152,08, soit 138,25 + 10 %). Seulement les taux de la
-    facture : à n'importe quel taux légal, un prix faux de 10 ou de 20 % tomberait juste."""
+def gross_line_rates(inv: Invoice) -> set[Decimal]:
+    """Taux de TVA compris dans les montants des lignes : ceux de la facture si la somme des lignes
+    vaut le TTC, aucun si les lignes sont en HT."""
     amounts = [item.amount for item in inv.line_items if item.amount is not None]
     if inv.total is None or len(amounts) < len(inv.line_items):
-        return False
+        return set()
     due = inv.total - (-1 if inv.total < 0 else 1) * (inv.disbursements or Decimal(0))
     summed = sum(amounts, Decimal(0))
-    if not (close(summed, inv.total) or close(summed, due)):
-        return False
+    return _line_rates(inv, due) if close(summed, inv.total) or close(summed, due) else set()
+
+
+def _line_incl_vat(inv: Invoice, line: LineItem, expected: Decimal, amount: Decimal) -> bool:
+    """Colonnes « PU HT » et « Total TTC » (Amazon Business, Manutan) : le montant de la ligne est
+    le calcul HT × (1 + un taux de la facture), arrondi au total ou d'abord au prix unitaire
+    (5 × 152,08, soit 138,25 + 10 %). Seulement les taux de la facture : à n'importe quel taux
+    légal, un prix faux de 10 ou de 20 % tomberait juste."""
     adjusted = bool(line.discount or line.charge)
     return any(
         close(expected * factor, amount)
         or (not adjusted and _rounded_unit(line, amount, factor, expected))
-        for factor in (1 + rate / 100 for rate in _line_rates(inv, due))
+        for factor in (1 + rate / 100 for rate in gross_line_rates(inv))
     )
 
 

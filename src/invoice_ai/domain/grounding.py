@@ -33,7 +33,7 @@ from invoice_ai.domain.normalize import (
     normalize,
     parse_amount,
 )
-from invoice_ai.domain.rules import line_gap
+from invoice_ai.domain.rules import gross_line_rates, line_gap
 
 FUZZY_FIELDS = {"vendor.name": 0.9, "document_type": 0.9}
 VAT_LINE_FIELD = re.compile(r"vat_breakdown\.\d+\.(base|amount)")
@@ -290,21 +290,35 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
     rates = _vat_rates(raw)
     language = raw.language
     invoice = normalize(raw).invoice
+    gross_rates = gross_line_rates(invoice)
     issues: list[Issue] = []
     lines = []
     for k, (line, read) in enumerate(zip(raw.line_items, invoice.line_items, strict=True)):
         found = None
         row = owned[k]
         half_read = (read.quantity is None) != (read.unit_price is None)
-        wrong = half_read or line_gap(invoice, read) is not None
+        refused = line_gap(invoice, read) is not None
+        wrong = half_read or refused
         if not wrong and row is not None:
             wrong = any(
                 value and locate_all(value, rows[row])[0] < 1.0
                 for value in (line.quantity, line.unit_price)
             )
         if wrong and row is not None and _in_order(owned, k):
-            found = _printed_quantity_and_price(line, rows[row], language, rates)
+            found = _printed_quantity_and_price(line, rows[row], language, rates, gross_rates)
         if found is None:
+            printed = row if row is not None else _amount_row(line, rows)
+            stray = _stray_value(line, rows[printed], language) if printed is not None else None
+            if stray and not refused:  # refusée, la ligne est déjà signalée
+                issues.append(
+                    Issue(
+                        code="line_value_not_on_row",
+                        field=f"line_items.{k}.{stray}",
+                        severity="warning",
+                        message=f"ligne {k + 1} : « {getattr(line, stray) or 'non lu'} » n'est pas "
+                        "sur la rangée de la ligne, qui porte un autre nombre",
+                    )
+                )
             lines.append(line)
             continue
         quantity, price = found
@@ -321,6 +335,77 @@ def unit_price_from_row(raw: RawInvoice, document: OcrDocument) -> tuple[RawInvo
     if not issues:
         return raw, []
     return raw.model_copy(update={"line_items": lines}), issues
+
+
+CENTS = re.compile(r"[.,]\d{2}$")
+PLAIN_NUMBER = re.compile(r"[-−]?(?:\d{1,3}(?: \d{3})+|\d+)(?:[.,]\d+)*")
+
+
+def _amount_row(line: RawLineItem, rows: list[list[OcrWord]]) -> int | None:
+    """La seule rangée qui porte le montant de la ligne et un mot de sa désignation : assez pour
+    y vérifier une valeur (désignation coupée sur deux rangées), pas pour y en prendre une."""
+    wanted = _description_words(line.description)
+    found = [
+        r
+        for r, row in enumerate(rows)
+        if wanted & {w for word in row for w in _description_words(word.text)}
+        and line.amount
+        and locate_all(line.amount, row)[0] >= 1.0
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def _stray_value(line: RawLineItem, row: list[OcrWord], language: Language | None) -> str | None:
+    """« quantity » ou « unit_price » quand cette valeur n'est pas sur la rangée de la ligne (ou
+    n'est pas lue, l'autre l'étant), alors que la rangée imprime un nombre que la lecture ne
+    reprend nulle part. Rien à dire d'une rangée sans autre nombre : quantité et prix sont
+    imprimés ailleurs, ou sous-entendus (1), ni d'une ligne au forfait."""
+    if not line.quantity and not line.unit_price:
+        return None
+
+    def num(text: str | None) -> Decimal | None:
+        value = parse_amount(text, language).value if text else None
+        return None if value is None else abs(value)
+
+    texts = [w.text.strip("€$£") for w in row]
+    named = locate_all(line.description, row)[1] if line.description else []
+    known = {id(w) for found in named for w in found}
+    unread = {
+        j for j, w in enumerate(row) if id(w) not in known and PLAIN_NUMBER.fullmatch(texts[j])
+    }
+    unread -= {j for j in unread if j + 1 < len(row) and texts[j + 1].startswith("%")}
+    missing = []
+    amount_at: set[int] = set()
+    for name in ("amount", "discount", "quantity", "unit_price"):
+        value = num(getattr(line, name))
+        windows = [
+            range(i, i + size)
+            for size in (1, 2, 3)
+            for i in range(len(row) - size + 1)
+            if value is not None and num(_digits(" ".join(texts[i : i + size]))) == value
+        ]
+        ends = {max(j for j in window if texts[j]) for window in windows}
+        if name == "amount":
+            amount_at = ends
+        elif (
+            name == "unit_price"
+            and len(ends) == 1
+            and ends == amount_at
+            and any(CENTS.search(texts[j]) for j in unread)
+        ):
+            windows = []  # prix 140,18 lu sur le montant 140,18, à côté d'un prix non lu
+        for window in windows:
+            unread -= set(window)
+        implied = name == "quantity" and value is None and num(line.unit_price) == num(line.amount)
+        if not windows and not implied and name in ("quantity", "unit_price"):
+            missing.append(name)
+    return missing[0] if missing and unread else None
+
+
+def _digits(text: str) -> str | None:
+    """« 10h », « x2 », « 1 200,00 » → le nombre seul ; None si le texte en porte plusieurs."""
+    found = PLAIN_NUMBER.findall(text)
+    return found[0] if len(found) == 1 else None
 
 
 QUANTITY_TOKEN = re.compile(r"\d{1,4}(?:[.,]00)?")
@@ -390,6 +475,7 @@ def _printed_quantity_and_price(
     row: list[OcrWord],
     language: Language | None,
     rates: set[Decimal],
+    gross_rates: set[Decimal],
 ) -> tuple[str, str] | None:
     """(quantité, prix) imprimés dans deux colonnes voisines de la rangée de la ligne, ou None."""
 
@@ -432,9 +518,8 @@ def _printed_quantity_and_price(
         return None
     numbers = {j for j, text in enumerate(rest) if re.search(r"\d", text)} - percent
     candidates: set[tuple[str, str]] = set()
-    # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul, sans autre
-    # valeur entre les deux (un taux « 20 % » mis à part) : le « 6 » de « carton de 6 » × la TVA
-    # de la ligne vaut son TTC. Seul un couple unique est retenu.
+    # Prix : chaque fenêtre de 1 à 3 mots (« 1 221,93 ») ; quantité : un entier seul, hors taux
+    # (« 20 % »). Seul un couple unique est retenu.
     # Après le prix, l'entier ne commence pas un autre montant : le « 5 » du TTC « 5 595,41 » ×
     # la TVA de la ligne vaut son HT.
     heads = {
@@ -442,6 +527,7 @@ def _printed_quantity_and_price(
         for j in range(len(rest) - 1)
         if j + 1 not in taken and PRINTED_AMOUNT.fullmatch(f"{rest[j]} {rest[j + 1]}")
     }
+
     for i in range(len(rest)):
         for size in (1, 2, 3):
             piece = " ".join(rest[i : i + size]).strip()
@@ -452,17 +538,28 @@ def _printed_quantity_and_price(
                 continue
             for j in numbers - taken - set(range(i, i + size)):
                 token = rest[j]
-                between = range(j + 1, i) if j < i else range(i + size, j)
-                if numbers & set(between) or not QUANTITY_TOKEN.fullmatch(token):
+
+                if not QUANTITY_TOKEN.fullmatch(token):
                     continue
+
                 if j > i and j in heads:
                     continue
                 q = Decimal(token.replace(",", "."))
                 if q > 0 and abs(q * value - abs(amount)) <= Decimal("0.01"):
                     candidates.add((token, piece))
-    if len(candidates) != 1:
+    if len({(num(token), num(piece)) for token, piece in candidates}) != 1:
         return None
-    [(token, piece)] = candidates
+    # « 8 8,00 € 9,52 € » : la quantité 8 et le prix HT 8,00 donnent le même couple.
+    token, piece = max(candidates, key=lambda found: found[0].isdigit())
+    # « 5 Bordeaux carton de 6 125,00 750,00 » : 6 × 125 = 5 × 125 + 20 % de TVA. Deux entiers de la
+    # rangée expliquent le montant, aucun n'est retenu.
+    value = num(piece)
+    others = {num(w.text) for w in row if w.text.isdigit()} - {num(token), None}
+    for other in others:
+        for rate in gross_rates:
+            gross = (other or 0) * (value or 0) * (1 + rate / 100)
+            if abs(gross - abs(amount)) <= Decimal("0.02"):
+                return None
     # « 4,00 50,00 » se lit dans les deux sens : ce couple n'est jamais retenu, mais il écarte
     # l'entier d'une désignation tronquée (« Carte cadeau 50 € ») qui tombe juste par hasard.
     return (token, piece) if token.isdigit() else None
