@@ -41,8 +41,12 @@ _KINDS: tuple[tuple[range, Callable[[str], bool]], ...] = (
 """Longueurs possibles et contrôle de la clé : IBAN, puis n° de TVA intracommunautaire."""
 
 
-_LABEL = re.compile(r"(?:IBAN|TVA|VAT)[^0-9]{0,30}$")
-"""« N° TVA intracommunautaire : » juste avant l'identifiant, séparateurs retirés."""
+_LABEL = re.compile(
+    r"(?:IBAN|TVA|VAT)(?:INTRA[A-Z]*|N[°Oº]?|NUM[EÉ]RO|NUMBER|ID|REG[A-Z]*|CEE|UE)*$"
+)
+"""« N° TVA intracommunautaire : » juste avant l'identifiant, séparateurs retirés. « TVA sur les
+débits, facture FA-2025… » n'en est pas une."""
+_OTHER_COUNTRIES = frozenset({"FI", "GR", "HR"})
 
 Position = tuple[int, int]
 """Mot, caractère dans le mot."""
@@ -57,7 +61,8 @@ def _writings(text: str, labelled: bool) -> Iterator[str]:
     if sum(char in _DIGIT_FOR for char in body) > MAX_DOUBTS:
         return
     countries = [text[:2]] if text[:2].isascii() and text[:2].isalpha() else []
-    if labelled and (text[0] == "F" or text[1] == "R"):
+    near_france = (text[0] == "F" or text[1] == "R") and text[:2] not in _OTHER_COUNTRIES
+    if labelled and near_france:
         countries.append("FR")
     choices = [
         (_DIGIT_FOR[c],) if c in _DIGIT_FOR and not c.isalnum() else (c, _DIGIT_FOR.get(c, c))

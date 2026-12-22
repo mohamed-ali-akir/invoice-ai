@@ -11,7 +11,6 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -22,9 +21,7 @@ from invoice_ai.domain.circuit import parse_iban
 from invoice_ai.domain.document import BBox, OcrDocument, OcrPage, OcrWord
 from invoice_ai.domain.grounding import (
     OCR_THRESHOLD,
-    _amount_due_differs,
     ground,
-    title_issues,
 )
 from invoice_ai.domain.iban import check_iban, is_iban
 from invoice_ai.domain.models import Invoice, RawInvoice
@@ -83,32 +80,33 @@ def test_the_same_page_read_twice_is_that_page() -> None:
         assert lines(merge(page, page)) == lines(page)
 
 
-def test_missed_words_come_back_on_their_line_and_nothing_is_lost_or_doubled() -> None:
-    """Chaque lecture saute des mots au hasard : la réunion a tous ceux que l'une ou l'autre a vus,
-    une seule fois, sur leur ligne, sauf ceux que la seconde voit seule sans en être sûre."""
+def test_missed_numbers_come_back_on_their_line_and_nothing_else_is_added() -> None:
+    """Chaque lecture saute des mots au hasard : la réunion a tous ceux de la première, et les
+    nombres que la seconde voit seule, une seule fois, sur leur ligne. Ni texte ni ligne ajoutés."""
     rng = random.Random(2)
-    for _ in range(300):
-        page = random_page(rng)
+    added = 0
+    for _ in range(400):
+        page = [w if rng.random() < 0.5 else replace(w, text=str(len(w.text)) * len(w.text))
+                for w in random_page(rng)]  # fmt: skip
         first = [w for w in page if rng.random() < 0.7]
         second = [w for w in page if rng.random() < 0.9]
         merged = merge(first, second)
         seen = Counter(w.text for w in merged)
         assert not seen - Counter(w.text for w in page)
         assert not Counter(w.text for w in first) - seen
-        for word in second:
-            if word.confidence >= ADDED_CONFIDENCE and word not in first:
-                alone = [w for w in second if w.line == word.line and w not in first]
-                if all(w.confidence >= ADDED_CONFIDENCE for w in alone):
-                    assert seen[word.text], (word, lines(merged))
         tops = {w.line: w.bbox.top for w in merged}
         assert all(w.bbox.top == tops[w.line] for w in merged)
-        assert [tops[n] for n in sorted(tops)] == sorted(tops.values())
+        assert sorted(tops.values()) == sorted({w.bbox.top for w in first})
+        new = [w for w in merged if (w.text, w.bbox) not in {(f.text, f.bbox) for f in first}]
+        assert all(w.text.isdigit() and w.confidence == DISPUTED for w in new), new
+        added += len(new)
+    assert added > 200
 
 
 def test_a_missed_total_joins_its_label() -> None:
     first = row("Total TTC", 100, 0) + row("Merci", 200, 1)
     second = row("120,00 €", 101, 0, left=400) + row("1", 40, 1, left=300)
-    assert lines(merge(first, second)) == ["1", "Total TTC 120,00 €", "Merci"]
+    assert lines(merge(first, second)) == ["Total TTC 120,00", "Merci"]
 
 
 def test_the_surer_reading_of_a_number_wins_and_keeps_its_line() -> None:
@@ -263,23 +261,18 @@ def test_a_label_stays_as_the_first_reading_writes_it() -> None:
     assert merge(first, row("Tolal HI 100,00", 0, 0, conf=0.95)) == tuple(first)
 
 
-def test_a_sentence_seen_by_the_second_reading_never_joins_a_total() -> None:
-    first = row("Net à payer 800,00", 0, 0, left=400)
-    second = row("Pas d'escompte pour paiement anticipé", 0, 0)
-    assert sorted(lines(merge(first, second))) == [
-        "Net à payer 800,00", "Pas d'escompte pour paiement anticipé"
-    ]  # fmt: skip
-
-
-def test_lines_seen_by_the_second_reading_do_not_push_the_title_away() -> None:
-    first = [w for n in range(11) for w in row(f"Adresse {n}", 100 + 40 * n, n)]
-    first += row("AVOIR n° 12", 600, 11)
-    second = [w for n in range(3) for w in row("Siège social", 30 * n, n)]
-    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, merge(first, second)),))
-    assert [i.code for i in title_issues("invoice", document)] == ["document_type_unconfirmed"]
-    low = [w for n in range(13) for w in row(f"Adresse {n}", 40 * n, n)] + row("AVOIR", 600, 13)
-    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, tuple(low)),))
-    assert not title_issues("invoice", document)
+@pytest.mark.parametrize(
+    "missed",
+    ["Pas d'escompte pour paiement anticipé", "Escompte 2 % sous 8 jours", "Votre réf. : 4512",
+     "Relevé d'identité bancaire 30006 00001", "Zone artisanale", "an"],
+)  # fmt: skip
+@pytest.mark.parametrize("top", [0, 12, 30, 40, 80])
+def test_no_text_and_no_line_is_ever_added(missed: str, top: int) -> None:
+    """Un texte de plus à côté du titre, du bloc client ou du net à payer y éteindrait une alerte
+    levée sur la première lecture."""
+    first = row("Client", 0, 0, left=700) + row("ACME Conseil SAS", 30, 1, left=700)
+    first += row("Net à payer 800,00", 80, 2, left=700)
+    assert merge(first, first + row(missed, top, 9)) == tuple(first)
 
 
 def test_one_disputed_word_makes_the_whole_value_doubtful() -> None:
@@ -294,11 +287,15 @@ def test_one_disputed_word_makes_the_whole_value_doubtful() -> None:
         assert found.confidence < OCR_THRESHOLD
 
 
-def test_a_word_seen_by_the_second_reading_alone_stays_doubtful() -> None:
-    merged = merge(row("Total", 0, 0), row("5,10 Net ssss", 100, 0, conf=0.96))
-    assert [(w.text, w.confidence) for w in merged[1:]] == [
-        ("5,10", DISPUTED), ("Net", DISPUTED), ("ssss", DISPUTED)
-    ]  # fmt: skip
+def test_a_letter_seen_between_two_words_of_a_cell_is_not_added() -> None:
+    first = [*row("Net", 0, 0), *row("payer 800,00", 0, 0, left=50)]
+    second = [*first, OcrWord("à", 0.95, BBox(36, 0, 8, HEIGHT), 0)]
+    assert merge(first, second) == tuple(first)
+
+
+def test_a_number_seen_by_the_second_reading_alone_is_doubtful() -> None:
+    merged = merge(row("Total", 0, 0), row("5,10", 0, 0, conf=0.96, left=400))
+    assert [(w.text, w.confidence) for w in merged[1:]] == [("5,10", DISPUTED)]
 
 
 def test_a_page_of_dust_is_left_to_the_first_reading() -> None:
@@ -324,9 +321,10 @@ def test_a_longer_reading_of_the_same_place_is_not_added_twice() -> None:
 
 def test_noise_seen_by_the_second_reading_alone_is_left_out() -> None:
     first = row("Total 12,00", 0, 0)
-    for noise in (row("7l,B", 100, 1, conf=ADDED_CONFIDENCE - 0.01), row("— |", 100, 1)):
-        assert lines(merge(first, noise)) == ["Total 12,00"]
-    assert lines(merge([], row("Total 12,00", 0, 0))) == ["Total 12,00"]
+    weak = ADDED_CONFIDENCE - 0.01
+    for noise in (row("71,8", 0, 0, conf=weak, left=400), row("— |", 0, 0, left=400)):
+        assert merge(first, noise) == tuple(first)
+    assert merge([], row("Total 12,00", 0, 0)) == ()
     assert merge([], []) == ()
 
 
@@ -446,7 +444,8 @@ def test_the_country_code_may_lose_one_letter_behind_its_label(label: str) -> No
 @pytest.mark.parametrize(
     "number",
     ["FA-2025-0001336", "FA202501-00179", "FC20250100179", "PR20250100179", "F-202501-001440",
-     "FA 2025 0001336", "TVA 20 % FA-2025-0001336"],
+     "FA 2025 0001336", "TVA 20 % FA-2025-0001336", "TVA HR20250001336",
+     "TVA sur les débits Facture FA-2025-0001336"],
 )  # fmt: skip
 def test_an_invoice_number_whose_key_is_right_by_chance_is_left_alone(number: str) -> None:
     assert is_proven_vat("FR20250001336") and is_proven_vat("FR20250100179")
@@ -529,20 +528,3 @@ def test_a_control_reading_that_takes_too_long_never_rejects_the_document(
     monkeypatch.setattr(loader, "run_tesseract", first_too_slow)
     with pytest.raises(OcrLimitError):
         loader.load_document(path)
-
-
-@pytest.mark.parametrize(
-    ("above", "missed_deposit"),
-    [
-        ("Pas d'escompte pour paiement anticipé", True),
-        ("Sans escompte", True),
-        ("Escompte pour paiement anticipé : néant", True),
-        ("Escompte 2 % pour paiement anticipé", False),
-    ],
-)
-def test_no_discount_above_the_amount_due_hides_no_deposit(
-    above: str, missed_deposit: bool
-) -> None:
-    page = row("Total TTC 1000,00", 0, 0) + row(above, 40, 1) + row("Net à payer 800,00", 80, 2)
-    document = OcrDocument("x", "ocr", (OcrPage(1, 600, 800, tuple(page)),))
-    assert _amount_due_differs(Decimal(1000), document.text) is missed_deposit

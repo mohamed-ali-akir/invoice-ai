@@ -685,25 +685,14 @@ def _title_type(lines: list[str]) -> DocumentType | None:
     return "other" if any(OTHER_TITLE.match(line) for line in lines) else None
 
 
-def _top_lines(document: OcrDocument) -> list[str]:
-    """Haut de la première page. Une ligne d'un scan dont chaque mot est douteux (confiance nulle)
-    ne compte pas dans les `TITLE_LINES` : elle repousserait le titre hors de la fenêtre."""
-    lines, counted = [], 0
-    for line in document.pages[0].lines():
-        counted += any(w.confidence > 0 for w in line)
-        if counted > TITLE_LINES:
-            break
-        lines.append(" ".join(w.text for w in line))
-    return lines
-
-
 def title_issues(kind: DocumentType | None, document: OcrDocument) -> list[Issue]:
     """Le type lu par le modèle est recoupé avec le haut de la première page : un « FACTURE
     D'ACOMPTE » ou un « AVOIR » lu comme simple facture (titre tronqué ou omis) part en révision,
     sinon l'acompte passerait en charge et l'avoir en achat."""
     if kind not in (None, "invoice") or not document.pages:
         return []
-    found = _title_type(_top_lines(document))
+    lines = [" ".join(w.text for w in line) for line in document.pages[0].lines()[:TITLE_LINES]]
+    found = _title_type(lines)
     if found in (None, "invoice"):
         return []
     return [
@@ -805,14 +794,6 @@ ACCOUNT_BALANCE = re.compile(
 
 
 EARLY_PAYMENT = re.compile(r"escompte|paiement\s+anticip[ée]", re.I)
-NO_DISCOUNT = re.compile(
-    r"\b(?:pas|sans|aucun)\s+(?:d['’]\s*)?escompte|escompte[^\n\d]*\b(?:n[ée]ant|aucun)\b", re.I
-)
-"""« Pas d'escompte pour paiement anticipé » : le net n'est pas un net après escompte."""
-
-
-def _early_payment(line: str) -> bool:
-    return EARLY_PAYMENT.search(line) is not None and NO_DISCOUNT.search(line) is None
 
 
 def _amount_due_differs(
@@ -830,7 +811,7 @@ def _amount_due_differs(
     previous = ""
     dues: list[Decimal] = []
     for line in text.splitlines():
-        if _early_payment(line) or _early_payment(previous):
+        if EARLY_PAYMENT.search(line) or EARLY_PAYMENT.search(previous):
             previous = line
             continue
         previous = line

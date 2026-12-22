@@ -4,10 +4,11 @@ Tesseract lit la page de deux façons. La mise en page automatique (`--psm 3`) d
 lecture et les lignes, mais saute des blocs entiers (les totaux) et des chiffres seuls dans leur
 colonne (la quantité « 1 »). Le texte épars (`--psm 11`) les retrouve, sans ordre ni lignes.
 
-La seconde lecture complète la page et la fait douter ; elle ne rassure jamais. Les deux lectures
+La seconde lecture ajoute des nombres à la page et la fait douter ; elle ne rassure jamais. Les deux lectures
 sont le même moteur sur la même image : elles se trompent souvent ensemble, et leur accord ne prouve
 rien. Tout mot de la page réunie est donc un mot de la première lecture, inchangé, ou un mot
-douteux.
+douteux. Et aucun texte ni aucune ligne n'est ajouté : les règles qui lisent un bloc client, un
+titre ou un net à payer avec leurs voisins voient les lignes de la première lecture.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ MAX_LETTERS = 3
 """Suite de lettres qu'un nombre mal lu peut donner (« lO ») ; plus longue, c'est un mot."""
 _DIGIT = re.compile(r"\d")
 _READABLE = re.compile(r"\w")
+_LETTER = re.compile(r"[^\W\d_]")
 _EDGES = " |[]_.,;:"
 _SIGNS = frozenset("-−–")
 
@@ -175,18 +177,12 @@ def _distance(line: Words, box: BBox) -> float | None:
 
 
 def _place(lines: list[Words], cell: Words) -> None:
-    """Range la cellule dans une ligne à elle, juste sous la plus basse de celles qui la
-    surplombent. Un nombre rejoint la ligne la plus proche à sa hauteur, qui porte son étiquette ;
-    un texte, non : « pas d'escompte » n'est pas l'étiquette du total voisin."""
+    """Ajoute des nombres à la ligne la plus proche à leur hauteur. Sans ligne, ils sont perdus."""
     box = _around(cell)
     gaps = [(gap, i) for i, line in enumerate(lines) if (gap := _distance(line, box)) is not None]
-    if gaps and any(_touches_a_number(w) for w in cell):
+    if gaps:
         line = min(gaps)[1]
         lines[line] = _completed(lines[line], cell) + cell
-        return
-    above = [(_bottom(_around(line)), i) for i, line in enumerate(lines)]
-    above = [(bottom, i) for bottom, i in above if bottom <= box.top + box.height / 2]
-    lines.insert(max(above)[1] + 1 if above else 0, cell)
 
 
 def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord, ...]:
@@ -208,10 +204,11 @@ def merge(first: Sequence[OcrWord], second: Sequence[OcrWord]) -> tuple[OcrWord,
         lines.setdefault(cell[0].line, []).extend(_settle(cell, ordered))
     missed = [word for i, word in enumerate(second) if i not in used]
     placed = [lines[number] for number in sorted(lines)]
-    for cell in sorted(cells(missed), key=lambda c: (_around(c).top, _around(c).left)):
+    for cell in cells(missed):
         sure = sum(w.confidence for w in cell) / len(cell) >= ADDED_CONFIDENCE
-        if sure and (_READABLE.search(_text(cell)) or cell[0].text in _SIGNS):
-            _place(placed, [_doubtful(word) for word in cell])
+        numbers = [_doubtful(w) for w in cell if _touches_a_number(w)]
+        if sure and numbers and not any(_LETTER.search(w.text) for w in cell):
+            _place(placed, numbers)
     return tuple(
         replace(w, line=n)
         for n, line in enumerate(placed)
