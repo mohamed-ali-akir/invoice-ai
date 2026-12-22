@@ -6,7 +6,7 @@ Produit par `invoice_ai.ocr`, consommé par l'extraction (texte envoyé au LLM) 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 SourceKind = Literal["text_layer", "ocr", "xml"]
@@ -38,6 +38,14 @@ class OcrPage:
     width: int
     height: int
     words: tuple[OcrWord, ...]
+    first_reading: tuple[OcrWord, ...] | None = None
+    """Mots de la première lecture d'un scan, si une seconde y a ajouté des mots ou en a changé."""
+
+    def readings(self) -> tuple[OcrPage, ...]:
+        """La page, puis la même telle que la première lecture l'a vue si une seconde l'a changée."""
+        if self.first_reading is None:
+            return (self,)
+        return self, replace(self, words=self.first_reading, first_reading=None)
 
     def lines(self) -> list[list[OcrWord]]:
         grouped: dict[int, list[OcrWord]] = {}
@@ -61,6 +69,18 @@ class OcrDocument:
     text_layer_mismatch: tuple[str, ...] = ()
     """Identifiants (IBAN, n° de TVA) de la couche texte que la relecture OCR de la page rendue
     ne retrouve pas : la couche texte dit autre chose que ce qui est dessiné."""
+
+    def readings(self) -> tuple[OcrDocument, ...]:
+        """Le document, et le même tel que la première lecture l'a vu. Une alerte levée sur le texte
+        de l'une des deux compte : une confiance nulle n'arrête que les valeurs extraites."""
+        pages = tuple(page.readings()[-1] for page in self.pages)
+        return (self,) if pages == self.pages else (self, replace(self, pages=pages))
+
+    @property
+    def first_text(self) -> str:
+        """Texte de la première lecture : une recherche par motif y rend ce qu'elle rendrait sans
+        la seconde, qui a pu réécrire l'étiquette (« Facturé à ») ou la valeur."""
+        return self.readings()[-1].text
 
     @property
     def text(self) -> str:

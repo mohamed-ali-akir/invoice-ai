@@ -186,6 +186,14 @@ bloc : on les cherche aussi sur des fenêtres de plusieurs mots."""
 ID_SPREAD = 9
 
 
+def _confidence(words: tuple[OcrWord, ...]) -> float:
+    """Moyenne des mots ; nulle si l'un d'eux l'est (contredit par la seconde lecture d'un scan) :
+    la moyenne noierait ce doute dans une valeur longue."""
+    if not words or any(w.confidence == 0 for w in words):
+        return 0.0
+    return sum(w.confidence for w in words) / len(words)
+
+
 def ground(raw: RawInvoice, document: OcrDocument) -> dict[str, FieldEvidence]:
     words = document.words
     index = _page_lines(document)
@@ -193,7 +201,7 @@ def ground(raw: RawInvoice, document: OcrDocument) -> dict[str, FieldEvidence]:
     for path, value in raw_fields(raw).items():
         score, windows = locate_all(value, words, ID_SPREAD if path in ID_FIELDS else 0)
         found = _pick(path, windows, index)
-        conf = sum(w.confidence for w in found) / len(found) if found else 0.0
+        conf = _confidence(found)
         if path.endswith(".siren") and score < 1.0:
             score, found, conf = _siren_inside(value, words, score, found, conf)
         evidence[path] = FieldEvidence(path, value, score, conf, found)
@@ -529,7 +537,7 @@ def _siren_inside(
             window = tuple(words[start : start + size])
             compact = re.sub(r"[^0-9A-Z]", "", " ".join(w.text for w in window).upper())
             if shape.fullmatch(compact):
-                return 1.0, window, sum(w.confidence for w in window) / len(window)
+                return 1.0, window, _confidence(window)
             if len(compact) > 17:
                 break
     return score, found, conf

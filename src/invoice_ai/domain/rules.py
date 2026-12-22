@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-from stdnum import iban as std_iban
 from stdnum import vatin
 from stdnum.exceptions import InvalidComponent, ValidationError
 from stdnum.fr import siren as fr_siren
@@ -28,6 +27,7 @@ from invoice_ai.domain.circuit import (
     sirens,
 )
 from invoice_ai.domain.circuit import compact as compact_id
+from invoice_ai.domain.iban import check_iban
 from invoice_ai.domain.models import Invoice, Issue, Party, Severity
 from invoice_ai.domain.normalize import ISO_CURRENCIES
 
@@ -424,7 +424,7 @@ def iban_valid(inv: Invoice, _: RuleContext) -> list[Issue]:
     if account is None:
         return []
     try:
-        std_iban.validate(account)
+        check_iban(account)
     except ValidationError as exc:
         return [
             _issue(

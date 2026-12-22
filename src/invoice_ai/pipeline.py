@@ -172,7 +172,7 @@ def process_document(
             model_timeout=isinstance(exc, ModelTimeout),
         )
 
-    raw, filled = fill_missing_ids(raw, document.text)
+    raw, filled = fill_missing_ids(raw, document.first_text)
     # Remises absentes de la page d'abord : une remise imprimée bloque ensuite toute réécriture
     # de la quantité ou du prix de sa ligne.
     raw, unwritten = drop_unwritten_line_adjustments(raw, document)
@@ -192,12 +192,12 @@ def process_document(
         + normalized.issues
         + validate(normalized.invoice, context)
         + grounding_issues(evidence)
-        + sign_issues(evidence, normalized.invoice.document_type)
-        + label_issues(evidence, document)
-        + title_issues(normalized.invoice.document_type, document)
-        + reverse_charge_text_issues(normalized.invoice.reverse_charge, document)
-        + unread_mentions(normalized.invoice, document)
-        + currency_issues(normalized.invoice.currency, document)
+        + on_each_reading(
+            document,
+            lambda page: _page_issues(
+                evidence if page is document else ground(raw, page), normalized.invoice, page
+            ),
+        )
     )
     decision = decide(issues)
     return Result(
@@ -209,6 +209,33 @@ def process_document(
         evidence=evidence,
         document=document,
         timings=timings,
+    )
+
+
+def on_each_reading(
+    document: OcrDocument, check: Callable[[OcrDocument], list[Issue]]
+) -> list[Issue]:
+    """Les alertes de chaque lecture de la page, une fois chacune. Sans la première lecture seule,
+    un « 800,00 » relu « 800.00 » cacherait un net à payer, donc un acompte non lu."""
+    issues: dict[tuple[str, str | None], Issue] = {}
+    seen: list[Issue] = []
+    for reading in document.readings():
+        found = [i for i in check(reading) if (i.code, i.field) not in issues]
+        seen += found
+        issues.update({(i.code, i.field): i for i in found})
+    return seen
+
+
+def _page_issues(
+    evidence: dict[str, FieldEvidence], invoice: Invoice, document: OcrDocument
+) -> list[Issue]:
+    return (
+        sign_issues(evidence, invoice.document_type)
+        + label_issues(evidence, document)
+        + title_issues(invoice.document_type, document)
+        + reverse_charge_text_issues(invoice.reverse_charge, document)
+        + unread_mentions(invoice, document)
+        + currency_issues(invoice.currency, document)
     )
 
 
@@ -238,14 +265,20 @@ def _structured(
         issues += (
             hidden_text_issues(document)
             + text_layer_mismatch_issues(document)
-            + xml_visible_issues(einvoice.invoice, document.text)
-            + title_issues(einvoice.invoice.document_type, document)
+            + on_each_reading(
+                document, lambda page: xml_visible_issues(einvoice.invoice, page.text)
+            )
+            + on_each_reading(
+                document, lambda page: title_issues(einvoice.invoice.document_type, page)
+            )
             + (
-                correction_mentions(einvoice.invoice, document)
+                on_each_reading(document, lambda page: correction_mentions(einvoice.invoice, page))
                 if not any(i.code == "correction_unread" for i in issues)
                 else []
             )
-            + currency_issues(einvoice.invoice.currency, document)
+            + on_each_reading(
+                document, lambda page: currency_issues(einvoice.invoice.currency, page)
+            )
         )
     issues += validate(einvoice.invoice, context)
     decision = decide(issues)

@@ -12,12 +12,12 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
-from stdnum import iban as std_iban
 from stdnum.eu import vat as std_vat
 from stdnum.fr import siren as std_siren
 from stdnum.fr import siret as std_siret
 
 from invoice_ai.domain.document import BBox, OcrPage, OcrWord
+from invoice_ai.domain.iban import is_iban
 
 VAT_COUNTRIES = (
     "AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI"
@@ -49,7 +49,7 @@ def _digits(value: str) -> str:
 
 
 CHECKED: dict[str, Callable[[str], bool]] = {
-    "iban": lambda v: " " in v or bool(std_iban.is_valid(v)),
+    "iban": lambda v: " " in v or is_iban(v),
     "siren": lambda v: bool(std_siren.is_valid(_digits(v))),
     "siret": lambda v: bool(std_siret.is_valid(_digits(v))),
     "tva": lambda v: bool(std_vat.is_valid(re.sub(r"[\s.]", "", v))),
@@ -89,11 +89,12 @@ def _term_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
 
 def sensitive_words(page: OcrPage, terms: Iterable[str] = ()) -> list[Masked]:
     """Boîtes des mots à masquer sur la page, avec la nature de la donnée. Un mot touché en
-    partie par une donnée sensible est masqué en entier."""
+    partie par une donnée sensible est masqué en entier. Un scan est cherché dans ses deux lectures :
+    un IBAN reconnu par une seule est masqué."""
     extra = _term_pattern(terms)
     patterns = [*PATTERNS, *((("terme", extra),) if extra else ())]
-    masked: dict[OcrWord, str] = {}
-    for line in page.lines():
+    masked: dict[BBox, str] = {}
+    for line in (line for reading in page.readings() for line in reading.lines()):
         text, spans = _line_text(line)
         for kind, pattern in patterns:
             for found in pattern.finditer(text):
@@ -102,5 +103,5 @@ def sensitive_words(page: OcrPage, terms: Iterable[str] = ()) -> list[Masked]:
                     continue
                 for word, (start, end) in zip(line, spans, strict=True):
                     if start < found.end() and found.start() < end:
-                        masked.setdefault(word, kind)
-    return [Masked(kind, word.bbox) for word, kind in masked.items()]
+                        masked.setdefault(word.bbox, kind)
+    return [Masked(kind, bbox) for bbox, kind in masked.items()]

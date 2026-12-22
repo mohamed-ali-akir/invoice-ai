@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import re
 
-from stdnum import iban as std_iban
-
+from invoice_ai.domain.iban import is_iban
 from invoice_ai.domain.models import Issue, RawInvoice
 
 # Les valeurs ne traversent jamais une fin de ligne ([ \t], pas \s) : la ligne suivante (« BIC … »,
@@ -116,7 +115,7 @@ def _iban(text: str) -> str | None:
     if value is None:
         return None
     for end in range(len(value), MIN_IBAN - 1, -1):
-        if std_iban.is_valid(value[:end]):
+        if is_iban(value[:end]):
             return value[:end]
     return value
 

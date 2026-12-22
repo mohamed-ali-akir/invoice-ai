@@ -14,9 +14,9 @@ import re
 from collections.abc import Callable, Iterable
 
 import numpy as np
-from stdnum import iban as std_iban
 from stdnum.eu import vat as std_vat
 
+from invoice_ai.domain.iban import is_iban
 from invoice_ai.domain.patterns import VAT
 from invoice_ai.ocr.preprocess import Gray
 
@@ -61,6 +61,7 @@ _WEAK_KEY: dict[str, frozenset[int]] = {
 pour MT à 19 % pour BG), avec le nombre de chiffres de leur n° de TVA. Un jeton collé
 (« DE811128135 ») de la bonne longueur est relu : c'est la forme qu'un fraudeur choisit, et une
 relecture en trop ne coûte que 0,4 s. Une forme espacée ou découpée demande une preuve de plus."""
+_STRONG_KEY = frozenset({"FR", "BE", "LU"})
 _VAT_WORD = re.compile(r"\b(?:TVA|VAT|USt|IVA|BTW|MwSt)\b", re.I)
 _GROUPS = re.compile(r"[0-9A-Z]+")
 _MIN_IBAN = 15
@@ -96,7 +97,7 @@ def _ibans(line: str) -> list[str]:
     found: list[str] = []
     position = 0
     while match := _IBAN_SHAPE.search(text, position):
-        value = _longest_valid_prefix(match.group(), std_iban.is_valid, _MIN_IBAN)
+        value = _longest_valid_prefix(match.group(), is_iban, _MIN_IBAN)
         if value is None:
             position = match.start() + 1
             continue
@@ -182,8 +183,15 @@ def _confusable(a: str, b: str) -> bool:
     return frozenset((a, b)) in OCR_CONFUSIONS
 
 
+def is_proven_vat(value: str) -> bool:
+    """N° de TVA dont la clé juste prouve la lecture : France (clé en chiffres), Belgique et
+    Luxembourg. Mesuré, deux chiffres faux y passent moins d'une fois sur cent, contre 8 à 12 %
+    pour l'Allemagne, l'Autriche, la Grèce, l'Italie ou la Suède."""
+    return value[:2] in _STRONG_KEY and value[2:].isdigit() and std_vat.is_valid(value)
+
+
 def _is_identifier(value: str) -> bool:
-    return std_iban.is_valid(value) or std_vat.is_valid(value)
+    return is_iban(value) or std_vat.is_valid(value)
 
 
 def is_read(identifier: str, ocr_text: str) -> bool:

@@ -14,17 +14,24 @@ from invoice_ai.ocr.limits import OcrLimitError
 from invoice_ai.ocr.preprocess import Gray
 from invoice_ai.ocr.settings import TESSERACT_TIMEOUT_S, TesseractSettings, load_settings
 
-TESSERACT_CONFIG = "--oem 1 --psm 3"
+PAGE_LAYOUT = "--oem 1 --psm 3"
+"""Mise en page automatique : lignes et ordre de lecture."""
+SPARSE_TEXT = "--oem 1 --psm 11"
+"""Texte épars : le plus de texte possible, sans ordre."""
+
 _PYTESSERACT_TIMEOUT = "Tesseract process timeout"
 """Message exact de la `RuntimeError` levée par pytesseract quand `timeout` est dépassé."""
-_O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O(?=[0-9])")
+_Q_BEFORE_ZERO = re.compile(r"(?<=FAC|INV)Q(?=[O0])")
+_O_BEFORE_DIGIT = re.compile(r"(?<=[A-Z0-9])O+(?=[0-9])")
 
 
 class TesseractUnavailableError(RuntimeError):
     pass
 
 
-def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dict[str, list[Any]]:
+def run_tesseract(
+    image: Gray, settings: TesseractSettings | None = None, config: str = PAGE_LAYOUT
+) -> dict[str, list[Any]]:
     settings = settings or load_settings()
     pytesseract.pytesseract.tesseract_cmd = settings.binary
     if settings.tessdata is not None:
@@ -38,7 +45,7 @@ def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dic
         data: dict[str, list[Any]] = pytesseract.image_to_data(
             Image.fromarray(image),
             lang=settings.lang,
-            config=TESSERACT_CONFIG,
+            config=config,
             output_type=pytesseract.Output.DICT,
             timeout=TESSERACT_TIMEOUT_S,
         )
@@ -54,7 +61,9 @@ def run_tesseract(image: Gray, settings: TesseractSettings | None = None) -> dic
 
 
 def fix_o_zero(text: str) -> str:
-    """Remplace « O » par « 0 » entre une majuscule ou un chiffre et un chiffre (`FACO3475`).
+    """Remplace « O » par « 0 » entre une majuscule ou un chiffre et un chiffre (`FACO3475`,
+    `FACOO865`), et « Q » avant un zéro après « FAC » ou « INV » (`FACQ0277`) : ailleurs, « REQ0001 »
+    ou « SQ03 » sont de vraies références.
 
     Le modèle de langue de Tesseract préfère une lettre après des lettres : il lit `INVO1451`,
     `FRO6005961230` ou `GBO7VTEQ…` dans les identifiants. Mesuré sur 60 scans synthétiques, c'est
@@ -62,7 +71,8 @@ def fix_o_zero(text: str) -> str:
     (`PO12`) serait changé à tort ; la validation des identifiants en aval (sommes de contrôle)
     reste le garde-fou.
     """
-    return _O_BEFORE_DIGIT.sub("0", text)
+    text = _Q_BEFORE_ZERO.sub("0", text)
+    return _O_BEFORE_DIGIT.sub(lambda found: "0" * len(found.group()), text)
 
 
 def words_from_data(data: dict[str, list[Any]]) -> tuple[OcrWord, ...]:
